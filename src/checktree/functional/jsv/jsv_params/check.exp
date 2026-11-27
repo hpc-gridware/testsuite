@@ -18,13 +18,13 @@
 ###########################################################################
 #___INFO__MARK_END_NEW__
 
-# CS-2568, CS-1700, CS-1701: the server JSV timeout and threshold are set with
-# "jsv_params timeout=<seconds>,threshold=<milliseconds>" in the global
-# configuration. Up to 9.1 they were the tokens jsv_timeout and jsv_threshold of
-# qmaster_params; there they have no effect any more, and the qmaster writes a
-# warning to its messages file when it reads a configuration that contains one.
-# A key which is removed again, or jsv_params NONE, reverts to the defaults of
-# 10 seconds and 5000 milliseconds.
+# CS-2568, CS-1700, CS-1701: the server JSV is configured with
+# "jsv_params url=...,allowed_mod=...,timeout=<seconds>,threshold=<milliseconds>" in the
+# global configuration. Up to 9.1 the url and the allowed modifications were the attributes
+# jsv_url and jsv_allowed_mod, which are rejected now, and the timeout and the threshold the
+# tokens jsv_timeout and jsv_threshold of qmaster_params; there they have no effect any more,
+# and the qmaster writes a warning to its messages file when it reads a configuration that
+# contains one. A key which is removed again, or jsv_params NONE, reverts to its default.
 
 # define global variable in this namespace
 global check_name
@@ -61,6 +61,11 @@ lappend check_functions "jsv_params_timeout_reverts_with_none"
 lappend check_functions "jsv_params_old_tokens_warn_without_effect"
 lappend check_functions "jsv_params_client_timeout_from_environment"
 lappend check_functions "jsv_params_client_timeout_default"
+lappend check_functions "jsv_params_url_change_restarts_jsv"
+lappend check_functions "jsv_params_allowed_mod"
+lappend check_functions "jsv_params_url_with_blank_or_comma"
+lappend check_functions "jsv_params_old_attributes_rejected"
+lappend check_functions "jsv_params_unknown_entry_rejected"
 
 # -------- local test procedures: initialization------------------------------
 
@@ -91,19 +96,34 @@ proc jsv_params_cleanup {} {
 
 # -------- helper procedures -------------------------------------------------
 
-## @brief Configure the server JSV and the JSV parameters in the global configuration
+## @brief The url entry of jsv_params for a JSV script of the check
 #
-# @param script         basename of the JSV script in the check directory
-# @param jsv_params     value of jsv_params
-# @param qmaster_params value of qmaster_params, NONE unless given
-# @return none
-proc jsv_params_configure {script jsv_params {qmaster_params "NONE"}} {
+# @param script basename of the JSV script in the check directory, NONE for no server JSV
+# @return "url=..." for jsv_params
+proc jsv_params_url {script} {
    global jsv_params_base_path
 
-   set conf(jsv_url) "script:$jsv_params_base_path/$script"
-   set conf(jsv_params) $jsv_params
+   if {$script eq "NONE"} {
+      return "url=NONE"
+   }
+   return "url=script:$jsv_params_base_path/$script"
+}
+
+## @brief Configure the server JSV and the JSV parameters in the global configuration
+#
+# @param script         basename of the JSV script in the check directory, NONE for no server JSV
+# @param jsv_params     the other entries of jsv_params, or NONE
+# @param qmaster_params value of qmaster_params, NONE unless given
+# @return the value jsv_params was set to
+proc jsv_params_configure {script jsv_params {qmaster_params "NONE"}} {
+   set value [jsv_params_url $script]
+   if {![string equal -nocase $jsv_params "NONE"]} {
+      append value ",$jsv_params"
+   }
+   set conf(jsv_params) $value
    set conf(qmaster_params) $qmaster_params
    set_config conf
+   return $value
 }
 
 ## @brief Start watching the qmaster messages file
@@ -208,10 +228,10 @@ proc jsv_params_threshold_reverts_when_removed {} {
 #
 # @return none; reports failures through ts_log_severe
 proc jsv_params_blank_separated {} {
-   jsv_params_configure "jsv_accept.sh" "timeout=10 threshold=0"
+   set value [jsv_params_configure "jsv_accept.sh" "timeout=10 threshold=0"]
 
    get_config conf
-   if {$conf(jsv_params) != "timeout=10 threshold=0"} {
+   if {$conf(jsv_params) ne $value} {
       ts_log_severe "jsv_params with a blank between the entries was stored as \"$conf(jsv_params)\""
       return
    }
@@ -331,10 +351,7 @@ proc jsv_params_client_timeout_from_environment {} {
    global jsv_params_base_path
 
    # no server JSV, so only the client JSV can refuse the job
-   set conf(jsv_url) "NONE"
-   set conf(jsv_params) "NONE"
-   set conf(qmaster_params) "NONE"
-   set_config conf
+   jsv_params_configure "NONE" "NONE"
 
    set client_jsv "-jsv $jsv_params_base_path/jsv_sleep.sh"
    set job_id [jsv_params_submit exit_state $client_jsv 2]
@@ -359,10 +376,7 @@ proc jsv_params_client_timeout_from_environment {} {
 proc jsv_params_client_timeout_default {} {
    global jsv_params_base_path
 
-   set conf(jsv_url) "NONE"
-   set conf(jsv_params) "timeout=2,threshold=5000"
-   set conf(qmaster_params) "NONE"
-   set_config conf
+   jsv_params_configure "NONE" "timeout=2,threshold=5000"
 
    set client_jsv "-jsv $jsv_params_base_path/jsv_sleep.sh"
    set output [start_sge_bin "qrsh" "$client_jsv /bin/true" "" "" prg_exit_state 120]
@@ -377,5 +391,135 @@ proc jsv_params_client_timeout_default {} {
          ts_log_severe "the job was refused with SGE_JSV_TIMEOUT \"$timeout_env\": the client JSV did not get\
                         the default of 10 seconds, or jsv_params timeout=2 reached the client"
       }
+   }
+}
+
+## @brief Changing the url restarts the server JSV with the new script
+#
+# An accepting JSV, then a rejecting one, then none: each submission shows which one is active.
+#
+# @return none; reports failures through ts_log_severe
+proc jsv_params_url_change_restarts_jsv {} {
+   foreach {script expect_accept} {"jsv_accept.sh" 1 "jsv_reject.sh" 0 "NONE" 1} {
+      jsv_params_configure $script "NONE"
+      set job_id [jsv_params_submit exit_state]
+      if {$expect_accept && $exit_state != 0} {
+         ts_log_severe "the job was refused with url \"[jsv_params_url $script]\""
+      } elseif {!$expect_accept && $exit_state == 0} {
+         ts_log_severe "job $job_id was accepted although url was changed to the rejecting JSV $script"
+      }
+   }
+}
+
+## @brief Run qalter on a job and tell whether the server JSV configuration allowed it
+#
+# @param job_id   the job
+# @param args     the qalter switches
+# @param expected glob pattern of the rejection message when rejected
+# @param allowed  1 when qalter is expected to succeed, 0 when it is expected to be rejected
+# @return none; reports failures through ts_log_severe
+proc jsv_params_qalter {job_id args expected allowed} {
+   set output [start_sge_bin "qalter" "$args $job_id"]
+   if {$allowed && $prg_exit_state != 0} {
+      ts_log_severe "qalter $args was rejected although allowed_mod allows it:\n$output"
+   } elseif {!$allowed && ($prg_exit_state == 0 || ![string match "*$expected*" $output])} {
+      ts_log_severe "qalter $args was not rejected as expected (\"$expected\"), exit $prg_exit_state:\n$output"
+   }
+}
+
+## @brief allowed_mod decides which qalter switches a server JSV leaves to the users
+#
+# The default list allows -N but not -l; a list naming global_l_hard allows -l; NONE allows neither.
+#
+# @return none; reports failures through ts_log_severe
+proc jsv_params_allowed_mod {} {
+   jsv_params_configure "NONE" "NONE"
+   set job_id [jsv_params_submit exit_state]
+   if {$exit_state != 0} {
+      ts_log_severe "the job was refused without a server JSV"
+      return
+   }
+
+   set switch_msg [translate_macro MSG_JSV_SWITCH_S "*"]
+   set none_msg [translate_macro MSG_JSV_ALLOWED]
+
+   # the default list
+   jsv_params_configure "jsv_accept.sh" "NONE"
+   jsv_params_qalter $job_id "-N jsvp_name" "" 1
+   jsv_params_qalter $job_id "-l h_rt=1000" $switch_msg 0
+
+   jsv_params_configure "jsv_accept.sh" "allowed_mod=N;global_l_hard"
+   jsv_params_qalter $job_id "-l h_rt=1000" "" 1
+
+   jsv_params_configure "jsv_accept.sh" "allowed_mod=NONE"
+   jsv_params_qalter $job_id "-N jsvp_other" $none_msg 0
+}
+
+## @brief A url with a blank or a comma is refused
+#
+# @return none; reports failures through ts_log_severe
+proc jsv_params_url_with_blank_or_comma {} {
+   global jsv_params_base_path
+
+   get_config before
+   foreach url [list "script:$jsv_params_base_path/jsv accept.sh" "script:$jsv_params_base_path/jsv,accept.sh"] {
+      set conf(jsv_params) "url=$url"
+      set result [set_config conf "global" 0 0]
+      get_config after
+      if {$result >= 0 || $after(jsv_params) ne $before(jsv_params)} {
+         ts_log_severe "jsv_params url=$url was not refused (result $result, stored \"$after(jsv_params)\")"
+      }
+   }
+}
+
+## @brief Write the global configuration with one line set and load it with qconf -Mconf
+#
+# set_config cannot be used: it turns jsv_url and jsv_allowed_mod into jsv_params.
+#
+# @param line the line, "name value"; it replaces a line of the same name or is added
+# @param output_var variable that receives the qconf output
+# @return the exit state of qconf
+proc jsv_params_mconf_with_line {line output_var} {
+   upvar $output_var output
+
+   set name [lindex [split $line " "] 0]
+   get_config current
+   set dir [get_tmp_file_name "" "default" "dir"]
+   file mkdir $dir
+   set f [open "$dir/global" w]
+   foreach current_name [lsort [array names current]] {
+      if {$current_name ne $name} {
+         puts $f "$current_name $current($current_name)"
+      }
+   }
+   puts $f $line
+   close $f
+   set output [start_sge_bin "qconf" "-Mconf $dir/global"]
+   return $prg_exit_state
+}
+
+## @brief A configuration that still names jsv_url or jsv_allowed_mod is rejected with a hint
+#
+# @return none; reports failures through ts_log_severe
+proc jsv_params_old_attributes_rejected {} {
+   foreach {attribute key value} {"jsv_url" "url" "NONE" "jsv_allowed_mod" "allowed_mod" "ac,h"} {
+      set expected [translate_macro MSG_CONF_JSV_ATTR_MOVED_SS $attribute $key]
+      set exit_state [jsv_params_mconf_with_line "$attribute $value" output]
+      if {$exit_state == 0 || ![string match "*$expected*" $output]} {
+         ts_log_severe "a configuration with $attribute was not rejected with \"$expected\"\
+                        (exit $exit_state):\n$output"
+      }
+   }
+}
+
+## @brief An entry jsv_params does not know is rejected
+#
+# @return none; reports failures through ts_log_severe
+proc jsv_params_unknown_entry_rejected {} {
+   set expected [translate_macro MSG_CONF_JSV_PARAMS_ENTRY_S "timout=5"]
+   set exit_state [jsv_params_mconf_with_line "jsv_params url=NONE,timout=5" output]
+   if {$exit_state == 0 || ![string match "*$expected*" $output]} {
+      ts_log_severe "jsv_params with the entry timout=5 was not rejected with \"$expected\"\
+                     (exit $exit_state):\n$output"
    }
 }

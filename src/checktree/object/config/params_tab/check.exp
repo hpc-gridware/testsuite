@@ -176,9 +176,8 @@ proc config_params_tab_qmaster_params {} {
 proc config_params_tab_jsv_params {} {
    get_current_cluster_config_array ts_config
 
-   set value "timeout=10\tthreshold=0"
    set jsv_script "$ts_config(testsuite_root_dir)/checktree/functional/jsv/jsv_params/jsv_accept.sh"
-   set conf(jsv_url) "script:$jsv_script"
+   set value "url=script:$jsv_script,timeout=10\tthreshold=0"
    set conf(jsv_params) $value
    set_config conf
    config_params_tab_stored "jsv_params" $value
@@ -193,7 +192,6 @@ proc config_params_tab_jsv_params {} {
       ts_log_severe "threshold=0 after a tab in jsv_params did not log the JSV runtime of job $job_id"
    }
 
-   set conf(jsv_url) "NONE"
    set conf(jsv_params) "NONE"
    set_config conf
 }

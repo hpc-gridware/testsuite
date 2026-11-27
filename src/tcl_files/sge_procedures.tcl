@@ -2864,82 +2864,101 @@ proc get_config {change_array {host global} {atimeout 60} {raise_error 1}} {
 }
 
 #                                                             max. column:     |
-#****** sge_procedures/set_config() ******
+## @brief Turn jsv_url and jsv_allowed_mod of a configuration change into entries of jsv_params
 #
-#  NAME
-#     set_config -- change global or host specific configuration
+# Since 9.2 the server JSV is configured with "jsv_params url=...,allowed_mod=...", and a
+# configuration naming jsv_url or jsv_allowed_mod is rejected (CS-2568). Checks written for
+# all versions keep setting jsv_url and jsv_allowed_mod; this moves them into the jsv_params
+# of the change, which starts from the jsv_params of the change or else of the current
+# configuration, so that the other entries of jsv_params stay as they are. The switches of
+# jsv_allowed_mod are separated by ";" in jsv_params. An empty value removes the entry, as
+# an empty value removes an attribute in set_config. jsv_url and jsv_allowed_mod of the current
+# configuration, which a cluster from before 9.2 may still carry, are always dropped.
 #
-#  SYNOPSIS
-#     set_config { change_array {host global}{do_add 0} }
-#
-#  FUNCTION
-#     Set the cluster global or exec host local configuration corresponding to
-#     the content of the change_array.
-#
-#  INPUTS
-#     change_array  - name of an array variable that will be set by get_config
-#     {host global} - set configuration for a specific hostname (host) or set
-#                     the global configuration (global)
-#     {do_add 0}    - if 1: this is a new configuration, no old one exists)
-#     {raise_error} - raise error condition (1), or not (0)
-#     {do_reset 0}  - if 1: any existing parameter is removed if not in change_array
-#
-#  RESULT
-#     < 0 : error
-#     >= 0 : ok
-#
-#     The change_array variable is build as follows:
-#
-#     set change_array(xterm)   "/bin/xterm"
-#     set change_array(enforce_project) "true"
-#     ...
-#     (every value that is set will be changed)
-#
-#
-#  EXAMPLE
-#     get_config gcluster1 lobal
-#     set cluster1(execd_spool_dir) "/bla/bla/tmp"
-#     set_config cluster1
-#
-#     Here the possible change_array values with some typical settings:
-#
-#     execd_spool_dir      /../$SGE_CELL/spool
-#     qsi_common_dir       /../$SGE_CELL/common/qsi
-#     mailer               /usr/sbin/Mail
-#     xterm                /usr/bin/X11/xterm
-#     load_sensor          none
-#     prolog               none
-#     epilog               none
-#     shell_start_mode     posix_compliant
-#     login_shells         sh,ksh,csh,tcsh
-#     min_uid              0
-#     min_gid              0
-#     user_lists           none
-#     xuser_lists          none
-#     projects             none
-#     xprojects            none
-#     load_report_time     00:01:00
-#     stat_log_time        12:00:00
-#     max_unheard          00:02:30
-#     loglevel             log_info
-#     enforce_project      false
-#     administrator_mail   none
-#     set_token_cmd        none
-#     pag_cmd              none
-#     token_extend_time    none
-#     shepherd_cmd         none
-#     qmaster_params       none
-#     execd_params         none
-#     gid_range            13001-13100
-#     admin_user           crei
-#     qlogin_command       telnet
-#     qlogin_daemon        /usr/etc/telnetd
-#
-#  SEE ALSO
-#     sge_procedures/get_config()
-#*******************************
+# @param change_var  name of the array with the configuration change, modified in place
+# @param current_var name of the array with the current configuration
+# @return nothing
+proc config_translate_jsv_attributes {change_var current_var} {
+   upvar $change_var chg
+   upvar $current_var cur
+
+   # a configuration from before 9.2 may still name them; written back they would be rejected,
+   # and they had no effect in 9.2 anyway
+   unset -nocomplain cur(jsv_url) cur(jsv_allowed_mod)
+
+   if {![info exists chg(jsv_url)] && ![info exists chg(jsv_allowed_mod)]} {
+      return
+   }
+
+   if {[info exists chg(jsv_params)]} {
+      set base $chg(jsv_params)
+   } elseif {[info exists cur(jsv_params)]} {
+      set base $cur(jsv_params)
+   } else {
+      set base "NONE"
+   }
+
+   set entries {}
+   foreach entry [split $base ", "] {
+      if {$entry eq "" || [string equal -nocase $entry "NONE"]} {
+         continue
+      }
+      set key [string tolower [lindex [split $entry "="] 0]]
+      if {($key eq "url" && [info exists chg(jsv_url)]) ||
+          ($key eq "allowed_mod" && [info exists chg(jsv_allowed_mod)])} {
+         continue
+      }
+      lappend entries $entry
+   }
+
+   if {[info exists chg(jsv_url)]} {
+      if {$chg(jsv_url) ne ""} {
+         set url $chg(jsv_url)
+         if {[string equal -nocase $url "NONE"]} {
+            set url "NONE"
+         }
+         lappend entries "url=$url"
+      }
+      unset chg(jsv_url)
+   }
+   if {[info exists chg(jsv_allowed_mod)]} {
+      if {$chg(jsv_allowed_mod) ne ""} {
+         set allowed $chg(jsv_allowed_mod)
+         if {[string equal -nocase $allowed "NONE"]} {
+            set allowed "NONE"
+         } else {
+            set allowed [join [lsearch -all -inline -not [split $allowed ", \t"] ""] ";"]
+         }
+         lappend entries "allowed_mod=$allowed"
+      }
+      unset chg(jsv_allowed_mod)
+   }
+   if {[llength $entries] == 0} {
+      set chg(jsv_params) "NONE"
+   } else {
+      set chg(jsv_params) [join $entries ","]
+   }
+}
+
 global g_set_config_messages_add g_set_config_messages_mod
 unset -nocomplain g_set_config_messages_add g_set_config_messages_mod
+
+## @brief Set the global or a local configuration
+#
+# Changes the attributes given in the array and keeps the others, or with do_reset removes
+# every attribute that is not in the array. With fast_add the whole configuration is written
+# with qconf -Aconf/-Mconf, otherwise it is edited with qconf -aconf/-mconf in vi. Since 9.2
+# jsv_url and jsv_allowed_mod are turned into entries of jsv_params, see
+# config_translate_jsv_attributes. Example: "set conf(xterm) /bin/xterm; set_config conf".
+#
+# @param change_array name of the array with the attributes to change, e.g. conf(xterm)
+# @param host         host whose local configuration is set, or global
+# @param do_add       1 if this is a new configuration
+# @param raise_error  1 to raise an error condition on failure, 0 not to
+# @param do_reset     1 to remove every attribute that is not in change_array
+# @param fast_add     1 to use the file based qconf options instead of vi
+# @param on_host      host to run qconf on, the best suited admin host if ""
+# @return < 0 on an error, >= 0 on success
 proc set_config {change_array {host global} {do_add 0} {raise_error 1} {do_reset 0} {fast_add 1} {on_host ""}} {
    get_current_cluster_config_array ts_config
    global CHECK_USER CHECK_JOB_OUTPUT_DIR
@@ -3017,6 +3036,11 @@ proc set_config {change_array {host global} {do_add 0} {raise_error 1} {do_reset
 
    # get the current config
    set config_return [get_config current_values $host 60 $get_config_raise_error]
+
+   # CS-2568: since 9.2 jsv_url and jsv_allowed_mod are the entries url and allowed_mod of jsv_params
+   if {$host eq "global" && [is_version_in_range "9.2.0"]} {
+      config_translate_jsv_attributes chgar current_values
+   }
 
    # add/modify
    if {$fast_add} {
@@ -3129,7 +3153,15 @@ proc reset_config {change_array {host global} {raise_error 1}} {
 proc set_config_and_propagate {config {host global} {do_reset 0}} {
    global CHECK_USER
    get_current_cluster_config_array ts_config
-   upvar $config my_config
+   upvar $config caller_config
+
+   # work on a copy: since 9.2 jsv_url and jsv_allowed_mod become entries of jsv_params (CS-2568),
+   # and the execds then report jsv_params, which is what has to be waited for
+   array set my_config [array get caller_config]
+   if {$host eq "global" && [is_version_in_range "9.2.0"]} {
+      get_config propagate_current_config
+      config_translate_jsv_attributes my_config propagate_current_config
+   }
 
    if {[array size my_config] > 0} {
       set host_list {}
