@@ -81,6 +81,36 @@ proc qstat_j_user_cleanup {} {
 
 # -------- helper procedures -------------------------------------------------
 
+## @brief Parse the JSON output of qstat -j and return the job numbers of its jobs array.
+#
+# The output must be valid JSON (CS-3267: the job objects lacked their separating commas).
+# A parse error is reported as a test failure; without the json package the job numbers
+# are taken from the text, so the selection is still checked.
+#
+# @param qstat_args the qstat arguments, for the messages
+# @param output the output of qstat
+# @return the job numbers found in the output
+proc qstat_j_user_json_job_numbers {qstat_args output} {
+   global CHECK_HAVE_JSON
+
+   set numbers {}
+   if {![info exists CHECK_HAVE_JSON] || !$CHECK_HAVE_JSON} {
+      ts_log_info "the json package is missing, the JSON output of qstat $qstat_args is not parsed"
+      foreach {match job_id} [regexp -all -inline {"job_number"\s*:\s*([0-9]+)} $output] {
+         lappend numbers $job_id
+      }
+   } elseif {[string trim $output] ne ""} {
+      if {[catch {::json::json2dict $output} data]} {
+         ts_log_severe "qstat $qstat_args prints invalid JSON ($data):\n$output"
+      } elseif {[dict exists $data jobs]} {
+         foreach job [dict get $data jobs] {
+            lappend numbers [dict get $job job_number]
+         }
+      }
+   }
+   return $numbers
+}
+
 ## @brief Call qstat -j as the check user and return the jobs of this check it shows.
 #
 # @param qstat_args the qstat arguments
@@ -89,6 +119,7 @@ proc qstat_j_user_cleanup {} {
 proc qstat_j_user_shown_jobs {qstat_args {format "plain"}} {
    global qstat_j_user_own_job qstat_j_user_foreign_job
 
+   set pattern ""
    switch -- $format {
       "plain" {
          set pattern {job_number:\s+([0-9]+)}
@@ -99,14 +130,21 @@ proc qstat_j_user_shown_jobs {qstat_args {format "plain"}} {
       }
       "json" {
          append qstat_args " -fmt json"
-         set pattern {"job_number"\s*:\s*([0-9]+)}
       }
    }
    set output [start_sge_bin "qstat" $qstat_args]
    ts_log_fine "qstat $qstat_args:\n$output"
 
+   if {$format eq "json"} {
+      set numbers [qstat_j_user_json_job_numbers $qstat_args $output]
+   } else {
+      set numbers {}
+      foreach {match job_id} [regexp -all -inline $pattern $output] {
+         lappend numbers $job_id
+      }
+   }
    set jobs {}
-   foreach {match job_id} [regexp -all -inline $pattern $output] {
+   foreach job_id $numbers {
       if {$job_id == $qstat_j_user_own_job || $job_id == $qstat_j_user_foreign_job} {
          lappend jobs $job_id
       }
