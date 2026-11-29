@@ -54,6 +54,7 @@ the installed binaries, it looks for these symbols in `sge_qmaster` and sets the
 | daemons started by systemd (`install_rc`) | the journal of the unit, readable by root |
 | `qrsh_starter` and other commands in a job | the job's stderr, for qrsh the output of qrsh |
 | shepherd child before the job's stderr is open | lost, see [below](#analysing-crashes) |
+| `sge_shepherd` started by `sge_execd` | lost: stderr is `/dev/null` and `log_path` has no effect, see [The shepherd ignores the sanitizer options](#the-shepherd-ignores-the-sanitizer-options) |
 
 The unit names contain the commd port, e.g. `journalctl -u ocs8028-qmaster.service`.
 
@@ -221,6 +222,47 @@ hosts fails.
 
 Builds of version 9.1.8 or later switch back at exit. Older builds cannot be used for sanitizer
 runs with shadow hosts.
+
+### The shepherd ignores the sanitizer options
+
+`sge_execd` works with the effective user id of the admin user and starts `sge_shepherd` that
+way: real user id root, effective user id the admin user. The sanitizer runtime reads its options
+from `/proc/self/environ`, which such a process cannot read. `ASAN_OPTIONS`, `LSAN_OPTIONS` and
+`UBSAN_OPTIONS` therefore have no effect in the shepherd, only the defaults compiled into the
+binaries apply:
+
+* `log_path` is ignored, a report goes to the shepherd's stderr, which is `/dev/null`. A sanitizer
+  run without shepherd reports does not mean that the shepherd is free of errors.
+* `detect_leaks=0` is ignored, the leak check runs when the shepherd exits. A shepherd with a leak
+  exits with exit status 1. The execd logs `shepherd of job <job>.<task> exited with exit
+  status = 1`, for a task of a tightly integrated parallel job `slave shepherd of job ...`, and
+  sge_qmaster then ends the whole job.
+
+To see the reports, start the shepherd through a wrapper that redirects stderr to a file, set as
+`shepherd_cmd` in the global or host configuration. The wrapper must be a binary: `bash` and
+`dash` set the effective user id to the real user id at startup when the two differ, so behind a
+shell script the shepherd runs as root, reads its options, and the problem disappears.
+
+```c
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+   char path[64];
+   snprintf(path, sizeof(path), "/var/tmp/shepherd_err.%d", (int)getpid());
+   int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+   if (fd >= 0) {
+      dup2(fd, 2);
+      close(fd);
+   }
+   execv("/path/to/sge_root/bin/<arch>/sge_shepherd", argv);
+   return 127;
+}
+```
+
+Build it on each architecture, e.g. `gcc -o shepherd_err shepherd_err.c`, and set
+`shepherd_cmd` back to `none` after the analysis.
 
 ## Writing checks for sanitizer runs
 
