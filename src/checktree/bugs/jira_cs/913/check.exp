@@ -1,0 +1,307 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-913: the scheduler sends the urgency of a job and the tickets of its template once per job at the end
+# of a scheduling run, with the final state over all splits of the job (running, pending, hold, ...). Before,
+# an array job with running and held tasks got its urgency from the running tasks and then had it reset to 0
+# by the hold split in the same run, and enrolled tasks of the hold split kept the tickets they had while
+# they were running or pending.
+#
+# The check builds an array job with a running task, an enrolled held task (rescheduled, then held), a
+# pending task and an unenrolled held task, in a queue that is disabled after the start, so nothing else
+# starts. It compares the qstat -pri -urg values of all tasks over three scheduling runs, then holds the
+# pending task too and compares again: the urgency of the job stays, it is never 0, and the held tasks
+# show 0 tickets and priority.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range "9.2.0"
+
+set check_name           "issue_913"
+set check_category       "BUG SCHEDULER VERIFIED"
+set check_description(0) "the urgency of an array job with running and held tasks is stable and not reset"
+
+set check_needs          "init_core_system"
+
+set check_setup_function issue_913_setup
+set check_cleanup_function issue_913_cleanup
+
+set check_functions {}
+lappend check_functions "issue_913_running_and_held_tasks"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief set the scheduler configuration the check relies on and add its queue, two slots on one host
+#
+# The pending tickets are reported, the urgency has a weight and the waiting time none, so the values do not
+# change between scheduling runs. The previous scheduler configuration is saved for the cleanup.
+#
+# @return 0 on success
+proc issue_913_setup {} {
+   get_current_cluster_config_array ts_config
+   global issue_913_queue issue_913_job issue_913_schedd_backup
+
+   get_schedd_config issue_913_schedd_backup
+   set schedd_conf(report_pjob_tickets) "true"
+   set schedd_conf(weight_urgency) "0.100000"
+   set schedd_conf(weight_waiting_time) "0.000000"
+   set_schedd_config schedd_conf
+
+   set issue_913_queue "cs913.q"
+   set issue_913_job 0
+   set queue_conf(slots) 2
+   add_queue $issue_913_queue [lindex $ts_config(execd_nodes) 0] queue_conf
+
+   return 0
+}
+
+## @brief delete the job and the queue of the check and restore the scheduler configuration
+#
+# @return none
+proc issue_913_cleanup {} {
+   global issue_913_queue issue_913_job issue_913_schedd_backup
+
+   if {$issue_913_job > 0} {
+      delete_job $issue_913_job 1
+   }
+   del_queue $issue_913_queue "" 1 1
+   set_schedd_config issue_913_schedd_backup
+
+   unset -nocomplain issue_913_queue issue_913_job issue_913_schedd_backup
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief read the priority and urgency values of every task of a job from qstat -g d -pri -urg
+#
+# The first thirteen columns are job-ID prior nurg npprior ntckts urg rrcontr wtcontr dlcontr ppri name
+# user state; the last column is the array task id. The job name of the check has no blanks.
+#
+# @param job_id the job id
+# @param values_var name of an array that gets, per task id, the list {prior nurg npprior ntckts urg
+#                   rrcontr wtcontr dlcontr ppri} under (<task>) and the state under (<task>,state)
+# @return the sorted list of task ids, an empty list if qstat failed
+proc issue_913_read_values {job_id values_var} {
+   upvar $values_var values
+
+   unset -nocomplain values
+   set output [start_sge_bin "qstat" "-u '*' -g d -pri -urg"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qstat -g d -pri -urg failed:\n$output"
+      return {}
+   }
+   set tasks {}
+   foreach line [split $output "\n"] {
+      if {[lindex $line 0] != $job_id} {
+         continue
+      }
+      set task [lindex $line end]
+      set values($task) [lrange $line 1 9]
+      set values($task,state) [lindex $line 12]
+      lappend tasks $task
+   }
+
+   return [lsort -integer $tasks]
+}
+
+## @brief wait until the tasks of a job are in the given states
+#
+# @param job_id the job id
+# @param expected list of task id and state pattern pairs, e.g. {1 r 2 *q*}
+# @param timeout timeout in seconds
+# @return 1 when all tasks reached their states, 0 on timeout
+proc issue_913_wait_for_task_states {job_id expected timeout} {
+   set timeout [ts_scale_timeout $timeout]
+   tsrec_poll_begin "tasks of job $job_id in states $expected" $timeout
+   set end [expr [clock seconds] + $timeout]
+   while {[clock seconds] < $end} {
+      issue_913_read_values $job_id values
+      set reached 1
+      foreach {task pattern} $expected {
+         if {![info exists values($task,state)] || ![string match $pattern $values($task,state)]} {
+            set reached 0
+            break
+         }
+      }
+      if {$reached} {
+         return 1
+      }
+      ts_log_progress
+      after 1000
+   }
+   issue_913_read_values $job_id values
+   ts_log_severe "tasks of job $job_id did not reach the states $expected:\n[array get values]"
+
+   return 0
+}
+
+## @brief wait for the next scheduling run: trigger one and let more than one schedule interval pass
+#
+# @return none
+proc issue_913_next_scheduling_run {} {
+   trigger_scheduling
+   after [expr [ts_scale_timeout 12] * 1000]
+}
+
+## @brief take the values of a job over three scheduling runs and compare them
+#
+# The reference is read after one scheduling run, which takes the last change of the job into account (e.g.
+# a hold resets the tickets of the task). Between two readings a scheduling run is triggered and more than
+# one schedule interval passes, so each reading follows at least one further run.
+#
+# @param job_id the job id
+# @param stage name of the stage, for the messages
+# @param values_var name of an array that gets the values of the last reading
+# @return 1 when the values were equal in all readings, 0 otherwise
+proc issue_913_stable_values {job_id stage values_var} {
+   upvar $values_var values
+
+   issue_913_next_scheduling_run
+   set reference_tasks [issue_913_read_values $job_id reference]
+   for {set run 1} {$run <= 3} {incr run} {
+      issue_913_next_scheduling_run
+      set tasks [issue_913_read_values $job_id values]
+      if {$tasks != $reference_tasks} {
+         ts_log_severe "$stage: the tasks of job $job_id changed in run $run: $reference_tasks -> $tasks"
+         return 0
+      }
+      foreach task $tasks {
+         if {$values($task) != $reference($task)} {
+            ts_log_severe "$stage: the values of task $job_id.$task changed in run $run:\
+                           $reference($task) -> $values($task)"
+            return 0
+         }
+      }
+   }
+
+   return 1
+}
+
+## @brief check the job urgency on every task line and the reset of the given held tasks
+#
+# @param job_id the job id
+# @param stage name of the stage, for the messages
+# @param values_var name of the array issue_913_read_values filled
+# @param held_tasks the task ids whose tickets and priority must be 0
+# @return none
+proc issue_913_check_values {job_id stage values_var held_tasks} {
+   upvar $values_var values
+
+   foreach name [array names values -regexp {^[0-9]+$}] {
+      # urg is the fifth value
+      set urg [lindex $values($name) 4]
+      if {![string is double -strict $urg] || $urg <= 0} {
+         ts_log_severe "$stage: the urgency of job $job_id on task $name is $urg, expected > 0"
+      }
+   }
+   foreach task $held_tasks {
+      set prior [lindex $values($task) 0]
+      set ntckts [lindex $values($task) 3]
+      if {$prior != 0 || $ntckts != 0} {
+         ts_log_severe "$stage: held task $job_id.$task shows prior $prior and ntckts $ntckts, expected 0"
+      }
+   }
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief an array job with running and held tasks keeps a stable urgency, the held tasks are reset
+#
+# Stage 1: task 1 running, task 2 enrolled and held, task 3 pending, task 4 held and not enrolled.
+# Stage 2: task 3 held as well, so the job has no pending task left.
+#
+# @return none
+proc issue_913_running_and_held_tasks {} {
+   global issue_913_queue issue_913_job
+
+   set issue_913_job [submit_job "-r y -q $issue_913_queue -N cs913 -t 1-4 -b y /bin/sleep 3600"]
+   if {$issue_913_job <= 0} {
+      return
+   }
+   set job_id $issue_913_job
+   trigger_scheduling
+   if {![issue_913_wait_for_task_states $job_id {1 r 2 r 3 qw 4 qw} 120]} {
+      return
+   }
+
+   # nothing else starts from now on; the running task keeps running in the disabled queue
+   disable_queue $issue_913_queue
+
+   # task 2 goes back to pending, enrolled, and is held there
+   set output [start_sge_bin "qmod" "-rj $job_id.2"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qmod -rj $job_id.2 failed:\n$output"
+      return
+   }
+   if {![issue_913_wait_for_task_states $job_id {1 r 2 *q*} 120]} {
+      return
+   }
+   foreach task {2 4} {
+      set output [start_sge_bin "qhold" "$job_id.$task"]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "qhold $job_id.$task failed:\n$output"
+         return
+      }
+   }
+   if {![issue_913_wait_for_task_states $job_id {1 r 2 h*q* 3 qw 4 hqw} 60]} {
+      return
+   }
+
+   # stage 1: running, held and pending tasks
+   if {![issue_913_stable_values $job_id "running, held and pending" values]} {
+      return
+   }
+   issue_913_check_values $job_id "running, held and pending" values {2}
+   set urgency [lrange $values(1) 1 1]
+   lappend urgency {*}[lrange $values(1) 4 7]
+
+   # stage 2: running and held tasks only
+   set output [start_sge_bin "qhold" "$job_id.3"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qhold $job_id.3 failed:\n$output"
+      return
+   }
+   if {![issue_913_wait_for_task_states $job_id {1 r 2 h*q* 3 hqw 4 hqw} 60]} {
+      return
+   }
+   if {![issue_913_stable_values $job_id "running and held" values]} {
+      return
+   }
+   issue_913_check_values $job_id "running and held" values {2 3 4}
+   set urgency_after [lrange $values(1) 1 1]
+   lappend urgency_after {*}[lrange $values(1) 4 7]
+   if {$urgency_after != $urgency} {
+      ts_log_severe "the urgency of job $job_id changed when its last pending task was held:\
+                     $urgency -> $urgency_after"
+   }
+}
