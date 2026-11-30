@@ -1,0 +1,164 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3273: sge_getpwnam_r() did not tell a user who does not exist from a failed lookup.
+#
+# The password entry lookups retried every failure, including a user who does not exist, and
+# logged nothing. Now a lookup is retried only when the name service fails, one second apart,
+# and a user who does not exist is reported at once.
+#
+# A failing name service can not be provoked in the testsuite, as it would affect every other
+# process of the host. The check covers the other case: sge_qmaster looks up a user who does not
+# exist when the global configuration names one as the user of a JSV script in jsv_url. The
+# modification must be refused with the message for a user who does not exist, it must not wait
+# for retries, and the configuration must stay as it was.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+# V91_BRANCH only until the fix is merged to master
+set check_version_range {"9.1.9" "9.2.0"}
+
+# define test's name and run level descriptions
+set check_name            "cs3273"
+set check_category        "BUG QMASTER QCONF VERIFIED"
+set check_description(0)  "sge_qmaster refuses a jsv_url naming a JSV user who does not exist,\
+                           at once and with the message for a missing user"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3273_setup
+set check_cleanup_function cs3273_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3273_jsv_user"
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Back up the global configuration and pick a user name which does not exist
+#
+# @return 0 on success, 99 if the chosen user name exists on the master host
+proc cs3273_setup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+   global cs3273_backup cs3273_user cs3273_max_seconds
+
+   # a lookup of a missing user is not retried, the qconf call has to return well before
+   # MAX_NIS_RETRIES lookups one second apart would take
+   set cs3273_max_seconds 5
+   set cs3273_user "ts_cs3273_no_such_user"
+
+   # getent exits 2 if the user does not exist
+   start_remote_prog $ts_config(master_host) $CHECK_USER "getent" "passwd $cs3273_user" \
+                     prg_exit_state 60 0 "" "" 0 0 0 0
+   if {$prg_exit_state != 2} {
+      ts_log_config "user $cs3273_user can be looked up on $ts_config(master_host)\
+                     (getent exit status $prg_exit_state)"
+      return 99
+   }
+
+   get_config cs3273_backup
+   return 0
+}
+
+## @brief Restore the global configuration
+proc cs3273_cleanup {} {
+   get_current_cluster_config_array ts_config
+   global cs3273_backup cs3273_user cs3273_max_seconds
+
+   reset_config cs3273_backup
+
+   unset -nocomplain cs3273_backup cs3273_user cs3273_max_seconds
+}
+
+# -------- local helper procedures ------------------------------------------
+
+## @brief Modify the global configuration with qconf -Mconf and expect a refusal
+#
+# Changes one attribute of the current global configuration, applies it with qconf -Mconf,
+# and checks that qconf fails with the expected message, returns within cs3273_max_seconds,
+# and that the attribute keeps its value.
+#
+# @param attribute the attribute to change
+# @param value     the value to set
+# @param expected  the expected message, a string match pattern
+proc cs3273_expect_refused {attribute value expected} {
+   get_current_cluster_config_array ts_config
+   global cs3273_max_seconds
+
+   get_config current
+   set old_value ""
+   if {[info exists current($attribute)]} {
+      set old_value $current($attribute)
+   }
+   set current($attribute) $value
+
+   set on_host [config_get_best_suited_admin_host]
+   # the tmpfile name is the name of the configuration
+   set tmpfile [dump_array_to_named_tmpfile current "global" $on_host]
+
+   set start [clock milliseconds]
+   set output [start_sge_bin "qconf" "-Mconf $tmpfile" $on_host]
+   set duration [expr {([clock milliseconds] - $start) / 1000.0}]
+   ts_log_fine "qconf -Mconf with $attribute $value took $duration s,\
+                exit status $prg_exit_state:\n$output"
+
+   if {$prg_exit_state == 0} {
+      ts_log_severe "qconf -Mconf accepted $attribute \"$value\":\n$output"
+   } elseif {![string match "*$expected*" $output]} {
+      ts_log_severe "qconf -Mconf with $attribute \"$value\" did not report\n$expected\n\
+                     but\n$output"
+   }
+   if {$duration > $cs3273_max_seconds} {
+      ts_log_severe "qconf -Mconf with $attribute \"$value\" took $duration s, the lookup of a user\
+                     who does not exist must not be retried"
+   }
+
+   get_config after
+   set new_value ""
+   if {[info exists after($attribute)]} {
+      set new_value $after($attribute)
+   }
+   if {$new_value ne $old_value} {
+      ts_log_severe "$attribute changed from \"$old_value\" to \"$new_value\" although the\
+                     modification was refused"
+   }
+}
+
+# -------- check functions ---------------------------------------------------
+
+## @brief jsv_url naming a JSV user who does not exist is refused
+proc cs3273_jsv_user {} {
+   global cs3273_user
+
+   # the script has to be an executable file on the master host, else the user is not looked up
+   set expected [translate_macro MSG_JSV_USER_EXIST_S $cs3273_user]
+   cs3273_expect_refused "jsv_url" "script:$cs3273_user@/bin/sh" $expected
+}
