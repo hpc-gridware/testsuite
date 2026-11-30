@@ -1049,6 +1049,14 @@ proc check_option_terse {} {
    }
 }
 
+## @brief Check the deadline contribution to the urgency of a job
+#
+# Submits a job with a deadline that falls in the middle of its runtime and samples
+# dlcontr while the job runs. Before the deadline the contribution is
+# weight_deadline divided by the seconds left, so it stays below weight_deadline
+# and does not fall; after the deadline it is weight_deadline.
+#
+# @return nothing; a deviation is reported with ts_log_severe
 proc check_deadline {} {
    global ts_config
    global test_host job_output_dir
@@ -1060,14 +1068,13 @@ proc check_deadline {} {
 
    # get command option string
    #
-   # Both the lead and the runtime grow with the load. The test has to catch
-   # dlcontr at 0 at least once before the deadline starts to bite, and its first
-   # sample comes after a submit that takes longer under 32 clusters on one host
-   # set (CS-2481). With a fixed minute that first sample can land after the
-   # deadline, dlcontr is then never seen at 0, and the test reports a defect
-   # that is none. Measured on the runner: dlcontr stays 0 while the deadline is
-   # in the future, then climbs to weight_deadline and stays there - so the job
-   # has to outlive its own deadline by a margin for the maximum to be seen too.
+   # Both the lead and the runtime grow with the load: the first sample comes
+   # after a submit that takes longer under 32 clusters on one host set
+   # (CS-2481), and the test needs samples well before the deadline. While the
+   # deadline is in the future, dlcontr is weight_deadline divided by the seconds
+   # left (0 until the first scheduling run has set it), then it is
+   # weight_deadline - so the job has to outlive its own deadline by a margin
+   # for the maximum to be seen too.
    set dl_lead [ts_scale_timeout 60]
    set dl_runtime [expr {$dl_lead * 2}]
    set then [expr {[clock seconds] + $dl_lead}]
@@ -1085,13 +1092,27 @@ proc check_deadline {} {
    # now job is in queueing system (get timestamp now)
    ts_log_fine "monitoring job $job_id"
 
-   set dlcontr_min 999999999
+   # a sample taken this close to the deadline may already show weight_deadline,
+   # the divisor is at least one second
+   set early_end [expr {$then - 5}]
+   set early_samples 0
+   set early_max 0
+   set dlcontr_prev 0
+   set dlcontr_fell ""
    set dlcontr_max 0
    while {[get_urgency_job_info ""] == 1 && $job_info(index) == $job_id} {
+      set sampled [clock seconds]
       set dlcontr $job_info($job_id,dlcontr)
       ts_log_fine "job has deadline $job_info($job_id,deadline), dlcontr $dlcontr"
-      if {$dlcontr < $dlcontr_min} {
-         set dlcontr_min $dlcontr
+      if {$dlcontr < $dlcontr_prev && $dlcontr_fell == ""} {
+         set dlcontr_fell "dlcontr fell from $dlcontr_prev to $dlcontr"
+      }
+      set dlcontr_prev $dlcontr
+      if {$sampled < $early_end} {
+         incr early_samples
+         if {$dlcontr > $early_max} {
+            set early_max $dlcontr
+         }
       }
       if {$dlcontr > $dlcontr_max} {
          set dlcontr_max $dlcontr
@@ -1108,12 +1129,17 @@ proc check_deadline {} {
    # and now analyze the deadline policy info
    get_schedd_config schedd_config
 
-   ts_log_fine "minimum dlcontr was $dlcontr_min"
+   ts_log_fine "$early_samples samples before the deadline, their maximum dlcontr was $early_max"
    ts_log_fine "maximum dlcontr was $dlcontr_max"
    ts_log_fine "weight_deadline is  $schedd_config(weight_deadline)"
 
-   if {$dlcontr_min != 0} {
-      ts_log_severe "expected a minimum dlcontr of 0, but got $dlcontr_min"
+   if {$early_samples == 0} {
+      ts_log_severe "no dlcontr sample was taken before the deadline"
+   } elseif {$early_max >= $schedd_config(weight_deadline)} {
+      ts_log_severe "expected dlcontr below $schedd_config(weight_deadline) before the deadline, but got $early_max"
+   }
+   if {$dlcontr_fell != ""} {
+      ts_log_severe "expected dlcontr not to fall while the job runs, but $dlcontr_fell"
    }
    if {$dlcontr_max != $schedd_config(weight_deadline)} {
       ts_log_severe "expected a maximum dlcontr of $schedd_config(weight_deadline), but got $dlcontr_max"
