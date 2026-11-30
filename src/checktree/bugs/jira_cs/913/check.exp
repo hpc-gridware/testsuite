@@ -29,6 +29,10 @@
 # starts. It compares the qstat -pri -urg values of all tasks over three scheduling runs, then holds the
 # pending task too and compares again: the urgency of the job stays, it is never 0, and the held tasks
 # show 0 tickets and priority.
+#
+# qmaster sends the urgency and tickets events only when a value qstat shows changes. With the job in that
+# stable state, qevent sees no urgency or tickets event of the job over two scheduling runs; releasing the
+# held pending task changes the template tickets and brings a tickets event again.
 
 # define global variable in this namespace
 global check_name
@@ -60,17 +64,31 @@ lappend check_functions "issue_913_running_and_held_tasks"
 ## @brief set the scheduler configuration the check relies on and add its queue, two slots on one host
 #
 # The pending tickets are reported, the urgency has a weight and the waiting time none, so the values do not
-# change between scheduling runs. The previous scheduler configuration is saved for the cleanup.
+# change between scheduling runs. The share tree and the functional policy get no tickets: a running task
+# would otherwise get share tree or functional tickets whose shares change with the usage and the other jobs of
+# the cluster, and its tickets event would come although nothing of the check changed; the job has no override
+# tickets and no deadline. The previous scheduler configuration is saved for the cleanup.
 #
-# @return 0 on success
+# @return 0 on success, 99 when the qevent test binary does not exist
 proc issue_913_setup {} {
    get_current_cluster_config_array ts_config
-   global issue_913_queue issue_913_job issue_913_schedd_backup
+   global CHECK_USER
+   global issue_913_queue issue_913_job issue_913_schedd_backup issue_913_qevent issue_913_qevent_sid
+
+   set issue_913_qevent_sid {}
+   set issue_913_qevent [get_test_or_source_path "qevent" $ts_config(master_host)]
+   if {![is_remote_file $ts_config(master_host) $CHECK_USER $issue_913_qevent]} {
+      ts_log_config "the qevent test binary does not exist as\
+                     $issue_913_qevent on host $ts_config(master_host)"
+      return 99
+   }
 
    get_schedd_config issue_913_schedd_backup
    set schedd_conf(report_pjob_tickets) "true"
    set schedd_conf(weight_urgency) "0.100000"
    set schedd_conf(weight_waiting_time) "0.000000"
+   set schedd_conf(weight_tickets_share) "0"
+   set schedd_conf(weight_tickets_functional) "0"
    set_schedd_config schedd_conf
 
    set issue_913_queue "cs913.q"
@@ -81,19 +99,20 @@ proc issue_913_setup {} {
    return 0
 }
 
-## @brief delete the job and the queue of the check and restore the scheduler configuration
+## @brief stop qevent, delete the job and the queue of the check and restore the scheduler configuration
 #
 # @return none
 proc issue_913_cleanup {} {
-   global issue_913_queue issue_913_job issue_913_schedd_backup
+   global issue_913_queue issue_913_job issue_913_schedd_backup issue_913_qevent issue_913_qevent_sid
 
+   issue_913_stop_qevent
    if {$issue_913_job > 0} {
       delete_job $issue_913_job 1
    }
    del_queue $issue_913_queue "" 1 1
    set_schedd_config issue_913_schedd_backup
 
-   unset -nocomplain issue_913_queue issue_913_job issue_913_schedd_backup
+   unset -nocomplain issue_913_queue issue_913_job issue_913_schedd_backup issue_913_qevent issue_913_qevent_sid
 }
 
 # ---------------------------------------------------------------------------
@@ -161,6 +180,90 @@ proc issue_913_wait_for_task_states {job_id expected timeout} {
    ts_log_severe "tasks of job $job_id did not reach the states $expected:\n[array get values]"
 
    return 0
+}
+
+## @brief start qevent -am, which prints every event, and read what it prints at its registration
+#
+# @return the spawn id of qevent, an empty string when it could not be started
+proc issue_913_start_qevent {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER issue_913_qevent issue_913_qevent_sid
+
+   set issue_913_qevent_sid [open_remote_spawn_process $ts_config(master_host) $CHECK_USER \
+                                                       $issue_913_qevent "-am"]
+   if {[llength $issue_913_qevent_sid] < 2} {
+      ts_log_severe "cannot start $issue_913_qevent on host $ts_config(master_host)"
+      set issue_913_qevent_sid {}
+      return ""
+   }
+   set sp_id [lindex $issue_913_qevent_sid 1]
+   # the registration brings the total update, the *_LIST events
+   issue_913_read_qevent $sp_id 5
+
+   return $sp_id
+}
+
+## @brief stop qevent if it runs
+#
+# @return none
+proc issue_913_stop_qevent {} {
+   get_current_cluster_config_array ts_config
+   global issue_913_qevent_sid
+
+   if {[info exists issue_913_qevent_sid] && [llength $issue_913_qevent_sid] >= 2} {
+      ts_send [lindex $issue_913_qevent_sid 1] "\003" $ts_config(master_host)
+      close_spawn_process $issue_913_qevent_sid
+   }
+   set issue_913_qevent_sid {}
+}
+
+## @brief read what qevent prints for the given time
+#
+# @param sp_id spawn id of qevent
+# @param seconds how long to read
+# @return the lines qevent printed; reading ends early when qevent ended
+proc issue_913_read_qevent {sp_id seconds} {
+   set text ""
+   set end [expr {[clock seconds] + $seconds}]
+   while {[clock seconds] < $end} {
+      set timeout [expr {max(1, $end - [clock seconds])}]
+      expect {
+         -i $sp_id eof {
+            ts_log_severe "qevent ended unexpectedly"
+            break
+         }
+         -i $sp_id timeout {
+         }
+         -i $sp_id -re {[^\n]*\n} {
+            append text $expect_out(0,string)
+         }
+      }
+   }
+
+   return $text
+}
+
+## @brief the urgency and tickets events of a job qevent printed while scheduling runs passed
+#
+# @param sp_id spawn id of qevent
+# @param job_id the job id
+# @param runs the number of scheduling runs to wait for
+# @return the lines of the urgency and tickets events of the job, one per element
+proc issue_913_priority_events {sp_id job_id runs} {
+   set text ""
+   for {set run 1} {$run <= $runs} {incr run} {
+      trigger_scheduling
+      append text [issue_913_read_qevent $sp_id [expr {[ts_scale_timeout 12]}]]
+   }
+   set events {}
+   foreach line [split $text "\n"] {
+      # e.g. "25. EVENT MOD JOB_URGENCY 94 (# 2584)" or "26. EVENT MOD JATASK_TICKETS 94.1 (# 2584)"
+      if {[regexp "EVENT MOD (JOB_URGENCY|JATASK_TICKETS) $job_id\(\\.\[0-9\]+\)?( |\$)" $line]} {
+         lappend events [string trim $line]
+      }
+   }
+
+   return $events
 }
 
 ## @brief wait for the next scheduling run: trigger one and let more than one schedule interval pass
@@ -239,6 +342,8 @@ proc issue_913_check_values {job_id stage values_var held_tasks} {
 #
 # Stage 1: task 1 running, task 2 enrolled and held, task 3 pending, task 4 held and not enrolled.
 # Stage 2: task 3 held as well, so the job has no pending task left.
+# Stage 3: in the stable state of stage 2 qmaster sends no urgency or tickets event of the job; releasing
+# task 3 again changes the template tickets and sends a tickets event.
 #
 # @return none
 proc issue_913_running_and_held_tasks {} {
@@ -304,4 +409,25 @@ proc issue_913_running_and_held_tasks {} {
       ts_log_severe "the urgency of job $job_id changed when its last pending task was held:\
                      $urgency -> $urgency_after"
    }
+
+   # stage 3: no events while nothing changes, an event when something does
+   set sp_id [issue_913_start_qevent]
+   if {$sp_id == ""} {
+      return
+   }
+   set events [issue_913_priority_events $sp_id $job_id 2]
+   if {[llength $events] != 0} {
+      ts_log_severe "qmaster sent urgency or tickets events of job $job_id although no value changed:\n\
+                     [join $events "\n"]"
+   }
+   set output [start_sge_bin "qrls" "$job_id.3"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qrls $job_id.3 failed:\n$output"
+      return
+   }
+   set events [issue_913_priority_events $sp_id $job_id 1]
+   if {[lsearch -regexp $events {JATASK_TICKETS}] < 0} {
+      ts_log_severe "qmaster sent no tickets event of job $job_id after its pending task was released"
+   }
+   issue_913_stop_qevent
 }
