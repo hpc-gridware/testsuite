@@ -125,6 +125,10 @@ lappend generic_module_tests {test_sched_complex_schedd "9.2.0" 0 ""}
 lappend generic_module_tests {test_spool_flatfile_fields "9.2.0" 0 ""}
 # CS-913: the priority data events sgeE_JOB_URGENCY_MOD and sgeE_JATASK_TICKETS_MOD in the job mirror
 lappend generic_module_tests {test_mir_priority_events "9.2.0" 0 ""}
+# CS-913: the ticket orders carry the job urgency and the task tickets as sub-objects
+lappend generic_module_tests {test_sched_ticket_orders "9.2.0" 0 ""}
+# CS-913: the event master leaves the job urgency and the task tickets out of the modify events
+lappend generic_module_tests {test_evm_event_payload "9.2.0" 0 ""}
 
 # the levels of binaries which the version of the cluster does not have are left out
 # when the check tree is read, see ocs_module_test_set_version_ranges
@@ -155,6 +159,8 @@ set check_description(18) "test_execd_load_sensor"
 set check_description(19) "test_sched_complex_schedd"
 set check_description(20) "test_spool_flatfile_fields"
 set check_description(21) "test_mir_priority_events"
+set check_description(22) "test_sched_ticket_orders"
+set check_description(23) "test_evm_event_payload"
 
 set check_functions {}
 lappend check_functions "generic_module_tests_run"
