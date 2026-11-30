@@ -247,9 +247,10 @@ proc spool_database_get_password {} {
 # (CS-3249): start_remote_prog logs the command line and every error report
 # prints the arguments of the procedures on the stack. So the statements go into
 # a file that holds no password, and psql reads the password from the environment
-# with \getenv (psql 15 or newer) and inserts it as a quoted literal
-# (:'variable'), which only works in statements read from a file, not in those
-# given with -c.
+# and inserts it as a quoted literal (:'variable'), which only works in
+# statements read from a file, not in those given with -c. The variable is set
+# with a backquoted printf rather than with \getenv, which needs psql 15: the
+# database host of the lab runs psql 14.
 #
 # @return 0 on success, -1 on error
 proc spool_database_init {} {
@@ -295,7 +296,7 @@ proc spool_database_init {} {
                        WHERE datname = '$db_name' AND pid <> pg_backend_pid();"
    lappend statements "DROP DATABASE IF EXISTS $db_name;"
    lappend statements "DROP ROLE IF EXISTS $db_user;"
-   lappend statements "\\getenv spool_role_pw SPOOL_ROLE_PASSWORD"
+   lappend statements "\\set spool_role_pw `printf '%s' \"\$SPOOL_ROLE_PASSWORD\"`"
    lappend statements "CREATE ROLE $db_user LOGIN PASSWORD :'spool_role_pw';"
    lappend statements "GRANT $db_user TO $base_user;"
    lappend statements "CREATE DATABASE $db_name OWNER $db_user;"
