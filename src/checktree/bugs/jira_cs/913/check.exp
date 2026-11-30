@@ -36,7 +36,7 @@
 #
 # Jobs excluded by maxujobs are split off after the urgency and ticket calculation; qstat shows their computed
 # urgency, not 0. A user with one running job and maxujobs 1 has two pending jobs that would fit into the free
-# slot of the queue; both stay pending and show the urgency of the running job.
+# slot of the queue; both stay pending and show the urgency and the normalized urgency of the running job.
 
 # define global variable in this namespace
 global check_name
@@ -293,8 +293,8 @@ proc issue_913_priority_events {sp_id job_id runs} {
    }
    set events {}
    foreach line [split $text "\n"] {
-      # e.g. "25. EVENT MOD JOB_URGENCY 94 (# 2584)" or "26. EVENT MOD JATASK_TICKETS 94.1 (# 2584)"
-      if {[regexp "EVENT MOD (JOB_URGENCY|JATASK_TICKETS) $job_id\(\\.\[0-9\]+\)?( |\$)" $line]} {
+      # e.g. "25. EVENT MOD JOB_URGENCY 94 (# 2584)" or "26. EVENT MOD JOB_TICKETS 94.1 (# 2584)"
+      if {[regexp "EVENT MOD (JOB_URGENCY|JOB_TICKETS) $job_id\(\\.\[0-9\]+\)?( |\$)" $line]} {
          lappend events [string trim $line]
       }
    }
@@ -462,7 +462,7 @@ proc issue_913_running_and_held_tasks {} {
       return
    }
    set events [issue_913_priority_events $sp_id $job_id 1]
-   if {[lsearch -regexp $events {JATASK_TICKETS}] < 0} {
+   if {[lsearch -regexp $events {JOB_TICKETS}] < 0} {
       ts_log_severe "qmaster sent no tickets event of job $job_id after its pending task was released"
    }
    issue_913_stop_qevent
@@ -474,7 +474,8 @@ proc issue_913_running_and_held_tasks {} {
 # enabled again. With maxujobs 1 a first job of the user starts, two further jobs of the user stay pending
 # although the free slot would take one of them. Waiting time and deadline have no weight (setup), so the
 # urgency of every job is the resource request contribution of its one slot, the same for all three jobs and
-# the same in every scheduling run.
+# the same in every scheduling run. The normalized urgency maps the urgency onto the range between the lowest
+# and the highest urgency of all jobs; with only these three jobs that range is empty and every job gets 0.5.
 #
 # @return none
 proc issue_913_maxujobs_excluded {} {
@@ -518,10 +519,16 @@ proc issue_913_maxujobs_excluded {} {
       ts_log_severe "job $running is not running any more: $running_values(state)"
       return
    }
-   # urg is the fifth value
+   # nurg is the second value, urg the fifth
+   set running_nurg [lindex $running_values(values) 1]
    set running_urg [lindex $running_values(values) 4]
    if {![string is double -strict $running_urg] || $running_urg <= 0} {
       ts_log_severe "the urgency of the running job $running is $running_urg, expected > 0"
+      return
+   }
+   if {![string is double -strict $running_nurg] || $running_nurg != 0.5} {
+      ts_log_severe "the normalized urgency of the running job $running is $running_nurg, expected 0.5 for\
+                     jobs of the same urgency"
       return
    }
    foreach job_id $excluded {
@@ -535,6 +542,11 @@ proc issue_913_maxujobs_excluded {} {
       if {$urg != $running_urg} {
          ts_log_severe "the job $job_id excluded by maxujobs shows the urgency $urg, expected the computed\
                         urgency $running_urg of the running job"
+      }
+      set nurg [lindex $job_values(values) 1]
+      if {$nurg != $running_nurg} {
+         ts_log_severe "the job $job_id excluded by maxujobs shows the normalized urgency $nurg, expected the\
+                        computed normalized urgency $running_nurg of the running job"
       }
    }
 }
