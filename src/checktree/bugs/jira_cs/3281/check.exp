@@ -1,0 +1,145 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3281: with delegated file staging the shepherd called realloc() on the output paths it had
+# taken from its configuration.
+#
+# When a job's output or error path names a file, the shepherd used the configuration value itself
+# as the path and later reallocated it to point the job at the copy in its TMPDIR. That memory
+# belongs to the configuration's string objects, so the realloc() was undefined behaviour.
+#
+# Delegated file staging is only reachable through DRMAA (DRMAA_TRANSFER_FILES), so the jobs are
+# submitted with test_drmaa ST_TRANSFER_FILES_RUN_JOB, which fails unless the job ran and exited
+# with 0. Nothing is written to the paths - the job writes into its TMPDIR, and without a staging
+# prolog/epilog nothing copies the files back.
+#
+# Limit: this check covers the staging paths of the shepherd, it does not catch the old defect.
+# The shepherd's child execs the job right after the realloc(), so the heap damage stays silent;
+# a shepherd without the fix passed this check too (verified on 2026-11-30). Making the old defect
+# visible would take a memory checker such as AddressSanitizer. The directory case never took the faulty
+# branch - a directory path was a malloc'ed buffer, which realloc() may resize - and is coverage
+# only.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3281"
+set check_category        "BUG SHEPHERD DRMAA TESTBIN VERIFIED"
+set check_description(0)  "a DRMAA job with delegated file staging runs when its output and error\
+                           paths name a file or a directory"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3281_setup
+set check_cleanup_function cs3281_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3281_output_file_merged"
+lappend check_functions "cs3281_output_and_error_file"
+lappend check_functions "cs3281_output_and_error_directory"
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Enable delegated file staging and pick the host test_drmaa runs on
+#
+# @return nothing
+proc cs3281_setup {} {
+   get_current_cluster_config_array ts_config
+   global cs3281_config cs3281_host
+
+   set cs3281_host [lindex $ts_config(execd_nodes) 0]
+
+   get_config cs3281_config
+   set new_config(delegated_file_staging) "true"
+   set_config new_config
+}
+
+## @brief Remove the jobs and restore the global configuration
+#
+# @return nothing
+proc cs3281_cleanup {} {
+   global cs3281_config cs3281_host
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs 60
+
+   reset_config cs3281_config
+
+   unset -nocomplain cs3281_config cs3281_host
+}
+
+# -------- test procedures ---------------------------------------------------
+
+## @brief Submit one job with file staging through test_drmaa and require that it ran
+#
+# test_drmaa ST_TRANSFER_FILES_RUN_JOB exits 0 only when the job ran and exited with 0.
+#
+# @param flags the DRMAA_TRANSFER_FILES value, e.g. "oe"
+# @param join "y" to merge stderr into stdout, else "n"
+# @param output_path the DRMAA output path, ":<path>" for the submit host
+# @param error_path the DRMAA error path, or "nullptr" for none
+# @return nothing; reports a failure through ts_log_severe
+proc cs3281_run_job {flags join output_path error_path} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER cs3281_host
+
+   set job "$ts_config(product_root)/examples/jobs/sleeper.sh"
+   set arguments "ST_TRANSFER_FILES_RUN_JOB $job $flags $join nullptr $output_path $error_path"
+   set output [start_test_bin "test_drmaa" $arguments $cs3281_host $CHECK_USER prg_exit_state 300]
+   ts_log_fine "test_drmaa $arguments: exit state $prg_exit_state\n$output"
+   if {$prg_exit_state != 0} {
+      ts_log_severe "test_drmaa $arguments on host $cs3281_host failed with $prg_exit_state, the job did not run\
+                     with file staging:\n$output"
+   }
+}
+
+## @brief stdout staged into a file, stderr merged into it
+#
+# @return nothing
+proc cs3281_output_file_merged {} {
+   cs3281_run_job "o" "y" ":/tmp/cs3281.o" "nullptr"
+}
+
+## @brief stdout and stderr staged into separate files
+#
+# @return nothing
+proc cs3281_output_and_error_file {} {
+   cs3281_run_job "oe" "n" ":/tmp/cs3281.o" ":/tmp/cs3281.e"
+}
+
+## @brief stdout and stderr staged into a directory, the shepherd appends the file names
+#
+# @return nothing
+proc cs3281_output_and_error_directory {} {
+   cs3281_run_job "oe" "n" ":/tmp" ":/tmp"
+}
