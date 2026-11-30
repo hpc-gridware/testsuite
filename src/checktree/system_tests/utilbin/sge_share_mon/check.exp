@@ -401,6 +401,11 @@ proc share_mon_usage_time_stamp {} {
    global have_share_tree
    global submitted_jobs
 
+   # the usage_time of project nodes has been fixed in 9.1.3 (CS-2317)
+   if {![is_version_in_range "9.1.3"]} {
+      return
+   }
+
    if {!$have_share_tree} {
       return
    }
