@@ -36,7 +36,7 @@ set module_tests_with_report {test_comm_xml_parse test_sgeobj_rsmap test_sgeobj_
                               test_cull_lazy test_cull_descr test_cull_plugin
                               test_uti_cpp_features test_uti_exception test_sgeobj_AnswerException
                               test_sgeobj_unique_keys test_sgeobj_priority_key
-                              test_sgeobj_priority_data}
+                              test_sgeobj_priority_data test_mir_priority_events}
 
 ## @brief Leave out the levels whose binary the version of the cluster does not have
 #
