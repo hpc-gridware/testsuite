@@ -40,8 +40,7 @@ global check_root_access_needs
 global check_version_range
 
 set check_root_access_needs "no"
-# V91_BRANCH only until the fix is merged to master
-set check_version_range {"9.1.9" "9.2.0"}
+set check_version_range "9.1.9"
 
 # define test's name and run level descriptions
 set check_name            "cs3273"
@@ -104,7 +103,9 @@ proc cs3273_cleanup {} {
 #
 # Changes one attribute of the current global configuration, applies it with qconf -Mconf,
 # and checks that qconf fails with the expected message, returns within cs3273_max_seconds,
-# and that the attribute keeps its value.
+# and that the configuration keeps its value.
+# From 9.2 on, jsv_url is the entry url of jsv_params (CS-2568): the change is translated,
+# and jsv_params is the attribute that has to keep its value.
 #
 # @param attribute the attribute to change
 # @param value     the value to set
@@ -114,11 +115,19 @@ proc cs3273_expect_refused {attribute value expected} {
    global cs3273_max_seconds
 
    get_config current
-   set old_value ""
-   if {[info exists current($attribute)]} {
-      set old_value $current($attribute)
+   set change($attribute) $value
+   set compared $attribute
+   if {[is_version_in_range "9.2.0"] && $attribute eq "jsv_url"} {
+      config_translate_jsv_attributes change current
+      set compared "jsv_params"
    }
-   set current($attribute) $value
+   set old_value ""
+   if {[info exists current($compared)]} {
+      set old_value $current($compared)
+   }
+   foreach name [array names change] {
+      set current($name) $change($name)
+   }
 
    set on_host [config_get_best_suited_admin_host]
    # the tmpfile name is the name of the configuration
@@ -143,11 +152,11 @@ proc cs3273_expect_refused {attribute value expected} {
 
    get_config after
    set new_value ""
-   if {[info exists after($attribute)]} {
-      set new_value $after($attribute)
+   if {[info exists after($compared)]} {
+      set new_value $after($compared)
    }
    if {$new_value ne $old_value} {
-      ts_log_severe "$attribute changed from \"$old_value\" to \"$new_value\" although the\
+      ts_log_severe "$compared changed from \"$old_value\" to \"$new_value\" although the\
                      modification was refused"
    }
 }
