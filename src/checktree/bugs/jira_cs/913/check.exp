@@ -34,9 +34,15 @@
 # stable state, qevent sees no urgency or tickets event of the job over two scheduling runs; releasing the
 # held pending task changes the template tickets and brings a tickets event again.
 #
-# Jobs excluded by maxujobs are split off after the urgency and ticket calculation; qstat shows their computed
-# urgency, not 0. A user with one running job and maxujobs 1 has two pending jobs that would fit into the free
-# slot of the queue; both stay pending and show the urgency and the normalized urgency of the running job.
+# A rescheduled job put on hold loses the tickets of its enrolled task (CS-3279): after qmod -rj the task stays
+# enrolled with the tickets it had while running, and qhold resets them like the urgency of the job.
+#
+# Jobs held back by maxujobs are not dispatched and show 0 for the urgency, the tickets and the priority, as in
+# 9.1. A user with one running job and maxujobs 1 has two pending jobs that would fit into the free slot of the
+# queue; both stay pending and show 0.
+#
+# The running task of an array job keeps the urgency of the job when its other tasks are held back by maxujobs
+# (CS-3280); stage 2 of the first check covers the same for held tasks.
 
 # define global variable in this namespace
 global check_name
@@ -60,7 +66,9 @@ set check_cleanup_function issue_913_cleanup
 
 set check_functions {}
 lappend check_functions "issue_913_running_and_held_tasks"
+lappend check_functions "issue_913_rescheduled_and_held"
 lappend check_functions "issue_913_maxujobs_excluded"
+lappend check_functions "issue_913_maxujobs_array"
 
 # ---------------------------------------------------------------------------
 # setup / cleanup
@@ -79,10 +87,10 @@ proc issue_913_setup {} {
    get_current_cluster_config_array ts_config
    global CHECK_USER
    global issue_913_queue issue_913_job issue_913_schedd_backup issue_913_qevent issue_913_qevent_sid
-   global issue_913_maxujobs_jobs
+   global issue_913_other_jobs
 
    set issue_913_qevent_sid {}
-   set issue_913_maxujobs_jobs {}
+   set issue_913_other_jobs {}
    set issue_913_qevent [get_test_or_source_path "qevent" $ts_config(master_host)]
    if {![is_remote_file $ts_config(master_host) $CHECK_USER $issue_913_qevent]} {
       ts_log_config "the qevent test binary does not exist as\
@@ -113,20 +121,20 @@ proc issue_913_setup {} {
 # @return none
 proc issue_913_cleanup {} {
    global issue_913_queue issue_913_job issue_913_schedd_backup issue_913_qevent issue_913_qevent_sid
-   global issue_913_maxujobs_jobs
+   global issue_913_other_jobs
 
    issue_913_stop_qevent
    if {$issue_913_job > 0} {
       delete_job $issue_913_job 1
    }
-   foreach job_id $issue_913_maxujobs_jobs {
-      delete_job $job_id 1
+   foreach job_id $issue_913_other_jobs {
+      delete_job $job_id 1 0 0
    }
    del_queue $issue_913_queue "" 1 1
    set_schedd_config issue_913_schedd_backup
 
    unset -nocomplain issue_913_queue issue_913_job issue_913_schedd_backup issue_913_qevent issue_913_qevent_sid
-   unset -nocomplain issue_913_maxujobs_jobs
+   unset -nocomplain issue_913_other_jobs
 }
 
 # ---------------------------------------------------------------------------
@@ -310,6 +318,37 @@ proc issue_913_next_scheduling_run {} {
    after [expr [ts_scale_timeout 12] * 1000]
 }
 
+## @brief wait until the given tasks of a job show priority and normalized tickets 0
+#
+# A task rescheduled with qmod -rj stays deferred until its execd reports the job again (up to
+# load_report_time later); only then does the scheduler see it in its hold split and reset it.
+#
+# @param job_id the job id
+# @param tasks the task ids that must reach 0
+# @param timeout seconds to wait, scaled with the timeout factor
+# @return 1 when all tasks show 0, 0 after the timeout (logged as severe)
+proc issue_913_wait_for_reset {job_id tasks timeout} {
+   set end [expr {[clock seconds] + [ts_scale_timeout $timeout]}]
+   while {[clock seconds] < $end} {
+      issue_913_read_values $job_id values
+      set done 1
+      foreach task $tasks {
+         if {![info exists values($task)] ||
+             ![issue_913_all_zero [list [lindex $values($task) 0] [lindex $values($task) 3]]]} {
+            set done 0
+            break
+         }
+      }
+      if {$done} {
+         return 1
+      }
+      after 1000
+   }
+   ts_log_severe "the tasks $tasks of job $job_id were not reset within $timeout seconds"
+
+   return 0
+}
+
 ## @brief take the values of a job over three scheduling runs and compare them
 #
 # The reference is read after one scheduling run, which takes the last change of the job into account (e.g.
@@ -370,6 +409,88 @@ proc issue_913_check_values {job_id stage values_var held_tasks} {
    }
 }
 
+## @brief delete the jobs of the earlier check functions and enable the queue again
+#
+# @return none
+proc issue_913_clean_slate {} {
+   global issue_913_queue issue_913_job issue_913_other_jobs
+
+   if {$issue_913_job > 0} {
+      delete_job $issue_913_job 1
+      set issue_913_job 0
+   }
+   foreach job_id $issue_913_other_jobs {
+      delete_job $job_id 1 0 0
+   }
+   set issue_913_other_jobs {}
+   enable_queue $issue_913_queue
+}
+
+## @brief wait until a job that is not an array job is in the given state
+#
+# @param job_id the job id
+# @param pattern the state pattern, e.g. *q*
+# @param timeout timeout in seconds
+# @return 1 when the job reached the state, 0 on timeout
+proc issue_913_wait_for_job_state {job_id pattern timeout} {
+   set timeout [ts_scale_timeout $timeout]
+   tsrec_poll_begin "job $job_id in state $pattern" $timeout
+   set end [expr [clock seconds] + $timeout]
+   while {[clock seconds] < $end} {
+      issue_913_read_job_values $job_id job_values
+      if {[string match $pattern $job_values(state)]} {
+         return 1
+      }
+      ts_log_progress
+      after 1000
+   }
+   ts_log_severe "job $job_id did not reach the state $pattern, it is in state '$job_values(state)'"
+
+   return 0
+}
+
+## @brief the tickets of a job that is not an array job, from the tckts column of qstat -g d -ext
+#
+# The first eight columns are job-ID prior ntckts name user project department state. The columns cpu, mem and
+# io follow for a running job - as values, or as NA before its first usage report - so the tckts column is the
+# twelfth for a running job and the ninth otherwise.
+#
+# @param job_id the job id
+# @return the tickets, an empty string when qstat shows no line of the job or failed
+proc issue_913_read_tickets {job_id} {
+   set output [start_sge_bin "qstat" "-u '*' -g d -ext"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qstat -g d -ext failed:\n$output"
+      return ""
+   }
+   foreach line [split $output "\n"] {
+      if {[lindex $line 0] != $job_id} {
+         continue
+      }
+      set column [lindex $line 8]
+      if {[string first ":" $column] >= 0 || $column == "NA"} {
+         return [lindex $line 11]
+      }
+      return [lindex $line 8]
+   }
+
+   return ""
+}
+
+## @brief whether every value of a list is a number equal to 0
+#
+# @param values the values
+# @return 1 when all values are 0, 0 otherwise
+proc issue_913_all_zero {values} {
+   foreach value $values {
+      if {![string is double -strict $value] || $value != 0} {
+         return 0
+      }
+   }
+
+   return 1
+}
+
 # ---------------------------------------------------------------------------
 # checks
 # ---------------------------------------------------------------------------
@@ -419,6 +540,9 @@ proc issue_913_running_and_held_tasks {} {
    }
 
    # stage 1: running, held and pending tasks
+   if {![issue_913_wait_for_reset $job_id {2} 60]} {
+      return
+   }
    if {![issue_913_stable_values $job_id "running, held and pending" values]} {
       return
    }
@@ -468,24 +592,84 @@ proc issue_913_running_and_held_tasks {} {
    issue_913_stop_qevent
 }
 
-## @brief jobs excluded by maxujobs show the urgency the scheduler computed for them, not 0
+## @brief a rescheduled job put on hold loses the tickets of its enrolled task (CS-3279)
 #
-# The queue of the check gets one free slot: the job of the first check function is deleted and the queue is
+# The job gets override tickets while it runs. qmod -rj makes it pending again, its task stays enrolled with the
+# tickets it had; the queue is disabled first, so the job does not start again before qhold. Up to 9.1 qstat kept
+# showing these tickets for the held job.
+#
+# @return none
+proc issue_913_rescheduled_and_held {} {
+   global issue_913_queue issue_913_other_jobs
+
+   issue_913_clean_slate
+   set job_id [submit_job "-r y -q $issue_913_queue -N cs913rj -b y /bin/sleep 3600"]
+   if {$job_id <= 0} {
+      return
+   }
+   lappend issue_913_other_jobs $job_id
+   trigger_scheduling
+   if {[wait_for_jobstart $job_id "cs913rj" 120] != 0} {
+      return
+   }
+   set output [start_sge_bin "qalter" "-ot 1000 $job_id"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qalter -ot 1000 $job_id failed:\n$output"
+      return
+   }
+   issue_913_next_scheduling_run
+   set tickets [issue_913_read_tickets $job_id]
+   if {![string is double -strict $tickets] || $tickets <= 0} {
+      ts_log_severe "the running job $job_id with override tickets shows the tickets '$tickets', expected > 0"
+      return
+   }
+
+   disable_queue $issue_913_queue
+   set output [start_sge_bin "qmod" "-rj $job_id"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qmod -rj $job_id failed:\n$output"
+      return
+   }
+   if {![issue_913_wait_for_job_state $job_id "*q*" 120]} {
+      return
+   }
+   set output [start_sge_bin "qhold" "$job_id"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qhold $job_id failed:\n$output"
+      return
+   }
+   if {![issue_913_wait_for_job_state $job_id "h*q*" 60]} {
+      return
+   }
+
+   issue_913_next_scheduling_run
+   issue_913_next_scheduling_run
+   set tickets [issue_913_read_tickets $job_id]
+   if {![issue_913_all_zero [list $tickets]]} {
+      ts_log_severe "the rescheduled and held job $job_id shows the tickets '$tickets' it had while running,\
+                     expected 0"
+   }
+   issue_913_read_job_values $job_id job_values
+   # prior is the first value, ntckts the fourth
+   set prior [lindex $job_values(values) 0]
+   set ntckts [lindex $job_values(values) 3]
+   if {![issue_913_all_zero [list $prior $ntckts]]} {
+      ts_log_severe "the rescheduled and held job $job_id shows prior '$prior' and ntckts '$ntckts', expected 0"
+   }
+}
+
+## @brief jobs held back by maxujobs show 0 for the urgency, the tickets and the priority, as in 9.1
+#
+# The queue of the check gets one free slot: the jobs of the earlier check functions are deleted and the queue is
 # enabled again. With maxujobs 1 a first job of the user starts, two further jobs of the user stay pending
-# although the free slot would take one of them. Waiting time and deadline have no weight (setup), so the
-# urgency of every job is the resource request contribution of its one slot, the same for all three jobs and
-# the same in every scheduling run. The normalized urgency maps the urgency onto the range between the lowest
-# and the highest urgency of all jobs; with only these three jobs that range is empty and every job gets 0.5.
+# although the free slot would take one of them. The scheduler computes their urgency and tickets, but resets
+# them because the jobs are not dispatched.
 #
 # @return none
 proc issue_913_maxujobs_excluded {} {
-   global issue_913_queue issue_913_job issue_913_maxujobs_jobs
+   global issue_913_queue issue_913_other_jobs
 
-   if {$issue_913_job > 0} {
-      delete_job $issue_913_job 1
-      set issue_913_job 0
-   }
-   enable_queue $issue_913_queue
+   issue_913_clean_slate
 
    set schedd_conf(maxujobs) 1
    set_schedd_config schedd_conf
@@ -494,7 +678,7 @@ proc issue_913_maxujobs_excluded {} {
    if {$running <= 0} {
       return
    }
-   lappend issue_913_maxujobs_jobs $running
+   lappend issue_913_other_jobs $running
    trigger_scheduling
    if {[wait_for_jobstart $running "cs913run" 120] != 0} {
       return
@@ -506,7 +690,7 @@ proc issue_913_maxujobs_excluded {} {
       if {$job_id <= 0} {
          return
       }
-      lappend issue_913_maxujobs_jobs $job_id
+      lappend issue_913_other_jobs $job_id
       lappend excluded $job_id
    }
 
@@ -519,16 +703,10 @@ proc issue_913_maxujobs_excluded {} {
       ts_log_severe "job $running is not running any more: $running_values(state)"
       return
    }
-   # nurg is the second value, urg the fifth
-   set running_nurg [lindex $running_values(values) 1]
+   # urg is the fifth value
    set running_urg [lindex $running_values(values) 4]
    if {![string is double -strict $running_urg] || $running_urg <= 0} {
       ts_log_severe "the urgency of the running job $running is $running_urg, expected > 0"
-      return
-   }
-   if {![string is double -strict $running_nurg] || $running_nurg != 0.5} {
-      ts_log_severe "the normalized urgency of the running job $running is $running_nurg, expected 0.5 for\
-                     jobs of the same urgency"
       return
    }
    foreach job_id $excluded {
@@ -538,15 +716,48 @@ proc issue_913_maxujobs_excluded {} {
                         state '$job_values(state)'"
          continue
       }
-      set urg [lindex $job_values(values) 4]
-      if {$urg != $running_urg} {
-         ts_log_severe "the job $job_id excluded by maxujobs shows the urgency $urg, expected the computed\
-                        urgency $running_urg of the running job"
-      }
-      set nurg [lindex $job_values(values) 1]
-      if {$nurg != $running_nurg} {
-         ts_log_severe "the job $job_id excluded by maxujobs shows the normalized urgency $nurg, expected the\
-                        computed normalized urgency $running_nurg of the running job"
+      # prior nurg ntckts urg rrcontr wtcontr dlcontr; npprior and ppri do not come from the scheduler
+      set shown [lreplace [lrange $job_values(values) 0 7] 2 2]
+      if {![issue_913_all_zero $shown]} {
+         ts_log_severe "the job $job_id held back by maxujobs shows prior nurg ntckts urg rrcontr wtcontr\
+                        dlcontr $shown, expected 0 for all"
       }
    }
 }
+
+## @brief the running task of an array job keeps the urgency of the job when the other tasks are held back by
+#         maxujobs (CS-3280)
+#
+# With maxujobs 1 the first task of an array job starts, the other two stay pending although the queue has a
+# free slot. Up to 9.1 qstat showed the urgency 0 for the whole job, the running task included.
+#
+# @return none
+proc issue_913_maxujobs_array {} {
+   global issue_913_queue issue_913_other_jobs
+
+   issue_913_clean_slate
+
+   set schedd_conf(maxujobs) 1
+   set_schedd_config schedd_conf
+
+   set job_id [submit_job "-q $issue_913_queue -N cs913arr -t 1-3 -b y /bin/sleep 3600"]
+   if {$job_id <= 0} {
+      return
+   }
+   lappend issue_913_other_jobs $job_id
+   trigger_scheduling
+   if {![issue_913_wait_for_task_states $job_id {1 r 2 qw 3 qw} 120]} {
+      return
+   }
+
+   # two scheduling runs: the state after the start is final then
+   issue_913_next_scheduling_run
+   issue_913_next_scheduling_run
+   issue_913_read_values $job_id values
+   if {![info exists values(1,state)] || $values(1,state) != "r"} {
+      ts_log_severe "task $job_id.1 is not running any more: [array get values]"
+      return
+   }
+   issue_913_check_values $job_id "one task running, the others held back by maxujobs" values {2 3}
+}
+
