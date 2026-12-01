@@ -1,0 +1,193 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3289: a change of a resource quota set books the jobs running in an advance reservation,
+# the usage stays after they end.
+# Jobs running in an advance reservation are not booked into resource quota sets. When a set
+# was modified, sge_qmaster recalculated its usage from all running jobs and booked the jobs
+# in an advance reservation as well. Their end did not give the usage back, so normal jobs of
+# the users covered by the set waited although the limit was not reached.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range {"9.0.14 9.1.9" ""}
+
+set check_name           "issue_3289"
+set check_category       "BUG RQS AR VERIFIED"
+set check_description(0) "a change of a resource quota set does not book the jobs running in an\
+                          advance reservation (CS-3289)"
+
+set check_needs          "init_core_system"
+set check_root_access_needs "no"
+
+set check_setup_function issue_3289_setup
+set check_cleanup_function issue_3289_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3289_rqs_mod_with_ar_job"
+
+# ---------------------------------------------------------------------------
+
+## @brief Creates the parallel environment and the resource quota set of the check
+#
+# The set limits the user running the check to 4 slots.
+#
+# @return 0 on success, 99 if the objects cannot be created
+proc issue_3289_setup {} {
+   global CHECK_USER
+   global issue_3289_pe issue_3289_rqs issue_3289_rqs_array
+
+   set issue_3289_pe "issue_3289.pe"
+   set issue_3289_rqs "issue_3289_rqs"
+
+   set pe(slots) 999
+   set pe(allocation_rule) "\$pe_slots"
+   if {[add_pe $issue_3289_pe pe] < 0} {
+      ts_log_config "cannot add parallel environment $issue_3289_pe"
+      return 99
+   }
+   assign_queues_with_pe_object "all.q" "" $issue_3289_pe
+
+   set issue_3289_rqs_array($issue_3289_rqs,limit) [list "users {$CHECK_USER} to slots=4"]
+   set issue_3289_rqs_array($issue_3289_rqs,enabled) "true"
+   set issue_3289_rqs_array($issue_3289_rqs,description) "CS-3289"
+   if {[add_rqs issue_3289_rqs_array] < 0} {
+      ts_log_config "cannot add resource quota set $issue_3289_rqs"
+      return 99
+   }
+
+   return 0
+}
+
+## @brief Removes the jobs, reservations and objects of the check
+proc issue_3289_cleanup {} {
+   global issue_3289_pe issue_3289_rqs issue_3289_rqs_array
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   delete_all_ars
+
+   del_rqs $issue_3289_rqs "" "" 0
+   del_pe $issue_3289_pe "" "" 0
+
+   unset -nocomplain issue_3289_pe issue_3289_rqs issue_3289_rqs_array
+}
+
+## @brief Gets the slots usage of the resource quota set of the check
+#
+# @return the slots usage which qquota shows for the rule of the set, 0 if it shows none,
+#         -1 if qquota failed
+proc issue_3289_get_usage {} {
+   global CHECK_USER
+   global issue_3289_rqs
+
+   set output [start_sge_bin "qquota" "-u $CHECK_USER"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qquota -u $CHECK_USER failed:\n$output"
+      return -1
+   }
+   foreach line [split $output "\n"] {
+      if {[regexp "^$issue_3289_rqs/\\S+\\s+slots=(\\d+)/" [string trim $line] -> usage]} {
+         return $usage
+      }
+   }
+   return 0
+}
+
+## @brief Checks that the resource quota set shows no slots usage
+#
+# No other job than the one in the advance reservation runs while this is checked.
+#
+# @param situation what has happened before, for the error message
+proc issue_3289_expect_no_usage {situation} {
+   global issue_3289_rqs
+
+   set usage [issue_3289_get_usage]
+   if {$usage != 0} {
+      ts_log_severe "$situation the resource quota set $issue_3289_rqs shows a usage of $usage\
+                     slots, but no job outside of the advance reservation has run"
+   }
+}
+
+## @brief Modifies the resource quota set while a job runs in an advance reservation
+#
+# The job in the advance reservation must not be booked into the set, neither while it runs
+# after the set was modified nor after its end. Two normal jobs of 2 slots each then run at
+# the same time within the limit of 4 slots. All steps are done after a failed one, to show
+# how far the wrong usage reaches.
+proc issue_3289_rqs_mod_with_ar_job {} {
+   get_current_cluster_config_array ts_config
+   global issue_3289_pe issue_3289_rqs issue_3289_rqs_array
+
+   set ar_id [submit_ar "-pe $issue_3289_pe 2 -d 3600"]
+   if {$ar_id <= 0} {
+      return
+   }
+
+   set sleeper $ts_config(product_root)/examples/jobs/sleeper.sh
+   set job_args "-ar $ar_id -pe $issue_3289_pe 2 $sleeper 30"
+   set job_id [submit_job $job_args]
+   if {$job_id <= 0} {
+      return
+   }
+   if {[wait_for_jobstart $job_id "" 60] != 0} {
+      return
+   }
+   issue_3289_expect_no_usage "while the job in the advance reservation runs,"
+
+   # qconf -Mrqs replaces the set, which recalculates its usage from the running jobs
+   if {[mod_rqs issue_3289_rqs_array $issue_3289_rqs] < 0} {
+      return
+   }
+   issue_3289_expect_no_usage "after the set was modified,"
+
+   if {[wait_for_jobend $job_id "" 120 0] != 0} {
+      return
+   }
+   issue_3289_expect_no_usage "after the job in the advance reservation has ended,"
+
+   # with the usage left behind only one of the two jobs fits into the limit, the other one
+   # starts only after the first one has ended - long after the time waited for it
+   set job_args "-pe $issue_3289_pe 2 $sleeper 600"
+   set job_ids {}
+   foreach i {1 2} {
+      set job_id [submit_job $job_args]
+      if {$job_id <= 0} {
+         return
+      }
+      lappend job_ids $job_id
+   }
+   trigger_scheduling
+   foreach job_id $job_ids {
+      if {[wait_for_jobstart $job_id "" 60 0] != 0} {
+         ts_log_severe "job $job_id did not start, the jobs $job_ids need 4 slots, which is the\
+                        limit of the resource quota set $issue_3289_rqs (usage now\
+                        [issue_3289_get_usage] slots)"
+         return
+      }
+   }
+}
