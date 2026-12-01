@@ -47,6 +47,7 @@ lappend check_functions "auto_remove_hosts_keeps_manual_host"
 lappend check_functions "auto_remove_hosts_keeps_busy_host"
 lappend check_functions "auto_remove_hosts_keeps_returning_host"
 lappend check_functions "auto_remove_hosts_survives_qmaster_restart"
+lappend check_functions "auto_remove_hosts_forgets_deleted_host"
 lappend check_functions "auto_remove_hosts_switched_off"
 lappend check_functions "auto_remove_hosts_invalid_time"
 
@@ -265,6 +266,61 @@ proc auto_remove_hosts_verify_aftermath {} {
    }
 }
 
+## @brief count the messages of the master daemon about dropping the host from the host name cache
+#
+# The master daemon drops a deleted execution host from the host name cache of the commlib from
+# 9.1.9 on (CS-3272), so that a new host can take over its address at once, and logs it as info.
+#
+# @return the number of such messages in the messages file of the master daemon, -1 if the file
+#         cannot be read
+proc auto_remove_hosts_cache_messages {} {
+   get_current_cluster_config_array ts_config
+   global auto_remove_hosts_host CHECK_USER
+
+   # the master daemon logs the name the way it stores host names, with or without domain
+   set short_name [lindex [split $auto_remove_hosts_host "."] 0]
+   set pattern [translate_macro MSG_HOST_FORGOTTENINHOSTCACHE_IS "*" "${short_name}*"]
+
+   set messages_file [get_qmaster_messages_file]
+   get_file_content $ts_config(master_host) $CHECK_USER $messages_file messages
+   if {$messages(0) == 0} {
+      ts_log_severe "cannot read the messages file $messages_file of the master daemon"
+      return -1
+   }
+
+   set count 0
+   for {set i 1} {$i <= $messages(0)} {incr i} {
+      if {[string match "*$pattern*" $messages($i)]} {
+         incr count
+      }
+   }
+   ts_log_fine "$count messages about dropping $auto_remove_hosts_host from the host name cache"
+   return $count
+}
+
+## @brief check that the master daemon dropped the host from its host name cache
+#
+# @param before the number of messages before the host was deleted
+# @param how    how the host was deleted, for the error message
+proc auto_remove_hosts_verify_cache_dropped {before how} {
+   global auto_remove_hosts_host
+
+   # the message is written when the host is deleted, the file may be on NFS
+   set end_time [expr {[clock seconds] + [ts_scale_timeout 30]}]
+   while {[clock seconds] < $end_time} {
+      set after [auto_remove_hosts_cache_messages]
+      if {$after < 0} {
+         return
+      }
+      if {$after > $before} {
+         return
+      }
+      sleep_for_seconds 2
+   }
+   ts_log_severe "the master daemon did not drop host $auto_remove_hosts_host from its host name\
+                  cache when the host was $how"
+}
+
 # -------- test functions ----------------------------------------------------
 
 proc auto_remove_hosts_removes_silent_host {} {
@@ -278,6 +334,11 @@ proc auto_remove_hosts_removes_silent_host {} {
       return
    }
 
+   set check_cache [is_version_in_range "9.1.9"]
+   if {$check_cache} {
+      set cache_messages [auto_remove_hosts_cache_messages]
+   }
+
    # the host goes away without telling the master daemon, as a reclaimed cloud node would
    shutdown_system_daemon $auto_remove_hosts_host "execd"
 
@@ -287,6 +348,9 @@ proc auto_remove_hosts_removes_silent_host {} {
    if {[auto_remove_hosts_wait_for_removal $auto_remove_hosts_host 1 $timeout]} {
       ts_log_fine "host $auto_remove_hosts_host was removed from the cluster"
       auto_remove_hosts_verify_aftermath
+      if {$check_cache && $cache_messages >= 0} {
+         auto_remove_hosts_verify_cache_dropped $cache_messages "removed automatically"
+      }
    } else {
       ts_log_severe "host $auto_remove_hosts_host is still an execution host although its\
                      execution daemon was shut down more than $timeout seconds ago and\
@@ -455,6 +519,39 @@ proc auto_remove_hosts_survives_qmaster_restart {} {
    }
 
    auto_remove_hosts_remove_host
+}
+
+proc auto_remove_hosts_forgets_deleted_host {} {
+   get_current_cluster_config_array ts_config
+   global auto_remove_hosts_host auto_remove_hosts_hgroup
+
+   if {![is_version_in_range "9.1.9"]} {
+      ts_log_config "the master daemon drops a deleted host from its host name cache from 9.1.9 on"
+      return
+   }
+
+   ts_log_fine "testing that qconf -de drops the host from the host name cache of the master"
+   if {![auto_remove_hosts_add_host "$auto_remove_hosts_host:$auto_remove_hosts_hgroup" ""]} {
+      auto_remove_hosts_remove_host
+      return
+   }
+
+   # the execution daemon connected, so the master daemon has looked up its name and address
+   set cache_messages [auto_remove_hosts_cache_messages]
+   if {$cache_messages < 0} {
+      auto_remove_hosts_remove_host
+      return
+   }
+
+   # shuts the execution daemon down, takes the host out of the host group and deletes it
+   auto_remove_hosts_remove_host
+   if {[get_exechost_list host_list "" "" 0] != 0 ||
+       [auto_remove_hosts_host_in_list $host_list $auto_remove_hosts_host]} {
+      ts_log_severe "qconf -de did not delete host $auto_remove_hosts_host"
+      return
+   }
+
+   auto_remove_hosts_verify_cache_dropped $cache_messages "deleted with qconf -de"
 }
 
 proc auto_remove_hosts_switched_off {} {
