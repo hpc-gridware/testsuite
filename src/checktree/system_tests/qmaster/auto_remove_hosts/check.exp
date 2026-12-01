@@ -46,6 +46,7 @@ lappend check_functions "auto_remove_hosts_removes_silent_host"
 lappend check_functions "auto_remove_hosts_keeps_manual_host"
 lappend check_functions "auto_remove_hosts_keeps_busy_host"
 lappend check_functions "auto_remove_hosts_keeps_returning_host"
+lappend check_functions "auto_remove_hosts_survives_qmaster_restart"
 lappend check_functions "auto_remove_hosts_switched_off"
 lappend check_functions "auto_remove_hosts_invalid_time"
 
@@ -402,6 +403,55 @@ proc auto_remove_hosts_keeps_returning_host {} {
                         ($auto_remove_hosts_after seconds)"
          break
       }
+   }
+
+   auto_remove_hosts_remove_host
+}
+
+## @brief a host which added itself is still removed after a restart of the master daemon
+#
+# The marker of an automatically added host is spooled, so the master daemon still knows the host
+# as added automatically after a restart and removes it when it goes silent. Classic spooling
+# keeps the marker only from 9.2 on: before, it was an entry of EH_joker, which the classic
+# format does not write (CS-3271).
+proc auto_remove_hosts_survives_qmaster_restart {} {
+   get_current_cluster_config_array ts_config
+   global auto_remove_hosts_host auto_remove_hosts_hgroup auto_remove_hosts_after
+
+   if {$ts_config(spooling_method) == "classic" && ![is_version_in_range "9.2.0"]} {
+      ts_log_config "before 9.2 classic spooling does not keep the marker of an automatically\
+                     added host across a restart of the master daemon"
+      return
+   }
+
+   ts_log_fine "testing that a host which added itself is removed after a restart of the master"
+   if {![auto_remove_hosts_add_host "$auto_remove_hosts_host:$auto_remove_hosts_hgroup" \
+                                    $auto_remove_hosts_after]} {
+      auto_remove_hosts_remove_host
+      return
+   }
+
+   # the master daemon reads the host back from its spool
+   shutdown_and_restart_qmaster
+   if {[get_exechost_list host_list "" "" 0] != 0 ||
+       ![auto_remove_hosts_host_in_list $host_list $auto_remove_hosts_host]} {
+      ts_log_severe "host $auto_remove_hosts_host is no longer an execution host after the\
+                     restart of the master daemon"
+      auto_remove_hosts_remove_host
+      return
+   }
+
+   shutdown_system_daemon $auto_remove_hosts_host "execd"
+
+   set timeout [expr {$auto_remove_hosts_after + 300}]
+   if {[auto_remove_hosts_wait_for_removal $auto_remove_hosts_host 1 $timeout]} {
+      ts_log_fine "host $auto_remove_hosts_host was removed after the restart of the master"
+      auto_remove_hosts_verify_aftermath
+   } else {
+      ts_log_severe "host $auto_remove_hosts_host is still an execution host although its\
+                     execution daemon was shut down more than $timeout seconds ago: after the\
+                     restart of the master daemon it is no longer known as added automatically\
+                     (spooling method $ts_config(spooling_method))"
    }
 
    auto_remove_hosts_remove_host
