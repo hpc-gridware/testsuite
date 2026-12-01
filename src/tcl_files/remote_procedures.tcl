@@ -1631,6 +1631,11 @@ proc open_remote_spawn_process { hostname
    if {![info exists users_env(TSAN_OPTIONS)]} {
       set users_env(TSAN_OPTIONS) "exitcode=0"
    }
+   # ASAN_OPTIONS of the testsuite's environment, e.g. a log_path that collects the reports of
+   # daemons started without systemd, whose stderr is closed
+   if {[info exists ::env(ASAN_OPTIONS)] && ![info exists users_env(ASAN_OPTIONS)]} {
+      set users_env(ASAN_OPTIONS) $::env(ASAN_OPTIONS)
+   }
 
    foreach var [array names users_env] {
       append env_string "$var=$users_env($var)"
