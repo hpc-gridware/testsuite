@@ -1,0 +1,239 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3276: deleted dependent jobs stayed in the successor list of their predecessor.
+#
+# A job submitted with -hold_jid or -hold_jid_ad is added to the successor list of each
+# predecessor. When the dependent job was deleted, it stayed there until the predecessor ended,
+# so a long-running predecessor collected one entry for every deleted dependent job. With a
+# server JSV the job was even added twice, because the job is verified once before and once after
+# the JSV, and a job the JSV rejected stayed in the list as well.
+#
+# The predecessors are submitted on hold, so that they stay in the qmaster while the dependent
+# jobs come and go. qstat -j of a predecessor shows its successor lists.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.1.9"
+
+# define test's name and run level descriptions
+set check_name            "cs3276"
+set check_category        "BUG QMASTER VERIFIED"
+set check_description(0)  "a dependent job leaves the successor list of its predecessor when it is\
+                           deleted, is listed there once with a server JSV, and not at all when the\
+                           JSV rejects it"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3276_setup
+set check_cleanup_function cs3276_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3276_deleted_successors"
+lappend check_functions "cs3276_deleted_array_successors"
+lappend check_functions "cs3276_jsv_accepts"
+lappend check_functions "cs3276_jsv_rejects"
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Back up the global configuration and set the job script and the number of dependents
+#
+# @return 0
+proc cs3276_setup {} {
+   get_current_cluster_config_array ts_config
+   global cs3276_backup cs3276_script cs3276_count
+
+   set cs3276_script "$ts_config(product_root)/examples/jobs/sleeper.sh"
+   set cs3276_count 5
+
+   get_config cs3276_backup
+   return 0
+}
+
+## @brief Delete the jobs and restore the global configuration
+proc cs3276_cleanup {} {
+   get_current_cluster_config_array ts_config
+   global cs3276_backup cs3276_script cs3276_count
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   reset_config cs3276_backup
+
+   unset -nocomplain cs3276_backup cs3276_script cs3276_count
+}
+
+# -------- local helper procedures ------------------------------------------
+
+## @brief Return the successor list of a job as qstat -j shows it
+#
+# @param job_id the job
+# @param label  jid_successor_list or ja_ad_successor_list
+# @return the job ids in the list, an empty list if qstat -j shows none
+proc cs3276_successors {job_id label} {
+   set output [start_sge_bin "qstat" "-j $job_id"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qstat -j $job_id failed:\n$output"
+      return {}
+   }
+   set ids {}
+   foreach line [split $output "\n"] {
+      if {[regexp "^${label}:\\s*(.*)$" [string trim $line] -> value]} {
+         foreach id [split $value ", "] {
+            if {$id ne ""} {
+               lappend ids $id
+            }
+         }
+      }
+   }
+   ts_log_fine "$label of job $job_id: $ids"
+   return $ids
+}
+
+## @brief Check the successor list of a job
+#
+# @param job_id   the job
+# @param label    jid_successor_list or ja_ad_successor_list
+# @param expected the expected job ids, each listed once
+# @param when     says when the list is checked, for the error message
+proc cs3276_expect_successors {job_id label expected when} {
+   set actual [lsort -integer [cs3276_successors $job_id $label]]
+   set expected [lsort -integer $expected]
+   if {$actual ne $expected} {
+      ts_log_severe "$when, the $label of job $job_id is \"$actual\", expected \"$expected\""
+   }
+}
+
+## @brief Submit a job on hold which stays in the qmaster as predecessor
+#
+# @param array_args further qsub options, e.g. -t for an array job
+# @return the job id, or a value <= 0 if the submission failed
+proc cs3276_submit_predecessor {{array_args ""}} {
+   global cs3276_script
+
+   return [submit_job "-h $array_args -o /dev/null -j y $cs3276_script 600"]
+}
+
+## @brief Submit dependent jobs, check the successor list, delete them, check it again
+#
+# @param pred_id   the predecessor
+# @param option    -hold_jid or -hold_jid_ad
+# @param label     the successor list the option fills
+# @param qsub_args further qsub options of the dependent jobs
+proc cs3276_submit_and_delete {pred_id option label {qsub_args ""}} {
+   global cs3276_script cs3276_count
+
+   set dependents {}
+   for {set i 0} {$i < $cs3276_count} {incr i} {
+      set job_id [submit_job "$option $pred_id $qsub_args -o /dev/null -j y $cs3276_script 10"]
+      if {$job_id <= 0} {
+         return
+      }
+      lappend dependents $job_id
+   }
+   cs3276_expect_successors $pred_id $label $dependents "after the submission"
+
+   foreach job_id $dependents {
+      delete_job $job_id 1
+   }
+   cs3276_expect_successors $pred_id $label {} "after the dependent jobs were deleted"
+}
+
+# -------- check functions ---------------------------------------------------
+
+## @brief deleted -hold_jid dependents leave the successor list
+proc cs3276_deleted_successors {} {
+   set pred_id [cs3276_submit_predecessor]
+   if {$pred_id <= 0} {
+      return
+   }
+   cs3276_submit_and_delete $pred_id "-hold_jid" "jid_successor_list"
+   delete_job $pred_id 1
+}
+
+## @brief deleted -hold_jid_ad dependents leave the array successor list
+proc cs3276_deleted_array_successors {} {
+   set pred_id [cs3276_submit_predecessor "-t 1-2"]
+   if {$pred_id <= 0} {
+      return
+   }
+   cs3276_submit_and_delete $pred_id "-hold_jid_ad" "ja_ad_successor_list" "-t 1-2"
+   delete_job $pred_id 1
+}
+
+## @brief with a server JSV accepting the jobs, each dependent is listed once
+proc cs3276_jsv_accepts {} {
+   get_current_cluster_config_array ts_config
+
+   set conf(jsv_url) "script:$ts_config(product_root)/util/resources/jsv/jsv.sh"
+   if {[set_config conf] < 0} {
+      return
+   }
+
+   set pred_id [cs3276_submit_predecessor]
+   if {$pred_id > 0} {
+      cs3276_submit_and_delete $pred_id "-hold_jid" "jid_successor_list"
+      delete_job $pred_id 1
+   }
+
+   set conf(jsv_url) "none"
+   set_config conf
+}
+
+## @brief dependent jobs the server JSV rejects are not listed
+#
+# Several jobs are submitted: the first submission after the configuration change did not leave
+# an entry behind even before the fix.
+proc cs3276_jsv_rejects {} {
+   get_current_cluster_config_array ts_config
+   global cs3276_script cs3276_count
+
+   set pred_id [cs3276_submit_predecessor]
+   if {$pred_id <= 0} {
+      return
+   }
+
+   set conf(jsv_url) "script:$ts_config(product_root)/util/resources/jsv/jsv_reject_all.sh"
+   if {[set_config conf] >= 0} {
+      for {set i 0} {$i < $cs3276_count} {incr i} {
+         set job_id [submit_job "-hold_jid $pred_id -o /dev/null -j y $cs3276_script 10" 0]
+         if {$job_id > 0} {
+            ts_log_severe "the JSV rejecting all jobs accepted job $job_id"
+            delete_job $job_id 1
+         }
+      }
+      cs3276_expect_successors $pred_id "jid_successor_list" {} "after the JSV rejected the jobs"
+
+      set conf(jsv_url) "none"
+      set_config conf
+   }
+
+   delete_job $pred_id 1
+}
