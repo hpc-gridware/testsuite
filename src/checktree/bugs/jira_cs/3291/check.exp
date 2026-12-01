@@ -1,0 +1,431 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3291: a pe task which sge_execd refused left traces in the job.
+#
+# sge_execd puts a pe task requested with qrsh -inherit into the task list of its job, then spools
+# the job and makes the active job directory of the task. When one of the two failed, qrsh -inherit
+# was told that the task was not accepted, but the task stayed in the task list:
+# - The active job directory could not be made: sge_execd started the task anyway when the next
+#   task of the job arrived. The start failed, and the job got an accounting record of a failed
+#   task which qrsh -inherit had been told was not accepted.
+# - The job could not be spooled: sge_execd reported the failed start, but had not counted the slot
+#   of the task. The acknowledgement of the report gave back a slot of the job, the count reached 0
+#   and sge_execd removed the TMPDIR of the running job. When the job ended, the count went to -1
+#   and sge_execd kept the job, as in CS-3290.
+#
+# The master task of a tightly integrated job starts a pe task while the check makes sge_execd fail,
+# with an immutable active job directory of the job or an immutable file where sge_execd writes the
+# job's spool file first. Then the job checks its TMPDIR and starts a second pe task, which has to
+# run. sge_execd sends the report of a failed pe task with its next report, so the job runs until
+# qmaster has the records of its pe tasks. Making a file or directory immutable needs root and a
+# local execd spool directory.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "yes"
+set check_version_range "9.1.9"
+
+# define test's name and run level descriptions
+set check_name            "cs3291"
+set check_category        "BUG EXECD PARALLEL VERIFIED"
+set check_description(0)  "a pe task which sge_execd refuses is never started, keeps the TMPDIR of its job\
+                           and doesn't take a slot of its job"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3291_setup
+set check_cleanup_function cs3291_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3291_active_dir_failure"
+lappend check_functions "cs3291_spool_failure"
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Create a tightly integrated parallel environment, a queue with 2 slots on one host and
+#         a host local directory for the files which synchronize the job with the check
+#
+# @return 0 on success, 99 when the host has no local execd spool directory or no chattr,
+#         1 on error
+proc cs3291_setup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+   global cs3291_host cs3291_marker_dir cs3291_immutable cs3291_created
+
+   set cs3291_host [lindex $ts_config(execd_nodes) 0]
+   set cs3291_marker_dir "/tmp/cs3291_$ts_config(commd_port)"
+   set cs3291_immutable ""
+   set cs3291_created 0
+
+   if {[get_local_spool_dir $cs3291_host "execd" 0] == ""} {
+      ts_log_config "host $cs3291_host has no local execd spool directory, the check needs one to make\
+                     files in it immutable"
+      return 99
+   }
+   set output [start_remote_prog $cs3291_host "root" "chattr" "--help"]
+   if {[string first "Usage" $output] < 0 && [string first "usage" $output] < 0} {
+      ts_log_config "chattr is not available on host $cs3291_host:\n$output"
+      return 99
+   }
+
+   set output [start_remote_prog $cs3291_host $CHECK_USER "mkdir" "-p $cs3291_marker_dir"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot make the directory $cs3291_marker_dir on host $cs3291_host:\n$output"
+      return 1
+   }
+
+   set pe(slots)               10
+   set pe(allocation_rule)     "\$pe_slots"
+   set pe(control_slaves)      "TRUE"
+   set pe(job_is_first_task)   "TRUE"
+   add_pe "cs3291.pe" pe
+
+   set queue_conf(slots)   2
+   set queue_conf(pe_list) "cs3291.pe"
+   add_queue "cs3291.q" $cs3291_host queue_conf
+
+   return 0
+}
+
+## @brief Delete the jobs, the queue, the parallel environment and the files of the check
+#
+# @return nothing
+proc cs3291_cleanup {} {
+   global CHECK_USER
+   global cs3291_host cs3291_marker_dir cs3291_immutable
+
+   cs3291_make_mutable
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs 60
+
+   del_queue "cs3291.q" "" 1 1
+   del_pe "cs3291.pe"
+
+   start_remote_prog $cs3291_host $CHECK_USER "rm" "-rf $cs3291_marker_dir"
+
+   unset -nocomplain cs3291_host cs3291_marker_dir cs3291_immutable cs3291_created
+}
+
+# -------- helper procedures -------------------------------------------------
+
+## @brief Make a file or directory immutable as root, remember it for cs3291_make_mutable
+#
+# @param path      the file or directory
+# @param do_create 1: create an empty file at path first
+# @return 0 on success, 1 on error
+proc cs3291_make_immutable {path {do_create 0}} {
+   global cs3291_host cs3291_immutable cs3291_created
+
+   set cs3291_created $do_create
+   if {$do_create} {
+      set output [start_remote_prog $cs3291_host "root" "touch" $path]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "cannot create $path on host $cs3291_host:\n$output"
+         return 1
+      }
+   }
+   set cs3291_immutable $path
+   set output [start_remote_prog $cs3291_host "root" "chattr" "+i $path"]
+   if {$prg_exit_state != 0} {
+      ts_log_config "cannot make $path immutable on host $cs3291_host:\n$output"
+      return 1
+   }
+   return 0
+}
+
+## @brief Take back what cs3291_make_immutable did
+#
+# A file which cs3291_make_immutable created is removed.
+#
+# @return nothing
+proc cs3291_make_mutable {} {
+   global cs3291_host cs3291_immutable cs3291_created
+
+   if {$cs3291_immutable != ""} {
+      set output [start_remote_prog $cs3291_host "root" "chattr" "-i $cs3291_immutable"]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "cannot make $cs3291_immutable mutable again on host $cs3291_host:\n$output"
+      } elseif {$cs3291_created} {
+         start_remote_prog $cs3291_host "root" "rm" "-f $cs3291_immutable"
+      }
+      set cs3291_immutable ""
+   }
+}
+
+## @brief Write a file of the synchronization between the job and the check
+#
+# @param name the name of the file
+# @return nothing
+proc cs3291_signal_job {name} {
+   global CHECK_USER
+   global cs3291_host cs3291_marker_dir
+
+   set output [start_remote_prog $cs3291_host $CHECK_USER "touch" "$cs3291_marker_dir/$name"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot create $cs3291_marker_dir/$name on host $cs3291_host:\n$output"
+   }
+}
+
+## @brief Submit the job and wait until it runs
+#
+# @return the job id, or 0 on error
+proc cs3291_submit_job {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_ACTUAL_TEST_PATH CHECK_USER
+   global cs3291_host cs3291_marker_dir
+
+   start_remote_prog $cs3291_host $CHECK_USER "rm" "-f $cs3291_marker_dir/go1 $cs3291_marker_dir/done1\
+                                                     $cs3291_marker_dir/go2 $cs3291_marker_dir/done2\
+                                                     $cs3291_marker_dir/go3"
+
+   set qrsh "$ts_config(product_root)/bin/[resolve_arch $cs3291_host]/qrsh"
+   set job_id [submit_job "-pe cs3291.pe 2 -q cs3291.q -o /dev/null -j y\
+                           $CHECK_ACTUAL_TEST_PATH/cs3291_job.sh $qrsh $cs3291_marker_dir"]
+   if {$job_id <= 0} {
+      return 0
+   }
+   if {[wait_for_jobstart $job_id "" 60] != 0} {
+      return 0
+   }
+   # the active job directory is complete when the shepherd wrote its pid
+   set active_dir "[get_spool_dir $cs3291_host "execd"]/active_jobs/$job_id.1"
+   if {[wait_for_remote_file $cs3291_host "root" "$active_dir/pid" 60] != 0} {
+      return 0
+   }
+
+   return $job_id
+}
+
+## @brief Let the job start the pe task which sge_execd has to refuse
+#
+# @param job_id the job
+# @return 0 on success, 1 on error
+proc cs3291_start_refused_task {job_id} {
+   global cs3291_host cs3291_marker_dir
+
+   cs3291_signal_job "go1"
+   if {[wait_for_remote_file $cs3291_host "root" "$cs3291_marker_dir/done1" 120] != 0} {
+      ts_log_severe "the first pe task of job $job_id did not end"
+      return 1
+   }
+   return 0
+}
+
+## @brief Wait until qmaster wrote the accounting record of a pe task of the job
+#
+# @param job_id     the job
+# @param pe_task_id the pe task, e.g. 1.<host>
+# @return 0 when the record is there, 1 on timeout
+proc cs3291_wait_for_task_record {job_id pe_task_id} {
+   for {set i 0} {$i < 120} {incr i} {
+      set output [start_sge_bin "qacct" "-j $job_id"]
+      if {[regexp -line "^pe_taskid\\s+[string map {. \.} $pe_task_id]\\s*\$" $output]} {
+         return 0
+      }
+      sleep_for_seconds 1
+   }
+   ts_log_severe "qmaster has no accounting record of pe task $pe_task_id of job $job_id after 120 seconds"
+   return 1
+}
+
+## @brief Get the load_report_time in seconds
+#
+# @return the global load_report_time in seconds
+proc cs3291_load_report_time {} {
+   get_config global_config
+   set seconds 0
+   foreach part [split $global_config(load_report_time) ":"] {
+      scan $part "%d" value
+      set seconds [expr $seconds * 60 + $value]
+   }
+   return $seconds
+}
+
+## @brief Let the job start the second pe task and end when qmaster has the reports of its tasks
+#
+# A refused task which sge_execd started anyway failed when the second task arrived. sge_execd
+# sends the report of the second task when the task ends, the failure report of the refused task
+# only with its next report, at most load_report_time later.
+#
+# @param job_id the job
+# @return nothing
+proc cs3291_finish_job {job_id} {
+   global cs3291_host cs3291_marker_dir
+
+   cs3291_signal_job "go2"
+   if {[wait_for_remote_file $cs3291_host "root" "$cs3291_marker_dir/done2" 120 0] == 0} {
+      cs3291_wait_for_task_record $job_id "2.[get_short_hostname $cs3291_host]"
+      sleep_for_seconds [expr [cs3291_load_report_time] + 5] "for the reports of the other tasks of job $job_id"
+   }
+   cs3291_signal_job "go3"
+}
+
+## @brief Wait for the end of the job and check its accounting records
+#
+# @param job_id            the job
+# @param expected_records  the number of records: the master task and the pe tasks
+# @param expected_failures the number of pe tasks which failed to start
+# @return nothing, a failure is reported with ts_log_severe
+proc cs3291_check_job {job_id expected_records expected_failures} {
+   global cs3291_host
+
+   if {[wait_for_job_end $job_id 300] != 0} {
+      return
+   }
+
+   set queue "cs3291.q@$cs3291_host"
+   set state [get_queue_state $queue]
+   if {[string first "E" $state] >= 0} {
+      ts_log_severe "queue instance $queue is in state \"$state\" after job $job_id"
+      clear_queue $queue
+   }
+
+   if {[get_qacct $job_id qacct_info] != 0} {
+      return
+   }
+   # qmaster writes the records in batches, the one of the master task is the last one
+   for {set i 0} {$i < 30} {incr i} {
+      set output [start_sge_bin "qacct" "-j $job_id"]
+      if {[regexp -line {^pe_taskid\s+NONE\s*$} $output]} {
+         break
+      }
+      sleep_for_seconds 1
+   }
+
+   set records 0
+   set failures 0
+   set pe_task_id ""
+   foreach line [split $output "\n"] {
+      if {[regexp {^pe_taskid\s+(\S+)} $line match pe_task_id]} {
+         continue
+      }
+      if {[regexp {^failed\s+(\d+)} $line match failed]} {
+         incr records
+         if {$failed != 0} {
+            if {$pe_task_id == "NONE"} {
+               ts_log_severe "the master task of job $job_id has failed $failed\n$output"
+               return
+            }
+            incr failures
+         }
+      }
+      if {[regexp {^exit_status\s+(\d+)} $line match exit_status] && $exit_status != 0 && $pe_task_id == "NONE"} {
+         ts_log_severe "job $job_id has exit_status $exit_status (2: the first pe task was not refused,\
+                        3: the TMPDIR of the job was removed, 4: the second pe task failed, 5: timeout)\n$output"
+         return
+      }
+   }
+   if {$records != $expected_records || $failures != $expected_failures} {
+      ts_log_severe "job $job_id has $records accounting records with $failures failed pe tasks, expected\
+                     $expected_records records with $expected_failures failed pe tasks\n$output"
+   }
+}
+
+# -------- test procedures ---------------------------------------------------
+
+## @brief A pe task whose active job directory can't be made is refused and never started
+#
+# Before the fix sge_execd started the refused task when the second task arrived, the start failed
+# and the job had an accounting record of a third task, a failed one.
+#
+# @return nothing, a failure is reported with ts_log_severe
+proc cs3291_active_dir_failure {} {
+   global cs3291_host
+
+   set job_id [cs3291_submit_job]
+   if {$job_id == 0} {
+      return
+   }
+
+   set active_dir "[get_spool_dir $cs3291_host "execd"]/active_jobs/$job_id.1"
+   if {[cs3291_make_immutable $active_dir] != 0} {
+      cs3291_make_mutable
+      delete_job $job_id 1
+      return
+   }
+   set ret [cs3291_start_refused_task $job_id]
+   cs3291_make_mutable
+   if {$ret != 0} {
+      delete_job $job_id 1
+      return
+   }
+
+   cs3291_finish_job $job_id
+   # the master task and the second pe task
+   cs3291_check_job $job_id 2 0
+}
+
+## @brief A pe task which can't be spooled is reported as failed, its job keeps its TMPDIR
+#
+# Before the fix the acknowledgement of the failure report gave back a slot of the job, sge_execd
+# removed the TMPDIR of the running job, and the job exited with 3.
+#
+# @return nothing, a failure is reported with ts_log_severe
+proc cs3291_spool_failure {} {
+   global cs3291_host
+
+   set job_id [cs3291_submit_job]
+   if {$job_id == 0} {
+      return
+   }
+
+   # sge_execd writes the spool file of job 12345.1 to jobs/00/0001/.2345.1, then renames it
+   set id [format "%010d" $job_id]
+   set spool_file "[get_spool_dir $cs3291_host "execd"]/jobs/[string range $id 0 1]/[string range $id 2 5]"
+   append spool_file "/.[string range $id 6 9].1"
+   if {[cs3291_make_immutable $spool_file 1] != 0} {
+      cs3291_make_mutable
+      delete_job $job_id 1
+      return
+   }
+   set ret [cs3291_start_refused_task $job_id]
+   cs3291_make_mutable
+   if {$ret != 0} {
+      delete_job $job_id 1
+      return
+   }
+
+   # qmaster writes the record of the refused task when it gets the failure report, sge_execd
+   # removes the active job directory of the task when qmaster acknowledged the report
+   set pe_task_id "1.[get_short_hostname $cs3291_host]"
+   if {[cs3291_wait_for_task_record $job_id $pe_task_id] != 0} {
+      delete_job $job_id 1
+      return
+   }
+   set task_dir "[get_spool_dir $cs3291_host "execd"]/active_jobs/$job_id.1/$pe_task_id"
+   wait_for_remote_file $cs3291_host "root" $task_dir 60 1 1
+   sleep_for_seconds 5 "for the acknowledgement of the failure report"
+
+   cs3291_finish_job $job_id
+   # the master task, the refused pe task and the second pe task
+   cs3291_check_job $job_id 3 1
+}
