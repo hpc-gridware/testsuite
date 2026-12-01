@@ -176,7 +176,7 @@ proc set_java_classpath_according_to_runlevel {} {
 proc drmaaj_check { } {
    global ts_config env
    global CHECK_ACTUAL_TEST_PATH
-   global CHECK_USER CHECK_ACT_LEVEL
+   global CHECK_USER CHECK_ACT_LEVEL CHECK_IS_SANITIZER_RUN
    global hosts_in_runlevel
    global check_description
 
@@ -221,6 +221,24 @@ proc drmaaj_check { } {
       set java_lib_path "-Djava.library.path=$ts_config(product_root)/lib/$binary_arch"
       append options " $java_lib_path"
       ts_log_fine "options: $options"
+
+      if {$CHECK_IS_SANITIZER_RUN} {
+         # the JVM loads the sanitized libdrmaa.so with dlopen(), which ASan refuses unless its
+         # runtime was loaded first, so it is preloaded, see doc/sanitizer_runs.md
+         set libdrmaa "$ts_config(product_root)/lib/$binary_arch/libdrmaa.so"
+         set output [start_remote_prog $host $CHECK_USER "ldd" $libdrmaa]
+         if {![regexp {libasan\.so\S*\s+=>\s+(\S+)} $output whole asan_lib]} {
+            ts_log_severe "cannot find the sanitizer runtime of $libdrmaa on host $host:\n$output"
+            return
+         }
+         set myenv(LD_PRELOAD) $asan_lib
+         # the JVM handles SIGSEGV itself, and LeakSanitizer would report the JVM's own memory
+         set asan_options "handle_segv=0:allow_user_segv_handler=1:detect_leaks=0"
+         if {[info exists ::env(ASAN_OPTIONS)] && $::env(ASAN_OPTIONS) ne ""} {
+            set asan_options "$::env(ASAN_OPTIONS):$asan_options"
+         }
+         set myenv(ASAN_OPTIONS) $asan_options
+      }
 
       # go through all Java versions:
       # get java path list depending from run level

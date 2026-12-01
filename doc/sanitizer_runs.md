@@ -292,7 +292,8 @@ The check or check function is then reported as unsupported instead of failed.
 | `system_tests/jemalloc` | Unsupported: builds with sanitizers do not link jemalloc, the sanitizers replace the memory allocator. |
 | `system_tests/commlib/shutdown` | The error case it waits for needs a message between two commlib calls, which the slower sanitized binaries rarely get. When it did not occur in 15 runs, the check reports a configuration problem instead of an error. |
 | `functional/event_client/max_dyn_ec` | Runlevel 1 starts 40 instead of 100 submit clients per host, see [Hosts with little memory](#hosts-with-little-memory). |
-| `functional/job_environment/job_environment_basic` | A sanitized program does not start when another library is loaded before the sanitizer runtime. The LD_PRELOAD test therefore preloads the runtime (found with `ldd`) before `libdrmaa.so`. |
+| `functional/job_environment/job_environment_basic` | A sanitized program does not start when another library is loaded before the sanitizer runtime. The LD_PRELOAD test therefore preloads the runtime (found with `ldd`) before `libdrmaa.so`. `libdrmaa.so` and the sanitized `qrsh_starter` it is preloaded into both contain the statically linked common libraries, so the job runs with `detect_odr_violation=0` added to `ASAN_OPTIONS`. |
+| `checktree_drmaaj/checktree/basic` (drmaa-j) | The JVM loads the sanitized `libdrmaa.so` with `dlopen()`, which the sanitizer runtime refuses unless it was loaded first. The check therefore starts `mvn` with the runtime (found with `ldd`) in `LD_PRELOAD` and adds `handle_segv=0:allow_user_segv_handler=1:detect_leaks=0` to `ASAN_OPTIONS`: the JVM handles SIGSEGV itself, and LeakSanitizer would report the JVM's own memory. |
 
 ## Analysing crashes
 

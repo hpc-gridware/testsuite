@@ -878,6 +878,7 @@ proc job_environment_basic_ld_preload {} {
    set arch [resolve_arch $host]
    set libdrmaa "$ts_config(product_root)/lib/$arch/libdrmaa.so"
    set preload $libdrmaa
+   set job_env "LD_PRELOAD=$preload"
    if {$CHECK_IS_SANITIZER_RUN} {
       # a binary built with sanitizers refuses to start when another library is loaded before the
       # sanitizer runtime, so the runtime has to come first, see doc/sanitizer_runs.md
@@ -887,8 +888,15 @@ proc job_environment_basic_ld_preload {} {
          return
       }
       set preload "$asan_lib:$libdrmaa"
+      # libdrmaa.so and the sanitized qrsh_starter it is preloaded into both contain the
+      # statically linked common libraries, ASan reports their globals as an odr-violation
+      set asan_options "detect_odr_violation=0"
+      if {[info exists ::env(ASAN_OPTIONS)] && $::env(ASAN_OPTIONS) ne ""} {
+         set asan_options "$::env(ASAN_OPTIONS):$asan_options"
+      }
+      set job_env "LD_PRELOAD=$preload,ASAN_OPTIONS=$asan_options"
    }
-   set output [start_sge_bin "qrsh" "-l h=$host -v LD_PRELOAD=$preload env"]
+   set output [start_sge_bin "qrsh" "-l h=$host -v $job_env env"]
    if {[string first "LD_PRELOAD=$preload" $output] < 0} {
       ts_log_severe "LD_PRELOAD was not set in the environment:\n$output"
    } else {
