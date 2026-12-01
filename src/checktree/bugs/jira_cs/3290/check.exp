@@ -1,0 +1,158 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.1.9"
+
+set check_name            "cs3290"
+set check_category        "BUG EXECD VERIFIED"
+set check_description(0)  "a job whose start fails in sge_execd before it is counted in the queue\
+                           instance, here because its TMPDIR cannot be created, runs when it is\
+                           delivered again to the same host"
+
+set check_needs           "init_core_system"
+
+set check_setup_function cs3290_setup
+set check_cleanup_function cs3290_cleanup
+
+set check_functions {}
+lappend check_functions "cs3290_tmpdir_failure"
+
+
+proc cs3290_setup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+   global cs3290_host cs3290_queue cs3290_not_a_dir
+
+   set cs3290_host [lindex $ts_config(execd_nodes) 0]
+   set cs3290_queue "cs3290.q"
+
+   # a regular file as the parent of the TMPDIR: mkdir() of the TMPDIR fails with ENOTDIR,
+   # a path which merely does not exist would be created by sge_execd
+   set cs3290_not_a_dir "/tmp/cs3290_not_a_directory_$ts_config(commd_port)"
+   start_remote_prog $cs3290_host $CHECK_USER "touch" $cs3290_not_a_dir
+   if {$prg_exit_state != 0} {
+      ts_log_config "cannot create the file $cs3290_not_a_dir on host $cs3290_host"
+      return 99
+   }
+
+   set queue_conf(slots) 1
+   if {[add_queue $cs3290_queue $cs3290_host queue_conf] < 0} {
+      return 99
+   }
+
+   return 0
+}
+
+proc cs3290_cleanup {} {
+   global CHECK_USER
+   global cs3290_host cs3290_queue cs3290_not_a_dir
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs 60
+
+   if {[info exists cs3290_queue]} {
+      del_queue $cs3290_queue "" 1 1 "" "" 0
+   }
+   if {[info exists cs3290_not_a_dir]} {
+      start_remote_prog $cs3290_host $CHECK_USER "rm" "-f $cs3290_not_a_dir"
+   }
+
+   unset -nocomplain cs3290_host cs3290_queue cs3290_not_a_dir
+}
+
+
+## @brief Set the tmpdir of the check's queue
+#
+# Not with mod_queue: validate_queue() sets every queue's tmpdir to the testsuite's own.
+#
+# @param tmpdir the new tmpdir
+# @return 1 on success, 0 after an error was raised
+proc cs3290_set_tmpdir {tmpdir} {
+   global cs3290_queue
+
+   set output [start_sge_bin "qconf" "-rattr queue tmpdir $tmpdir $cs3290_queue"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qconf -rattr queue tmpdir $tmpdir $cs3290_queue failed:\n$output"
+      return 0
+   }
+   return 1
+}
+
+## @brief The start of a job fails because its TMPDIR cannot be created, the job runs after the
+#         queue instance is cleared
+#
+# sge_execd fails such a job before it counts the job's slot in the queue instance. When qmaster
+# acknowledged the failure, sge_execd counted the slot down to -1 and kept the job in its job
+# list. Every later delivery of the job to the host was then ignored as the delivery of a job
+# which is still known, and the job stayed in state t until sge_execd was restarted.
+proc cs3290_tmpdir_failure {} {
+   global CHECK_USER
+   global cs3290_host cs3290_queue cs3290_not_a_dir
+
+   set qinstance "$cs3290_queue@$cs3290_host"
+
+   if {![cs3290_set_tmpdir $cs3290_not_a_dir]} {
+      return
+   }
+
+   set job_id [submit_job "-q $qinstance -o /dev/null -j y -b y /bin/sleep 5"]
+   if {$job_id <= 0} {
+      return
+   }
+
+   # the failure sets the queue instance into error state and reschedules the job
+   if {[wait_for_queue_state $qinstance "E" 60] == -1} {
+      return
+   }
+   if {[wait_for_jobpending $job_id "" 60] != 0} {
+      return
+   }
+
+   if {![cs3290_set_tmpdir [get_queue_tmpdir]]} {
+      return
+   }
+   # not clear_queue: that is qconf -cq, which deletes the jobs of the queue
+   set output [start_sge_bin "qmod" "-cq $qinstance"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qmod -cq $qinstance failed:\n$output"
+      return
+   }
+
+   # the job is delivered again to the same host and has to run now
+   if {[wait_for_job_end $job_id 120 0] != 0} {
+      set state [get_job_state $job_id]
+      set messages [get_execd_messages_file $cs3290_host]
+      set output [start_remote_prog $cs3290_host $CHECK_USER "tail" "-20 $messages"]
+      append output "\n[start_sge_bin qstat "-f -q $qinstance"]"
+      append output "\n[start_sge_bin qalter "-w p $job_id"]"
+      ts_log_severe "job $job_id did not run after the queue instance $qinstance was cleared, its\
+                     state is \"$state\" - sge_execd still knows the job from the failed start\
+                     and ignores the new delivery.\nlast lines of $messages:\n$output"
+   }
+}
