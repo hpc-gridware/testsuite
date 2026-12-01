@@ -1,0 +1,151 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3282: the shepherd expanded the variables of its methods into fixed buffers of 10000 bytes
+# without a length check.
+#
+# A prolog may use the job's paths ($stdout_path etc.), and these come from the user. qsub accepts
+# paths of up to 1024 characters, so the limit is passed by a method that uses path variables about
+# ten times: a prolog that uses $stdout_path eleven times, with an output path of about 1000
+# characters, expands to more than 10000 characters and overflowed the shepherd's stack. Now the
+# expansion has no limit: the job runs and the prolog gets each path in full.
+#
+# The output path needs a directory tree of that depth on the execution host, which the check
+# creates below /tmp, per cluster port so parallel runners do not share it. The prolog prints the
+# length of every argument it got into the job's output file.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.1.9"
+
+# define test's name and run level descriptions
+set check_name            "cs3282"
+set check_category        "BUG SHEPHERD SECURITY VERIFIED"
+set check_description(0)  "a prolog whose expanded command line is longer than 10000 characters gets\
+                           its arguments in full and the job runs"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3282_setup
+set check_cleanup_function cs3282_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3282_long_prolog_command"
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Create the deep output directory and a queue whose prolog uses $stdout_path eleven times
+#
+# @return nothing
+proc cs3282_setup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_ACTUAL_TEST_PATH CHECK_USER cs3282_host cs3282_output_path
+
+   set cs3282_host [lindex $ts_config(execd_nodes) 0]
+
+   # 4 components of 240 characters: an output path of about 1000 characters, below the 1024
+   # characters qsub accepts
+   set dir "/tmp/cs3282_$ts_config(commd_port)"
+   for {set i 0} {$i < 4} {incr i} {
+      append dir "/[string repeat [format %c [expr {97 + $i}]] 240]"
+   }
+   set output [start_remote_prog $cs3282_host $CHECK_USER "mkdir" "-p $dir"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot create the output directory on $cs3282_host:\n$output"
+      return
+   }
+   set cs3282_output_path "$dir/cs3282.out"
+
+   set queue_conf(slots) 1
+   global cs3282_references
+   set cs3282_references 11
+   set queue_conf(prolog) "$CHECK_ACTUAL_TEST_PATH/cs3282_prolog.sh[string repeat { $stdout_path} $cs3282_references]"
+   add_queue "cs3282.q" $cs3282_host queue_conf
+}
+
+## @brief Remove the jobs, the queue and the output directory
+#
+# @return nothing
+proc cs3282_cleanup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER cs3282_host cs3282_output_path
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs 60
+
+   del_queue "cs3282.q" "" 1 1
+
+   start_remote_prog $cs3282_host $CHECK_USER "rm" "-rf /tmp/cs3282_$ts_config(commd_port)"
+
+   unset -nocomplain cs3282_host cs3282_output_path cs3282_references
+}
+
+# -------- test procedures ---------------------------------------------------
+
+## @brief Run a job in the queue and check that the prolog got every reference to the path in full
+#
+# @return nothing; reports a failure through ts_log_severe
+proc cs3282_long_prolog_command {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER cs3282_host cs3282_output_path cs3282_references
+
+   set path_length [string length $cs3282_output_path]
+   ts_log_fine "output path of $path_length characters, the prolog expands to more than\
+                [expr {$cs3282_references * $path_length}] characters"
+
+   set job_id [submit_job "-q cs3282.q -o $cs3282_output_path -j y -b y /bin/true"]
+   if {$job_id <= 0} {
+      return
+   }
+   if {[wait_for_job_end $job_id 120] != 0} {
+      return
+   }
+   if {[get_qacct $job_id qacct_info] != 0} {
+      return
+   }
+   if {![regexp {[0-9]+} $qacct_info(failed) failed]} {
+      ts_log_severe "job $job_id: cannot parse the failed field \"$qacct_info(failed)\" of qacct"
+      return
+   }
+   if {$failed != 0 || $qacct_info(exit_status) != 0} {
+      ts_log_severe "job $job_id has failed $qacct_info(failed), exit_status $qacct_info(exit_status), expected\
+                     0 and 0: the shepherd did not run the prolog with its long command line"
+      return
+   }
+
+   set output [start_remote_prog $cs3282_host $CHECK_USER "cat" $cs3282_output_path]
+   set lengths [regexp -all -inline {cs3282_arg_length=[0-9]+} $output]
+   set expected [lrepeat $cs3282_references "cs3282_arg_length=$path_length"]
+   if {$lengths != $expected} {
+      ts_log_severe "the prolog did not get the output path ($path_length characters) $cs3282_references times in\
+                     full:\n$output"
+   }
+}
