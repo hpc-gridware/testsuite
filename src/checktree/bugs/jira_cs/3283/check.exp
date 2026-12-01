@@ -1,0 +1,273 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3283: the shepherd kept the regular checkpoint timer running while a kernel level checkpoint
+# or a migration was in progress.
+#
+# When the regular checkpoint interval of a kernel level checkpointing job expires, the shepherd
+# starts the ckpt_command and is meant to stop the timer until the command has ended. When a
+# migration is requested, it starts the migr_command and is meant to stop the timer for good. Both
+# places cleared the local pointer instead of the interval, so the timer went on: a ckpt_command
+# that ran longer than the interval got a second one started next to it, and regular checkpoints
+# went on during the migration.
+#
+# The queue has a min_cpu_interval of 5 seconds, the checkpointing environments ("when" contains
+# "m") use it as checkpoint interval. The ckpt_command and the migr_command run longer than that
+# and log their start and end into a file on the execution host, so the log shows whether a
+# checkpoint command was started while another command was still running.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.1.9"
+
+# define test's name and run level descriptions
+set check_name            "cs3283"
+set check_category        "BUG SHEPHERD VERIFIED"
+set check_description(0)  "a regular kernel level checkpoint is not started while the previous one is\
+                           still running, and no regular checkpoint is started during a migration"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3283_setup
+set check_cleanup_function cs3283_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3283_no_overlapping_checkpoints"
+lappend check_functions "cs3283_no_checkpoint_during_migration"
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Create the work directory, the checkpointing environments and the queue
+#
+# The work directory is below /tmp on the execution host, per cluster port so parallel runners do
+# not share it. Both the job and the checkpoint commands log into files there.
+#
+# @return 0 on success, 99 if the work directory cannot be created
+proc cs3283_setup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_ACTUAL_TEST_PATH CHECK_USER
+   global cs3283_host cs3283_dir cs3283_interval cs3283_duration
+
+   set cs3283_host [lindex $ts_config(execd_nodes) 0]
+   set cs3283_dir "/tmp/cs3283_$ts_config(commd_port)"
+   # the checkpoint interval and the run time of the long running commands, which must be longer
+   set cs3283_interval 5
+   set cs3283_duration 15
+
+   start_remote_prog $cs3283_host $CHECK_USER "rm" "-rf $cs3283_dir"
+   set output [start_remote_prog $cs3283_host $CHECK_USER "mkdir" "-p $cs3283_dir"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot create the work directory $cs3283_dir on $cs3283_host:\n$output"
+      return 99
+   }
+
+   set command "/bin/sh $CHECK_ACTUAL_TEST_PATH/cs3283_command.sh"
+
+   # a ckpt_command running longer than the checkpoint interval
+   set ckpt(interface)    "application-level"
+   set ckpt(when)         "m"
+   set ckpt(ckpt_dir)     "/tmp"
+   set ckpt(ckpt_command) "$command $cs3283_dir/overlap.log ckpt $cs3283_duration"
+   add_ckpt "cs3283_overlap" ckpt
+
+   # a short ckpt_command and a migr_command running longer than the checkpoint interval, which
+   # ends the job when it is done
+   set ckpt(when)         "mx"
+   set ckpt(ckpt_command) "$command $cs3283_dir/migration.log ckpt 0"
+   set ckpt(migr_command) "$command $cs3283_dir/migration.log migr $cs3283_duration $cs3283_dir/ABORT"
+   add_ckpt "cs3283_migration" ckpt
+
+   set queue(slots)            2
+   set queue(ckpt_list)        "cs3283_overlap cs3283_migration"
+   set queue(min_cpu_interval) [format "00:00:%02d" $cs3283_interval]
+   add_queue "cs3283.q" $cs3283_host queue
+
+   return 0
+}
+
+## @brief Delete the jobs, the queue, the checkpointing environments and the work directory
+#
+# @return nothing
+proc cs3283_cleanup {} {
+   global CHECK_USER
+   global cs3283_host cs3283_dir cs3283_interval cs3283_duration
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs 60
+
+   del_queue "cs3283.q" "" 1 1
+   del_ckpt "cs3283_overlap"
+   del_ckpt "cs3283_migration"
+
+   start_remote_prog $cs3283_host $CHECK_USER "rm" "-rf $cs3283_dir"
+
+   unset -nocomplain cs3283_host cs3283_dir cs3283_interval cs3283_duration
+}
+
+# -------- local helper procedures ------------------------------------------
+
+## @brief Read a log file of the check from the execution host
+#
+# @param log the name of the log file in the work directory
+# @return the lines of the log, an empty list if it does not exist yet
+proc cs3283_read_log {log} {
+   global CHECK_USER cs3283_host cs3283_dir
+
+   # no error if the log does not exist yet
+   set output [start_remote_prog $cs3283_host $CHECK_USER "cat" "$cs3283_dir/$log" prg_exit_state 60 0 "" "" 0 0 0 0]
+   if {$prg_exit_state != 0} {
+      return {}
+   }
+   set lines {}
+   foreach line [split $output "\n"] {
+      set line [string trim $line]
+      if {$line ne ""} {
+         lappend lines $line
+      }
+   }
+   return $lines
+}
+
+## @brief Wait until a log file of the check contains a number of lines matching a pattern
+#
+# @param log     the name of the log file in the work directory
+# @param pattern a glob pattern a line has to match, e.g. "ckpt start *"
+# @param count   the number of matching lines to wait for
+# @param timeout the timeout in seconds, scaled with the timeout factor
+# @return the lines of the log, an empty list after a timeout, which is reported
+proc cs3283_wait_for_log {log pattern count timeout} {
+   set end [expr {[clock seconds] + [ts_scale_timeout $timeout]}]
+   while {1} {
+      set lines [cs3283_read_log $log]
+      if {[llength [lsearch -all -glob $lines $pattern]] >= $count} {
+         ts_log_fine "$log:\n[join $lines "\n"]"
+         return $lines
+      }
+      if {[clock seconds] > $end} {
+         ts_log_severe "timeout waiting for $count lines \"$pattern\" in $log:\n[join $lines "\n"]"
+         return {}
+      }
+      after 1000
+   }
+}
+
+## @brief Submit the job of the check
+#
+# @param ckpt the checkpointing environment of the job
+# @param log  the name of the log file in the work directory
+# @return the job id, or a value <= 0 if the submission failed
+proc cs3283_submit_job {ckpt log} {
+   global CHECK_ACTUAL_TEST_PATH cs3283_dir
+
+   set args "-q cs3283.q -ckpt $ckpt -wd $cs3283_dir -o /dev/null -j y"
+   append args " $CHECK_ACTUAL_TEST_PATH/cs3283_job.sh $cs3283_dir/$log $cs3283_dir/ABORT"
+   return [submit_job $args]
+}
+
+# -------- check functions ---------------------------------------------------
+
+## @brief A regular checkpoint is not started while the previous ckpt_command still runs
+#
+# The ckpt_command runs three times as long as the checkpoint interval. Without the fix the timer
+# expired again while it ran and the shepherd started the next ckpt_command next to it.
+#
+# @return nothing; reports a failure through ts_log_severe
+proc cs3283_no_overlapping_checkpoints {} {
+   set job_id [cs3283_submit_job "cs3283_overlap" "overlap.log"]
+   if {$job_id <= 0} {
+      return
+   }
+
+   # without the fix the second ckpt_command starts one interval after the first, with the fix
+   # one interval after the first one ended
+   set lines [cs3283_wait_for_log "overlap.log" "ckpt start *" 2 120]
+   delete_job $job_id 1
+   if {$lines eq {}} {
+      return
+   }
+
+   set running {}
+   foreach line $lines {
+      lassign $line tag what pid
+      if {$tag ne "ckpt"} {
+         continue
+      }
+      if {$what eq "start"} {
+         if {[llength $running] > 0} {
+            ts_log_severe "the ckpt_command $pid was started while the ckpt_command $running was still\
+                           running:\n[join $lines "\n"]"
+            return
+         }
+         lappend running $pid
+      } elseif {$what eq "end"} {
+         set running [lsearch -all -inline -not -exact $running $pid]
+      }
+   }
+}
+
+## @brief No regular checkpoint is started while the migr_command runs
+#
+# The migration is requested right after a regular checkpoint has ended, so that no ckpt_command
+# runs when the request arrives. The migr_command runs three times as long as the checkpoint
+# interval and ends the job. Without the fix the timer went on and the shepherd started regular
+# checkpoints during the migration.
+#
+# @return nothing; reports a failure through ts_log_severe
+proc cs3283_no_checkpoint_during_migration {} {
+   set job_id [cs3283_submit_job "cs3283_migration" "migration.log"]
+   if {$job_id <= 0} {
+      return
+   }
+
+   if {[cs3283_wait_for_log "migration.log" "ckpt end *" 1 120] eq {}} {
+      delete_job $job_id 1
+      return
+   }
+   # suspending a job whose checkpointing environment contains "x" migrates it
+   suspend_job $job_id
+
+   set lines [cs3283_wait_for_log "migration.log" "migr end *" 1 120]
+   delete_job $job_id 1
+   if {$lines eq {}} {
+      return
+   }
+
+   set migrating 0
+   foreach line $lines {
+      lassign $line tag what pid
+      if {$tag eq "migr"} {
+         set migrating [expr {$what eq "start"}]
+      } elseif {$tag eq "ckpt" && $what eq "start" && $migrating} {
+         ts_log_severe "the ckpt_command $pid was started during the migration:\n[join $lines "\n"]"
+         return
+      }
+   }
+}
