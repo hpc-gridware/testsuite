@@ -72,6 +72,7 @@ lappend check_functions "jsv_issues_shell_env_name"
 lappend check_functions "jsv_issues_shell_get_value"
 lappend check_functions "jsv_issues_shell_del_param"
 lappend check_functions "jsv_issues_line_break"
+lappend check_functions "jsv_issues_restart_fails"
 
 proc file_touch {name} {
    global ts_config CHECK_USER
@@ -793,4 +794,28 @@ proc jsv_issues_line_break {} {
    delete_all_jobs
 }
 
+## @brief A JSV that does not answer and cannot be restarted rejects the job (CS-3303)
+#
+# The client restarts a JSV that does not answer within SGE_JSV_TIMEOUT. jsv_vanishing.sh
+# removes itself and never answers, so the restart fails. Before CS-3303 the client then read
+# from the closed streams of the JSV and crashed; now the job is rejected with the reason.
+proc jsv_issues_restart_fails {} {
+   get_current_cluster_config_array ts_config
+
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      ts_log_fine "a failed JSV restart crashes the client up to 9.1.8, skipping"
+      return
+   }
+
+   set jsv [jsv_issues_get_script_file "sh" "jsv_vanishing" "sh"]
+   set myenv(SGE_JSV_TIMEOUT) 2
+   set output [start_sge_bin "qsub" "-h -o /dev/null -j y -jsv $jsv $ts_config(product_root)/examples/jobs/sleeper.sh" "" "" prg_exit_state 60 "" "bin" output_lines myenv]
+   # rejected with the reason of the failed restart, exit status 1; a crash ends with a signal
+   if {$prg_exit_state != 1 || [string first "Unable to run job" $output] < 0} {
+      ts_log_severe "qsub did not reject the job cleanly after the JSV restart failed, exit $prg_exit_state:\n$output"
+   } else {
+      ts_log_fine "qsub rejected the job after the JSV restart failed"
+   }
+   delete_all_jobs
+}
 
