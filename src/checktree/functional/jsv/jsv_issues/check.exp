@@ -69,6 +69,7 @@ lappend check_functions "jsv_issues_long_env"
 lappend check_functions "jsv_issues_line_above_128k"
 lappend check_functions "jsv_issues_shell_set_value"
 lappend check_functions "jsv_issues_shell_env_name"
+lappend check_functions "jsv_issues_shell_get_value"
 
 proc file_touch {name} {
    global ts_config CHECK_USER
@@ -691,6 +692,31 @@ proc jsv_issues_shell_env_name {} {
       ts_log_severe "the shell JSV ran the name of a job environment variable as a command"
    } else {
       ts_log_fine "the shell JSV did not run the name of a job environment variable"
+   }
+   delete_job $job_id
+}
+
+## @brief The shell JSV getters return a value unchanged (CS-3306)
+#
+# The JSV copies JSV_VALUE to JSV_COPY. Before CS-3306 the getters printed the value with an
+# unquoted echo: "*" became the file list of the JSV's working directory and dash's echo
+# interpreted "\b" and cut the value at "\c".
+proc jsv_issues_shell_get_value {} {
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      ts_log_fine "the shell JSV getters change values up to 9.1.8, skipping"
+      return
+   }
+
+   # runs of blanks are kept by the getters too, but the answer path collapsed them (CS-3315)
+   set value {a\b\c*}
+   set job_id [jsv_issues_submit_shell_jsv "get_value" "-v 'JSV_VALUE=$value'" output]
+   if {$job_id <= 0} {
+      return
+   }
+   if {[string first "JSV_COPY=$value" $output] < 0} {
+      ts_log_severe "the shell JSV getter changed the value, expected JSV_COPY=$value in:\n$output"
+   } else {
+      ts_log_fine "the shell JSV getter returned the value unchanged"
    }
    delete_job $job_id
 }

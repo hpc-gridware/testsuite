@@ -156,7 +156,9 @@ jsv_on_verify()
    fi
 
    x=`jsv_get_env X`
-   enter=`echo "a\tb\nc\td"`
+   # CS-3306: the value arrives escaped, as in the other JSV languages; the shell library
+   # no longer decodes it by accident through echo, which did so on dash but not on bash
+   enter='a\tb\nc\td'
    saved_ifs="$IFS"
    IFS=","
    if [ "$x" = "$enter" ]; then

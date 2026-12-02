@@ -25,6 +25,9 @@
 #   set_value (CS-3298)  appends "_x" to the job variable JSV_VALUE with
 #                        jsv_mod_env; the value must be stored and sent back
 #                        unchanged, never run as shell code
+#   get_value (CS-3306)  copies the job variable JSV_VALUE to JSV_COPY; the
+#                        getter must return the value unchanged: no wildcard
+#                        expansion, no word splitting, no backslash sequences
 
 jsv_on_start()
 {
@@ -38,6 +41,10 @@ jsv_on_verify()
          value=`jsv_get_env JSV_VALUE`
          jsv_mod_env JSV_VALUE "${value}_x"
          jsv_correct "modified JSV_VALUE"
+         ;;
+      get_value)
+         jsv_add_env JSV_COPY "`jsv_get_env JSV_VALUE`"
+         jsv_correct "added JSV_COPY"
          ;;
       *)
          jsv_accept "nothing to do"
