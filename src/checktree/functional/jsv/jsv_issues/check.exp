@@ -74,6 +74,7 @@ lappend check_functions "jsv_issues_shell_del_param"
 lappend check_functions "jsv_issues_line_break"
 lappend check_functions "jsv_issues_restart_fails"
 lappend check_functions "jsv_issues_split_answer"
+lappend check_functions "jsv_issues_sub_bracket"
 
 proc file_touch {name} {
    global ts_config CHECK_USER
@@ -843,3 +844,30 @@ proc jsv_issues_split_answer {} {
    ts_log_fine "the JSV answer written in two parts was read as one line"
    delete_job $job_id
 }
+
+## @brief All JSV libraries see a resource behind an unmatched "]" like qmaster does (CS-3305)
+#
+# In "arch=lx-amd64|],h_vmem=100G" the "]" has no "[". The libraries let the bracket depth go
+# below 0 and split no comma after it, so h_vmem was invisible to the JSV while qmaster, which
+# never goes below 0, applies it. Each JSV tells in its reject message whether it sees h_vmem;
+# the job never reaches qmaster.
+proc jsv_issues_sub_bracket {} {
+   get_current_cluster_config_array ts_config
+
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      ts_log_fine "the JSV libraries hide resources behind an unmatched \"]\" up to 9.1.8, skipping"
+      return
+   }
+
+   foreach {interpreter extension} {sh sh perl pl python3 py tclsh tcl} {
+      set script [jsv_issues_get_script_file $interpreter "jsv_sub_bracket" $extension]
+      set output [start_sge_bin "qsub" "-h -o /dev/null -j y -l 'arch=lx-amd64|\],h_vmem=100G' -jsv $script $ts_config(product_root)/examples/jobs/sleeper.sh"]
+      if {[string first "h_vmem visible" $output] < 0} {
+         ts_log_severe "the $interpreter JSV does not see h_vmem behind an unmatched \"\]\":\n$output"
+      } else {
+         ts_log_fine "the $interpreter JSV sees h_vmem behind an unmatched \"\]\""
+      }
+   }
+   delete_all_jobs
+}
+
