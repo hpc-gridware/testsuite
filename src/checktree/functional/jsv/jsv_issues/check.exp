@@ -75,6 +75,7 @@ lappend check_functions "jsv_issues_line_break"
 lappend check_functions "jsv_issues_restart_fails"
 lappend check_functions "jsv_issues_split_answer"
 lappend check_functions "jsv_issues_sub_bracket"
+lappend check_functions "jsv_issues_python_no_log"
 
 proc file_touch {name} {
    global ts_config CHECK_USER
@@ -871,3 +872,29 @@ proc jsv_issues_sub_bracket {} {
    delete_all_jobs
 }
 
+## @brief The Python JSV library writes no log file unless logging is requested (CS-3302)
+#
+# It logged every job, including its environment, to a world-readable /tmp/jsv_<pid>.log by
+# default. The check counts these files of the test user on the submit host before and after a
+# submission through a Python JSV that does not ask for logging.
+proc jsv_issues_python_no_log {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      ts_log_fine "the Python JSV library logs by default up to 9.1.8, skipping"
+      return
+   }
+
+   set count_cmd "-c \"find /tmp -maxdepth 1 -name 'jsv_*.log' -user $CHECK_USER | wc -l\""
+   set before [string trim [start_remote_prog $ts_config(master_host) $CHECK_USER "/bin/sh" $count_cmd]]
+   set script [jsv_issues_get_script_file "python3" "jsv_sub_bracket" "py"]
+   start_sge_bin "qsub" "-h -o /dev/null -j y -jsv $script $ts_config(product_root)/examples/jobs/sleeper.sh"
+   set after [string trim [start_remote_prog $ts_config(master_host) $CHECK_USER "/bin/sh" $count_cmd]]
+   if {$after != $before} {
+      ts_log_severe "the Python JSV wrote a log file without being asked to (/tmp/jsv_*.log: $before before, $after after)"
+   } else {
+      ts_log_fine "the Python JSV wrote no log file"
+   }
+   delete_all_jobs
+}
