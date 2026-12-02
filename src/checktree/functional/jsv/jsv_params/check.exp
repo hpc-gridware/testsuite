@@ -430,6 +430,7 @@ proc jsv_params_qalter {job_id args expected allowed} {
 ## @brief allowed_mod decides which qalter switches a server JSV leaves to the users
 #
 # The default list allows -N but not -l; a list naming global_l_hard allows -l; NONE allows neither.
+# The task concurrency (-tc) is allowed only when tc is listed (CS-3304).
 #
 # @return none; reports failures through ts_log_severe
 proc jsv_params_allowed_mod {} {
@@ -453,6 +454,21 @@ proc jsv_params_allowed_mod {} {
 
    jsv_params_configure "jsv_accept.sh" "allowed_mod=NONE"
    jsv_params_qalter $job_id "-N jsvp_other" $none_msg 0
+
+   # CS-3304: the task concurrency was not checked at all, it needs tc in the list;
+   # -tc needs an array job
+   if {[is_version_in_range "9.1.9 9.2.0"]} {
+      jsv_params_configure "NONE" "NONE"
+      set array_id [jsv_params_submit exit_state "-t 1-2"]
+      if {$exit_state != 0} {
+         ts_log_severe "the array job was refused without a server JSV"
+         return
+      }
+      jsv_params_configure "jsv_accept.sh" "NONE"
+      jsv_params_qalter $array_id "-tc 5" $switch_msg 0
+      jsv_params_configure "jsv_accept.sh" "allowed_mod=tc"
+      jsv_params_qalter $array_id "-tc 5" "" 1
+   }
 }
 
 ## @brief A url with a blank or a comma is refused
