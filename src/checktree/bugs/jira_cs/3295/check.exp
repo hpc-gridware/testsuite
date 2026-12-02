@@ -1,0 +1,294 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3295: sge_qmaster aborts when an advance reservation is deleted while one of its array jobs
+# has a finished task.
+#
+# sge_ar_remove_all_jobs() walks over the task ids of each job of the reservation. A finished task
+# has no task element any more, but its id still counts as defined and enrolled, so the lookup of
+# the task element returned nullptr and the access to its status aborted sge_qmaster. The id of a
+# finished task is visited when no task of the job is pending, and also when it lies between
+# running tasks while another task is pending.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range {"9.0.14 9.1.9" ""}
+
+set check_name           "issue_3295"
+set check_category       "BUG AR VERIFIED"
+set check_description(0) "deleting an advance reservation whose array job has a finished task does\
+                          not abort sge_qmaster (CS-3295)"
+
+set check_needs          "init_core_system"
+
+# sge_qmaster is started again when it aborted
+set check_root_access_needs "yes"
+
+set check_setup_function issue_3295_setup
+set check_cleanup_function issue_3295_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3295_no_pending_task"
+lappend check_functions "issue_3295_no_pending_task_forced"
+lappend check_functions "issue_3295_finished_between_running"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief Creates the parallel environment and the queue of the check
+#
+# The queue on one host has the 4 slots the advance reservations of the check reserve.
+#
+# @return 0 on success, 99 if the objects cannot be created
+proc issue_3295_setup {} {
+   global issue_3295_host issue_3295_host_backup issue_3295_pe issue_3295_queue
+
+   set issue_3295_host [host_conf_get_suited_hosts 1]
+   set issue_3295_pe "issue_3295.pe"
+   set issue_3295_queue "issue_3295.q"
+
+   setup_host_slots_for_binding $issue_3295_host issue_3295_host_backup 10
+
+   set pe(slots) 999
+   set pe(allocation_rule) "\$fill_up"
+   if {[add_pe $issue_3295_pe pe] < 0} {
+      ts_log_config "cannot add the parallel environment $issue_3295_pe"
+      return 99
+   }
+
+   set q(slots) 4
+   set q(pe_list) $issue_3295_pe
+   if {[add_queue $issue_3295_queue $issue_3295_host q] < 0} {
+      ts_log_config "cannot add the queue $issue_3295_queue"
+      return 99
+   }
+
+   return 0
+}
+
+## @brief Removes the jobs, reservations and objects of the check
+proc issue_3295_cleanup {} {
+   global issue_3295_host issue_3295_host_backup issue_3295_pe issue_3295_queue
+
+   # the jobs first: deleting a reservation which still holds the job of a check that failed
+   # would abort an unfixed sge_qmaster once more
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   delete_all_ars
+
+   del_queue $issue_3295_queue "" 1 1
+   del_pe $issue_3295_pe
+
+   if {[info exists issue_3295_host_backup]} {
+      cleanup_host_slots_for_binding issue_3295_host_backup
+   }
+
+   unset -nocomplain issue_3295_host issue_3295_host_backup issue_3295_pe issue_3295_queue
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief Checks that sge_qmaster is still running, starts it again if not
+#
+# @param context what was done before, for the error message
+# @return 1 if sge_qmaster is running, 0 if it had to be started again
+proc issue_3295_qmaster_survived {context} {
+   get_current_cluster_config_array ts_config
+
+   if {[is_qmaster_alive $ts_config(master_host) [get_qmaster_spool_dir]]} {
+      return 1
+   }
+
+   ts_log_severe "sge_qmaster is no longer running after $context"
+   startup_qmaster
+   return 0
+}
+
+## @brief Submits an advance reservation for the 4 slots of the queue of the check
+#
+# @return the id of the advance reservation, -1 if it could not be submitted
+proc issue_3295_submit_ar {} {
+   global issue_3295_pe
+
+   set ar_id [submit_ar "-pe $issue_3295_pe 4 -d 3600"]
+   if {$ar_id <= 0} {
+      return -1
+   }
+
+   return $ar_id
+}
+
+## @brief Submits an array job into an advance reservation, one of its tasks ends early
+#
+# @param ar_id the advance reservation
+# @param tasks the task range, e.g. 1-3
+# @param short_task the task which ends after 5 seconds, the others run for 10 minutes
+# @param options further qsub options, e.g. -h
+# @return the job id, -1 if the job could not be submitted
+proc issue_3295_submit_job {ar_id tasks short_task {options ""}} {
+   global issue_3295_pe CHECK_ACTUAL_TEST_PATH
+
+   set job_args "$options -ar $ar_id -pe $issue_3295_pe 1 -t $tasks -o /dev/null -j y"
+   append job_args " $CHECK_ACTUAL_TEST_PATH/cs3295_job.sh $short_task 5 600"
+   set job_id [submit_job $job_args]
+   if {$job_id <= 0} {
+      return -1
+   }
+
+   return $job_id
+}
+
+## @brief Waits until a task of a job has ended, which its accounting record shows
+#
+# @param job_id the job
+# @param task_id the task
+# @return 1 if the task has ended, 0 if not (an error has been raised then)
+proc issue_3295_wait_for_task_end {job_id task_id} {
+   if {[get_qacct "$job_id.$task_id" qacct_info "" "" 1 -1 60] != 0} {
+      return 0
+   }
+
+   return 1
+}
+
+## @brief Waits until an advance reservation is gone
+#
+# @param ar_id the advance reservation
+# @param timeout how long to wait, in seconds
+# @param situation what has happened before, for the error message
+# @return 1 if the advance reservation is gone, 0 if not (an error has been raised then)
+proc issue_3295_wait_for_ar_end {ar_id timeout situation} {
+   set end [expr {[clock seconds] + $timeout}]
+   while {[parse_qrstat $ar_id] == 0} {
+      if {[clock seconds] >= $end} {
+         ts_log_severe "advance reservation $ar_id still exists $timeout s $situation\
+                        (state $qrstat_info(state))"
+         return 0
+      }
+      sleep_for_seconds 2
+   }
+
+   return 1
+}
+
+## @brief Deletes an advance reservation and checks that sge_qmaster survives it
+#
+# @param ar_id the advance reservation
+# @param forced 1 for qrdel -f
+# @param situation the state of the job of the reservation, for the error message
+# @return 1 if sge_qmaster survived the deletion, 0 if not (an error has been raised then)
+proc issue_3295_delete_ar {ar_id forced situation} {
+   if {$forced} {
+      set output [start_sge_bin "qrdel" "-f $ar_id"]
+   } else {
+      set output [start_sge_bin "qrdel" $ar_id]
+   }
+   ts_log_fine "qrdel of advance reservation $ar_id exited with $prg_exit_state:\n$output"
+
+   return [issue_3295_qmaster_survived "qrdel of advance reservation $ar_id $situation"]
+}
+
+## @brief Removes the job and the advance reservation of a check function
+#
+# The next check function needs the slots of the queue. The job goes first: deleting the
+# reservation while it still holds the job would abort an unfixed sge_qmaster once more.
+#
+# @param ar_id the advance reservation
+# @param job_id the job, -1 if there is none
+proc issue_3295_remove {ar_id job_id} {
+   if {$job_id > 0} {
+      delete_job $job_id 1 0 0
+   }
+   if {[parse_qrstat $ar_id] == 0} {
+      delete_ar $ar_id 1 0 "" "" 0
+   }
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief A reservation whose job has a finished task and no pending one is deleted
+#
+# Task 1 has ended, tasks 2 and 3 run. sge_qmaster marks them as deleted, the reservation is
+# removed when they have ended.
+proc issue_3295_no_pending_task {} {
+   set ar_id [issue_3295_submit_ar]
+   if {$ar_id < 0} {
+      return
+   }
+   set job_id [issue_3295_submit_job $ar_id "1-3" 1]
+   if {$job_id > 0 && [issue_3295_wait_for_task_end $job_id 1]} {
+      if {[issue_3295_delete_ar $ar_id 0 "after task 1 of job $job_id has ended"]} {
+         issue_3295_wait_for_ar_end $ar_id 120 "after its deletion"
+      }
+   }
+   issue_3295_remove $ar_id $job_id
+}
+
+## @brief As issue_3295_no_pending_task(), but the reservation is deleted with qrdel -f
+#
+# The reservation and the job are removed at once.
+proc issue_3295_no_pending_task_forced {} {
+   set ar_id [issue_3295_submit_ar]
+   if {$ar_id < 0} {
+      return
+   }
+   set job_id [issue_3295_submit_job $ar_id "1-3" 1]
+   if {$job_id > 0 && [issue_3295_wait_for_task_end $job_id 1]} {
+      if {[issue_3295_delete_ar $ar_id 1 "after task 1 of job $job_id has ended"]} {
+         issue_3295_wait_for_ar_end $ar_id 30 "after its forced deletion"
+      }
+   }
+   issue_3295_remove $ar_id $job_id
+}
+
+## @brief A finished task between running ones is visited although a task is pending
+#
+# All tasks are submitted on hold and tasks 1 to 3 released. Task 2 ends, tasks 1 and 3 run,
+# task 4 stays on hold. The pending task 4 does not keep the id of task 2 out of the loop.
+proc issue_3295_finished_between_running {} {
+   set ar_id [issue_3295_submit_ar]
+   if {$ar_id < 0} {
+      return
+   }
+   set job_id [issue_3295_submit_job $ar_id "1-4" 2 "-h"]
+   if {$job_id > 0} {
+      set output [start_sge_bin "qrls" "$job_id.1-3"]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "qrls $job_id.1-3 failed:\n$output"
+      } elseif {[issue_3295_wait_for_task_end $job_id 2]} {
+         if {[issue_3295_delete_ar $ar_id 0 "after task 2 of job $job_id has ended"]} {
+            issue_3295_wait_for_ar_end $ar_id 120 "after its deletion"
+         }
+      }
+   }
+   issue_3295_remove $ar_id $job_id
+}
