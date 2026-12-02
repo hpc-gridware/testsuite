@@ -73,6 +73,7 @@ lappend check_functions "jsv_issues_shell_get_value"
 lappend check_functions "jsv_issues_shell_del_param"
 lappend check_functions "jsv_issues_line_break"
 lappend check_functions "jsv_issues_restart_fails"
+lappend check_functions "jsv_issues_split_answer"
 
 proc file_touch {name} {
    global ts_config CHECK_USER
@@ -819,3 +820,26 @@ proc jsv_issues_restart_fails {} {
    delete_all_jobs
 }
 
+## @brief A JSV answer written in two parts is read as one line (CS-3308)
+#
+# jsv_split_answer.sh writes "RESULT STATE ACC", pauses and writes "EPT ...". The pipe is
+# non-blocking: before CS-3308 the first part was handled as a complete RESULT line with the
+# unknown state ACC and the job was rejected.
+proc jsv_issues_split_answer {} {
+   get_current_cluster_config_array ts_config
+
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      ts_log_fine "JSV answers written in parts are split up to 9.1.8, skipping"
+      return
+   }
+
+   set jsv [jsv_issues_get_script_file "sh" "jsv_split_answer" "sh"]
+   set job_args "-h -o /dev/null -j y -jsv $jsv $ts_config(product_root)/examples/jobs/sleeper.sh"
+   set job_id [submit_job $job_args 0 60 "" "" "" 1 "qsub" 1 qsub_out]
+   if {$job_id <= 0} {
+      ts_log_severe "the job was rejected although the JSV accepted it in a line written in two parts:\n$qsub_out"
+      return
+   }
+   ts_log_fine "the JSV answer written in two parts was read as one line"
+   delete_job $job_id
+}
