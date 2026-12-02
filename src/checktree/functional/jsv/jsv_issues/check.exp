@@ -71,6 +71,7 @@ lappend check_functions "jsv_issues_shell_set_value"
 lappend check_functions "jsv_issues_shell_env_name"
 lappend check_functions "jsv_issues_shell_get_value"
 lappend check_functions "jsv_issues_shell_del_param"
+lappend check_functions "jsv_issues_line_break"
 
 proc file_touch {name} {
    global ts_config CHECK_USER
@@ -746,3 +747,50 @@ proc jsv_issues_shell_del_param {} {
    }
    delete_job $job_id
 }
+
+## @brief A job value with a line break is never sent to a JSV, the job is rejected (CS-3301)
+#
+# A job argument "x<newline>PARAM USER root" used to add the line PARAM USER root to the
+# protocol, so the JSV saw root as the job owner. An environment variable name with a blank
+# shifted the fields of its ENV line. Both jobs are rejected now with a message naming the
+# reason. The argument with the line break is passed by a small submit script, as the
+# testsuite cannot put a line break into a command line.
+proc jsv_issues_line_break {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      ts_log_fine "job values with a line break reach the JSV up to 9.1.8, skipping"
+      return
+   }
+
+   set tmp_dir [get_tmp_directory_name]
+   file mkdir $tmp_dir
+   set jsv [jsv_issues_get_script_file "sh" "jsv_shell_values" "sh"]
+   set settings "$ts_config(product_root)/$ts_config(cell)/common/settings.sh"
+   set submit_script "$tmp_dir/submit_line_break.sh"
+   set f [open $submit_script w]
+   puts $f ". $settings"
+   puts $f "qsub -h -o /dev/null -j y -jsv $jsv $ts_config(product_root)/examples/jobs/sleeper.sh \"`printf 'x\\nPARAM USER root'`\""
+   puts $f "echo \"qsub exit status \$?\""
+   close $f
+
+   set output [start_remote_prog $ts_config(master_host) $CHECK_USER "/bin/sh" $submit_script]
+   set line_break_msg [translate_macro MSG_JSV_LINEBREAK_S "*"]
+   if {![string match "*$line_break_msg*" $output] || [string first "qsub exit status 0" $output] >= 0} {
+      ts_log_severe "a job argument with a line break was not rejected:\n$output"
+   } else {
+      ts_log_fine "a job argument with a line break was rejected"
+   }
+
+   set output [start_sge_bin "qsub" "-h -o /dev/null -j y -v JSV_TEST=send_env -v 'A B=1' -jsv $jsv $ts_config(product_root)/examples/jobs/sleeper.sh"]
+   set env_name_msg [translate_macro MSG_JSV_ENVNAME_S "*"]
+   if {$prg_exit_state == 0 || ![string match "*$env_name_msg*" $output]} {
+      ts_log_severe "an environment variable name with a blank was not rejected, exit $prg_exit_state:\n$output"
+   } else {
+      ts_log_fine "an environment variable name with a blank was rejected"
+   }
+   delete_all_jobs
+}
+
+
