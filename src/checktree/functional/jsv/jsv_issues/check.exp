@@ -982,8 +982,10 @@ proc jsv_issues_set_server_jsv {url} {
 
 ## @brief Configure a server JSV that runs as a given user, submit a job and read what the JSV wrote
 #
-# jsv_identity.sh writes its uid, its groups and, on Linux, its blocked signals to
-# /tmp/jsv_issues_identity on the master host when it starts.
+# jsv_identity.sh writes its uid, its groups and, on Linux, its blocked signals to a file in /tmp
+# on the master host when it starts. Each call uses a copy of the script with a new name: every
+# worker thread has a JSV process of its own and looks at the url only when it handles a job, so
+# setting the url to NONE and back does not stop a process that a previous call started.
 #
 # @param user           the user of the server JSV, from user@path in the url
 # @param identity_var   name of the array in the caller that receives uid, groups and SigBlk
@@ -993,11 +995,13 @@ proc jsv_issues_identity {user identity_var} {
    global jsv_base_path
    upvar $identity_var identity
 
-   set file "/tmp/jsv_issues_identity"
-   start_remote_prog $ts_config(master_host) "root" "rm" "-f $file"
-   # the JSV writes the file when it starts: stop a running one first, the url alone may be unchanged
-   jsv_issues_set_server_jsv "NONE"
-   jsv_issues_set_server_jsv "script:$user@$jsv_base_path/jsv_identity.sh"
+   set script [get_tmp_file_name "" "jsv_identity" "sh"]
+   file copy -force $jsv_base_path/jsv_identity.sh $script
+   file attributes $script -permissions 0755
+   wait_for_remote_file $ts_config(master_host) $user $script
+   set file "/tmp/[file tail $script].identity"
+
+   jsv_issues_set_server_jsv "script:$user@$script"
    set output [start_sge_bin "qsub" "-h -b y -o /dev/null -j y /bin/true"]
    jsv_issues_set_server_jsv "NONE"
    if {$prg_exit_state != 0} {
@@ -1005,6 +1009,7 @@ proc jsv_issues_identity {user identity_var} {
       return 0
    }
    set content [start_remote_prog $ts_config(master_host) "root" "cat" $file]
+   start_remote_prog $ts_config(master_host) "root" "rm" "-f $file"
    foreach line [split $content "\n"] {
       if {[regexp {^(uid|groups)=(.*)$} [string trim $line] match key value]} {
          set identity($key) [string trim $value]

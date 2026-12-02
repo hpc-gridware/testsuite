@@ -21,12 +21,13 @@
 
 # Server JSV of jsv_issues_server_jsv_credentials (CS-3309) and
 # jsv_issues_server_jsv_signals (CS-3317): when it starts, it writes its uid,
-# its groups and its blocked signals (Linux) to /tmp/jsv_issues_identity on the
-# master host, then accepts every job.
+# its groups and its blocked signals (Linux) to /tmp/<name of this script>.identity
+# on the master host, then accepts every job. The check runs a copy with a new name
+# each time, so that every call gets a new JSV process and a file of its own.
 
 PATH=/bin:/usr/bin
 
-out=/tmp/jsv_issues_identity
+out=/tmp/`basename $0`.identity
 {
    echo "uid=`id -u`"
    echo "groups=`id -G`"
