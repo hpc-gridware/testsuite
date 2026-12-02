@@ -1,0 +1,162 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3319: execd wrote a newline in a value of the job environment as "\n" into the environment
+# file, but did not escape the backslash, and the shepherd turned every "\n" into a newline: a
+# value with a literal "\n" arrived in the job with a line break. Both now escape and decode the
+# backslash too. A job context is shown and spooled line by line, so a line break in a context
+# name or value is rejected at submission and by qalter.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.1.9"
+
+# define test's name and run level descriptions
+set check_name            "cs3319"
+set check_category        "BUG EXECD SHEPHERD VERIFIED"
+set check_description(0)  "job environment values with backslashes and line breaks reach the job unchanged,\
+                           job context values with a line break are rejected"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3319_setup
+set check_cleanup_function cs3319_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3319_env_backslash"
+lappend check_functions "cs3319_env_line_break"
+lappend check_functions "cs3319_context_line_break"
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Create the directory for the job output and the submit scripts
+proc cs3319_setup {} {
+   global cs3319_dir
+
+   set cs3319_dir [get_tmp_directory_name]
+   file mkdir $cs3319_dir
+}
+
+## @brief Delete the jobs of the check
+proc cs3319_cleanup {} {
+   global cs3319_dir
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs 60
+   unset -nocomplain cs3319_dir
+}
+
+## @brief Run a job that prints the variable CS3319_VALUE and return what it printed
+#
+# @param qsub_args further qsub arguments that set the variable
+# @param env_var   name of an array in the caller with environment variables for qsub, or ""
+# @return the job output, or "" if the job failed (reported as severe)
+proc cs3319_job_output {qsub_args {env_var ""}} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER CHECK_ACTUAL_TEST_PATH cs3319_dir
+
+   if {$env_var != ""} {
+      upvar $env_var envlist
+   }
+   set out_file "$cs3319_dir/job_[clock clicks].out"
+   set job_args "-o $out_file -j y -S /bin/sh $qsub_args $CHECK_ACTUAL_TEST_PATH/cs3319_job.sh"
+   if {$env_var != ""} {
+      set job_id [submit_job $job_args 1 60 "" "" "" 1 "qsub" 1 qsub_output {} "" envlist]
+   } else {
+      set job_id [submit_job $job_args]
+   }
+   if {$job_id <= 0} {
+      return ""
+   }
+   if {[wait_for_jobend $job_id "" 60 0 1] != 0} {
+      return ""
+   }
+   wait_for_remote_file $ts_config(master_host) $CHECK_USER $out_file
+   return [start_remote_prog $ts_config(master_host) $CHECK_USER "cat" $out_file]
+}
+
+# -------- test procedures ---------------------------------------------------
+
+## @brief A literal "\n", "\t" and "\\" in a value of -v reach the job as they are
+proc cs3319_env_backslash {} {
+   set value {a\nb\tc\\d}
+   set output [cs3319_job_output "-v 'CS3319_VALUE=$value'"]
+   if {[string first "value=\[$value\]" $output] < 0} {
+      ts_log_severe "the job did not get the value $value unchanged:\n$output"
+   } else {
+      ts_log_fine "the job got the value $value unchanged"
+   }
+}
+
+## @brief A real line break in a value of the exported environment reaches the job as one
+proc cs3319_env_line_break {} {
+   set myenv(CS3319_VALUE) "x\ny"
+   set output [cs3319_job_output "-v CS3319_VALUE" myenv]
+   if {[string first "value=\[x\ny\]" [string map {"\r" ""} $output]] < 0} {
+      ts_log_severe "the job did not get the value with the line break:\n$output"
+   } else {
+      ts_log_fine "the job got the value with the line break"
+   }
+}
+
+## @brief A job context with a line break is rejected by qsub and by qalter
+#
+# The line break cannot be put into a command line of the testsuite, so small scripts submit and
+# alter the job.
+proc cs3319_context_line_break {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER cs3319_dir
+
+   set settings "$ts_config(product_root)/$ts_config(cell)/common/settings.sh"
+   set script "$cs3319_dir/context.sh"
+   set f [open $script w]
+   puts $f ". $settings"
+   puts $f "qsub -h -b y -o /dev/null -j y -ac \"K=`printf 'x\\ny'`\" /bin/true"
+   puts $f "echo \"qsub exit status \$?\""
+   puts $f "id=`qsub -terse -h -b y -o /dev/null -j y -ac K=ok /bin/true`"
+   puts $f "qalter -ac \"L=`printf 'x\\ny'`\" \$id"
+   puts $f "echo \"qalter exit status \$?\""
+   puts $f "qstat -j \$id | grep '^context'"
+   close $f
+
+   set output [start_remote_prog $ts_config(master_host) $CHECK_USER "/bin/sh" $script]
+   set msg [translate_macro MSG_JOB_CONTEXT_LINEBREAK_S "*"]
+   if {[string first "qsub exit status 0" $output] >= 0} {
+      ts_log_severe "qsub accepted a job context with a line break:\n$output"
+   }
+   if {[string first "qalter exit status 0" $output] >= 0 || [string first "L=" $output] >= 0} {
+      ts_log_severe "qalter added a job context with a line break:\n$output"
+   }
+   if {![string match "*$msg*" $output]} {
+      ts_log_severe "the rejection does not name the reason:\n$output"
+   }
+   delete_all_jobs
+}
