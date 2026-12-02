@@ -67,6 +67,7 @@ lappend check_functions "jsv_A_comma_list"
 lappend check_functions "jsv_issues_GE-3311"
 lappend check_functions "jsv_issues_long_env"
 lappend check_functions "jsv_issues_line_above_128k"
+lappend check_functions "jsv_issues_shell_set_value"
 
 proc file_touch {name} {
    global ts_config CHECK_USER
@@ -612,4 +613,56 @@ proc jsv_issues_line_above_128k {} {
       }
       delete_job $job_id
    }
+}
+
+## @brief Submit a job on hold through the shell JSV jsv_shell_values.sh and return its qstat -j output
+#
+# @param jsv_test the case of jsv_shell_values.sh, passed as job variable JSV_TEST
+# @param more_args further qsub arguments
+# @param output_var name of the variable in the caller that receives the qstat -j output
+# @return the job id, or a value <= 0 if the job was not accepted (reported as severe)
+proc jsv_issues_submit_shell_jsv {jsv_test more_args output_var} {
+   get_current_cluster_config_array ts_config
+   upvar $output_var output
+
+   set output ""
+   set script [jsv_issues_get_script_file "sh" "jsv_shell_values" "sh"]
+   set job_args "-h -o /dev/null -j y -v JSV_TEST=$jsv_test $more_args -jsv $script $ts_config(product_root)/examples/jobs/sleeper.sh"
+   set job_id [submit_job $job_args 0 60 "" "" "" 1 "qsub" 1 qsub_out]
+   if {$job_id <= 0} {
+      ts_log_severe "the shell JSV did not accept the job of case $jsv_test:\n$qsub_out"
+      return $job_id
+   }
+   set output [start_sge_bin "qstat" "-j $job_id"]
+   return $job_id
+}
+
+## @brief The shell JSV stores a value it sets as it is and never runs it (CS-3298)
+#
+# The JSV appends "_x" to JSV_VALUE with jsv_mod_env. Before CS-3298 the value went unquoted
+# into eval, so the command after ";" ran in the JSV and created the marker file.
+proc jsv_issues_shell_set_value {} {
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      ts_log_fine "the shell JSV runs values passed to jsv_mod_env up to 9.1.8, skipping"
+      return
+   }
+
+   set tmp_dir [get_tmp_directory_name]
+   file mkdir $tmp_dir
+   set marker "$tmp_dir/set_value_marker"
+   set value "a;touch\${IFS}$marker"
+
+   set job_id [jsv_issues_submit_shell_jsv "set_value" "-v JSV_VALUE='$value'" output]
+   if {$job_id <= 0} {
+      return
+   }
+   if {[file exists $marker]} {
+      ts_log_severe "the shell JSV ran the value of JSV_VALUE as a command"
+   }
+   if {[string first "JSV_VALUE=${value}_x" $output] < 0} {
+      ts_log_severe "JSV_VALUE was not stored unchanged, expected ${value}_x in:\n$output"
+   } else {
+      ts_log_fine "the shell JSV stored and returned the value unchanged"
+   }
+   delete_job $job_id
 }
