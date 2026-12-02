@@ -19,6 +19,19 @@
 #___INFO__MARK_END_NEW__
 
 ###
+# @brief timeout for one qconf request that covers several objects
+#
+# The default timeout of start_sge_bin() is meant for a request with one object.
+# A request with thousands of objects takes longer, so each object adds to it.
+#
+# @param count number of objects in the request
+# @return timeout in seconds, 60 plus one second per 10 objects
+##
+proc cluster_bulk_timeout {count} {
+   return [expr {60 + $count / 10}]
+}
+
+###
 # @brief delete a list of objects with a single qconf request
 #
 # Where the version takes a name list ("-dq a,b,c") a cleanup loop over N objects
@@ -66,7 +79,8 @@ proc cluster_delete_object_list {qconf_opt names what {on_host ""} {as_user ""} 
       return $ret
    }
 
-   set output [start_sge_bin "qconf" "$qconf_opt [join $names ,]" $on_host $as_user]
+   set output [start_sge_bin "qconf" "$qconf_opt [join $names ,]" $on_host $as_user prg_exit_state \
+                             [cluster_bulk_timeout [llength $names]]]
    if {$prg_exit_state != 0} {
       ts_log_severe "deleting [llength $names] $what with qconf $qconf_opt failed:\n$output" $raise_error
       return 0
@@ -472,7 +486,7 @@ proc cluster_bulk_commit {dir qconf_opt expected} {
    }
 
    set host [config_get_best_suited_admin_host]
-   set result [start_sge_bin "qconf" "$qconf_opt $dir" $host]
+   set result [start_sge_bin "qconf" "$qconf_opt $dir" $host "" prg_exit_state [cluster_bulk_timeout $expected]]
 
    set failed -1
    regexp {([0-9]+) failed} $result -> failed
