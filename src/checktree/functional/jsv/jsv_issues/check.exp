@@ -66,6 +66,7 @@ lappend check_functions "jsv_issues_iz3088"
 lappend check_functions "jsv_A_comma_list"
 lappend check_functions "jsv_issues_GE-3311"
 lappend check_functions "jsv_issues_long_env"
+lappend check_functions "jsv_issues_line_above_128k"
 
 proc file_touch {name} {
    global ts_config CHECK_USER
@@ -450,8 +451,8 @@ proc jsv_issues_long_env {} {
    global CHECK_USER
    global jsv_base_path
 
-   if {![is_version_in_range "9.2.0"]} {
-      ts_log_fine "the environment of a job is cut at 10000 characters up to 9.1, skipping"
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      ts_log_fine "the environment of a job is cut at 10000 characters up to 9.1.8, skipping"
       return
    }
 
@@ -538,5 +539,77 @@ proc jsv_issues_GE-3311 {} {
    # test
    if {$qstat_flag != $qsub_flag} {
       ts_log_severe "Job parameter \"display_win_gui\" was not reported to JSV correctly. Got \"$qstat_flag\" but expected \"$qsub_flag\""
+   }
+}
+
+## @brief Copy a JSV script of this test to a temporary file with the interpreter of the master host
+#
+# The interpreters are installed in different places on the hosts, so the first line of the
+# script is replaced by the path the master host has.
+#
+# @param interpreter basename of the interpreter, e.g. perl or python3
+# @param basename basename of the script in this test's directory
+# @param extension extension of the script
+# @return path of the temporary copy
+proc jsv_issues_get_script_file {interpreter basename extension} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+   global jsv_base_path
+
+   set tmp_file [get_tmp_file_name $ts_config(master_host) "jsv_issues" $extension]
+   set interpreter_path [get_binary_path $ts_config(master_host) $interpreter]
+   read_file $jsv_base_path/$basename.$extension script_content
+   set script_content(1) "#!$interpreter_path"
+   save_file $tmp_file script_content
+   start_remote_prog $ts_config(master_host) $CHECK_USER "chmod" "0755 $tmp_file"
+
+   return $tmp_file
+}
+
+## @brief JSV protocol lines above 128 KiB pass in both directions, in every JSV language (CS-3294, CS-3297)
+#
+# Each JSV requests the job environment, so the client sends it an ENV line of more than
+# 128 KiB, the limit of a single argument of an external program on Linux and more than the
+# former 8 KiB of read_raw. The JSV rejects the job unless the variable arrived complete, and
+# adds a variable of the same size, which goes back to the client in one line.
+# The job is submitted on hold and checked in qmaster: a variable above 128 KiB cannot be
+# passed to a program on Linux, so the job could not start.
+proc jsv_issues_line_above_128k {} {
+   get_current_cluster_config_array ts_config
+
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      ts_log_fine "the shell JSV cuts protocol lines at 8 KiB up to 9.1.8, skipping"
+      return
+   }
+
+   set size 200000
+   set tmp_dir [get_tmp_directory_name]
+   file mkdir $tmp_dir
+
+   # the variable goes into an options file, a command line argument cannot exceed 128 KiB
+   set opt_file "$tmp_dir/line_above_128k.opt"
+   set f [open $opt_file w]
+   puts $f "-v JSV_IN_LONG=[string repeat x $size]"
+   close $f
+
+   # interpreter and script extension of each JSV language
+   foreach {interpreter extension} {sh sh perl pl python3 py tclsh tcl} {
+      set script [jsv_issues_get_script_file $interpreter "jsv_line_128k" $extension]
+      set job_args "-h -o /dev/null -j y -@ $opt_file -jsv $script $ts_config(product_root)/examples/jobs/sleeper.sh"
+      set job_id [submit_job $job_args 0 60 "" "" "" 1 "qsub" 1 qsub_out]
+      if {$job_id <= 0} {
+         ts_log_severe "the $interpreter JSV did not accept the job with a protocol line above 128 KiB:\n$qsub_out"
+         continue
+      }
+
+      set output [start_sge_bin "qstat" "-j $job_id"]
+      if {![regexp {JSV_OUT_LONG=(z*)} $output match value]} {
+         ts_log_severe "the job of the $interpreter JSV has no JSV_OUT_LONG"
+      } elseif {[string length $value] != $size} {
+         ts_log_severe "JSV_OUT_LONG of the $interpreter JSV has [string length $value] characters instead of $size"
+      } else {
+         ts_log_fine "the $interpreter JSV got and returned a protocol line above 128 KiB"
+      }
+      delete_job $job_id
    }
 }
