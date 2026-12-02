@@ -64,6 +64,7 @@ lappend check_functions "jsv_params_client_timeout_default"
 lappend check_functions "jsv_params_url_change_restarts_jsv"
 lappend check_functions "jsv_params_allowed_mod"
 lappend check_functions "jsv_params_server_jsv_credentials"
+lappend check_functions "jsv_params_server_jsv_signals"
 lappend check_functions "jsv_params_url_with_blank_or_comma"
 lappend check_functions "jsv_params_old_attributes_rejected"
 lappend check_functions "jsv_params_unknown_entry_rejected"
@@ -636,4 +637,32 @@ proc jsv_params_server_jsv_credentials {} {
       }
    }
    ts_log_fine "the server JSV runs as $user with its groups"
+}
+
+## @brief A server JSV runs with no blocked signals (CS-3317)
+#
+# The threads of qmaster block all signals, and the JSV inherited the mask of the thread that
+# started it: traps never ran, SIGTERM and SIGPIPE had no effect. jsv_identity.sh writes its
+# SigBlk from /proc, which exists on Linux only.
+proc jsv_params_server_jsv_signals {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_FIRST_FOREIGN_SYSTEM_USER
+
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      ts_log_fine "a server JSV inherits the blocked signals of qmaster up to 9.1.8, skipping"
+      return
+   }
+   if {![string match "lx-*" [resolve_arch $ts_config(master_host)]]} {
+      ts_log_fine "the blocked signals are read from /proc, which only Linux has, skipping"
+      return
+   }
+
+   if {![jsv_params_identity $CHECK_FIRST_FOREIGN_SYSTEM_USER identity]} {
+      return
+   }
+   if {![info exists identity(SigBlk)] || ![regexp {^0+$} $identity(SigBlk)]} {
+      ts_log_severe "the server JSV runs with blocked signals: SigBlk [expr {[info exists identity(SigBlk)] ? $identity(SigBlk) : "missing"}]"
+   } else {
+      ts_log_fine "the server JSV runs with no blocked signals"
+   }
 }
