@@ -70,6 +70,7 @@ lappend check_functions "jsv_issues_line_above_128k"
 lappend check_functions "jsv_issues_shell_set_value"
 lappend check_functions "jsv_issues_shell_env_name"
 lappend check_functions "jsv_issues_shell_get_value"
+lappend check_functions "jsv_issues_shell_del_param"
 
 proc file_touch {name} {
    global ts_config CHECK_USER
@@ -717,6 +718,31 @@ proc jsv_issues_shell_get_value {} {
       ts_log_severe "the shell JSV getter changed the value, expected JSV_COPY=$value in:\n$output"
    } else {
       ts_log_fine "the shell JSV getter returned the value unchanged"
+   }
+   delete_job $job_id
+}
+
+## @brief The shell JSV jsv_del_param deletes the parameter only (CS-3307)
+#
+# The account "PATH __jsv_quit" names two variables of the JSV. Before CS-3307 jsv_del_param
+# unset the variables named in the value: PATH and the main loop's __jsv_quit became empty,
+# the JSV failed and the job was not accepted. Now the account is deleted and the job accepted.
+proc jsv_issues_shell_del_param {} {
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      ts_log_fine "the shell JSV jsv_del_param unsets the wrong variables up to 9.1.8, skipping"
+      return
+   }
+
+   set account "PATH __jsv_quit"
+   set job_id [jsv_issues_submit_shell_jsv "del_param" "-A '$account'" output]
+   if {$job_id <= 0} {
+      return
+   }
+   # the account line only, the command lines in the output still show the -A of the submission
+   if {![regexp -line {^account:\s+(.*)$} $output match job_account] || $job_account == $account} {
+      ts_log_severe "jsv_del_param did not delete the account \"$account\":\n$output"
+   } else {
+      ts_log_fine "jsv_del_param deleted the account and the JSV kept working"
    }
    delete_job $job_id
 }

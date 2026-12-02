@@ -28,6 +28,9 @@
 #   get_value (CS-3306)  copies the job variable JSV_VALUE to JSV_COPY; the
 #                        getter must return the value unchanged: no wildcard
 #                        expansion, no word splitting, no backslash sequences
+#   del_param (CS-3307)  deletes the account (-A) with jsv_del_param; only the
+#                        parameter may be deleted, not the variables named in
+#                        its value
 
 jsv_on_start()
 {
@@ -45,6 +48,10 @@ jsv_on_verify()
       get_value)
          jsv_add_env JSV_COPY "`jsv_get_env JSV_VALUE`"
          jsv_correct "added JSV_COPY"
+         ;;
+      del_param)
+         jsv_del_param A
+         jsv_correct "deleted the account"
          ;;
       *)
          jsv_accept "nothing to do"
