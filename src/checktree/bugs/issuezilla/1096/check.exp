@@ -81,6 +81,9 @@ proc issue_1096_run {} {
          set qping_binary $ts_config(product_root)/bin/${arch}/qping
 
          ts_log_fine "host $act_host: qmaster binary: \"$qmaster_binary\""
+         if {![issue_1096_wait_for_free_port $act_host $ts_config(reserved_port) 90]} {
+            continue
+         }
          set envlist(SGE_QMASTER_PORT) $ts_config(reserved_port)
          set envlist(SGE_TEST_SOCKET_BIND) "1"
          set output [start_remote_prog $act_host "root" $qmaster_binary "\nsleep 2" prg_exit_state 60 0 "" envlist 1 0 0]
@@ -118,5 +121,112 @@ proc issue_1096_cleanup {} {
    } else {
       startup_core_system
       wait_for_load_from_all_queues 60
+   }
+}
+
+## @brief format an address of /proc/net/tcp or /proc/net/tcp6 for the log
+#
+# @param address "<hex address>:<hex port>", the IPv4 address in host byte order of a little
+#                endian host
+# @return "<a.b.c.d>:<port>" for IPv4, "<hex address>:<port>" for IPv6
+proc issue_1096_format_address {address} {
+   lassign [split $address ":"] hex_ip hex_port
+   set port [expr 0x$hex_port]
+   if {[string length $hex_ip] == 8} {
+      set bytes {}
+      for {set i 6} {$i >= 0} {incr i -2} {
+         lappend bytes [expr 0x[string range $hex_ip $i [expr $i + 1]]]
+      }
+      return "[join $bytes "."]:$port"
+   }
+   return "$hex_ip:$port"
+}
+
+## @brief list the TCP sockets on a host which use a given local port
+#
+# Reads /proc/net/tcp and /proc/net/tcp6 of a Linux host. Only the lines mentioning the port
+# are transferred, the full tables of a busy host could exceed the expect buffer.
+#
+# @param host the host to look at, a Linux host
+# @param port the local port
+# @param sockets_var name of a variable in the caller's scope which receives one
+#                    "<local> -> <remote> <state>" entry per socket
+# @return 1 if the socket tables could be read, 0 if not
+proc issue_1096_get_port_users {host port sockets_var} {
+   global CHECK_USER
+   upvar $sockets_var sockets
+
+   set states {01 ESTABLISHED 02 SYN_SENT 03 SYN_RECV 04 FIN_WAIT1 05 FIN_WAIT2
+               06 TIME_WAIT 07 CLOSE 08 CLOSE_WAIT 09 LAST_ACK 0A LISTEN 0B CLOSING}
+   set hex_port [format "%04X" $port]
+   set sockets {}
+   set readable 0
+   foreach table {tcp tcp6} {
+      # grep exits with 0 if lines match, 1 if none match, > 1 if the table cannot be read
+      set output [start_remote_prog $host $CHECK_USER "grep" ":$hex_port /proc/net/$table" \
+                  prg_exit_state 60 0 "" "" 1 0 0]
+      if {$prg_exit_state > 1} {
+         continue
+      }
+      set readable 1
+      foreach line [split $output "\n"] {
+         # sl local_address rem_address st ...
+         set fields [regexp -all -inline {\S+} $line]
+         if {[llength $fields] < 4} {
+            continue
+         }
+         set local [lindex $fields 1]
+         if {[lindex [split $local ":"] end] ne $hex_port} {
+            continue
+         }
+         set state [lindex $fields 3]
+         if {[dict exists $states $state]} {
+            set state [dict get $states $state]
+         }
+         set local [issue_1096_format_address $local]
+         set remote [issue_1096_format_address [lindex $fields 2]]
+         lappend sockets "$table $local -> $remote $state"
+      }
+   }
+   return $readable
+}
+
+## @brief wait until no TCP socket on a host uses a given local port
+#
+# The qmaster started by this test cannot bind the reserved port while another socket uses
+# it. Root processes doing NIS or other RPC lookups connect from ports out of 512-1023
+# (bindresvport), and such a connection stays in TIME_WAIT for 60 s after it was closed. The
+# kernel's NFS client uses reserved ports as well.
+#
+# The check is done on Linux hosts (lx-* and ulx-* architectures) only.
+#
+# @param host the host to look at
+# @param port the port the qmaster shall bind
+# @param timeout how long to wait, in seconds
+# @return 1 if the port is free or cannot be checked on the host, 0 if it is still used after
+#         timeout seconds (a config error has been raised then)
+proc issue_1096_wait_for_free_port {host port timeout} {
+   set arch [resolve_arch $host]
+   if {![regexp {^u?lx-} $arch]} {
+      ts_log_fine "host $host has architecture $arch, not checking port $port"
+      return 1
+   }
+
+   set end_time [expr [clock seconds] + $timeout]
+   while {1} {
+      if {![issue_1096_get_port_users $host $port sockets]} {
+         ts_log_fine "cannot read the socket tables on host $host, not checking port $port"
+         return 1
+      }
+      if {[llength $sockets] == 0} {
+         return 1
+      }
+      ts_log_fine "port $port on host $host is in use:\n[join $sockets "\n"]"
+      if {[clock seconds] >= $end_time} {
+         set sockets_text [join $sockets "\n"]
+         ts_log_config "port $port on host $host is still in use after $timeout s:\n$sockets_text"
+         return 0
+      }
+      sleep_for_seconds 5
    }
 }
