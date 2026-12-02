@@ -1,0 +1,268 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3261: qmaster takes its locks and mutexes through scoped guards, and an exception that
+# escapes the handling of a GDI task is caught per task: the request is answered with the error
+# and qmaster goes on. Before, an exception that unwound past a bare unlock left the lock held,
+# and every thread that needed it afterwards blocked for good.
+#
+# Debug builds have fault points: places inside locked regions that throw when the qmaster_params
+# test parameter __TEST_FAULT=<name> arms them. This check arms one in a JSV region (jsv mutex and
+# the global write lock held), one in an event master region (event master mutex held) and one in
+# a configuration region (LOCK_MASTER_CONF held). Each time the request has to be answered with the
+# error, and after disarming the same request and a read of the same data have to be answered:
+# a lock or mutex left held would make them hang.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range "9.2.0"
+
+set check_name           "issue_3261"
+set check_category       "BUG QMASTER VERIFIED"
+set check_description(0) "qmaster answers and keeps working after an exception inside a locked region (CS-3261)"
+
+set check_needs          "init_core_system"
+set check_root_access_needs "no"
+
+set check_setup_function issue_3261_setup
+set check_cleanup_function issue_3261_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3261_jsv_region"
+lappend check_functions "issue_3261_event_master_region"
+lappend check_functions "issue_3261_configuration_region"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief skip without fault points, choose a host without a local configuration, save the global
+#         configuration
+#
+# Fault points exist in binaries built with debug checks only (CMAKE_BUILD_TYPE Debug). The
+# installed qmaster tells: only then it contains the message of a fault point that fired.
+#
+# The configuration check deletes the local configuration of the testsuite host, which must have
+# none, so that the request changes nothing even if the fault point does not fire.
+#
+# @return 0 if the check can run, 99 if it is not supported here
+proc issue_3261_setup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER issue_3261_config_backup issue_3261_conf_host
+
+   set host $ts_config(master_host)
+   set qmaster "$ts_config(product_root)/bin/[resolve_arch $host]/sge_qmaster"
+   start_remote_prog $host $CHECK_USER "grep" "-q -a \"armed through __TEST_FAULT\" $qmaster" prg_exit_state
+   if {$prg_exit_state == 1} {
+      ts_log_config "test requires binaries built with debug checks (CMAKE_BUILD_TYPE Debug), which have fault points"
+      return 99
+   } elseif {$prg_exit_state != 0} {
+      ts_log_severe "cannot check whether $qmaster was built with fault points"
+      return 99
+   }
+
+   set issue_3261_conf_host [gethostname]
+   set output [start_sge_bin "qconf" "-sconfl"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qconf -sconfl failed (exit state $prg_exit_state):\n$output"
+      return 99
+   }
+   set short_host [lindex [split $issue_3261_conf_host "."] 0]
+   foreach conf [split [string trim $output] "\n"] {
+      set short_conf [lindex [split [string trim $conf] "."] 0]
+      if {$short_conf != "" && [string equal -nocase $short_conf $short_host]} {
+         ts_log_config "host $issue_3261_conf_host has a local configuration, qconf -dconf would delete it"
+         return 99
+      }
+   }
+
+   get_config issue_3261_config_backup
+   return 0
+}
+
+## @brief disarm every fault point and remove the jobs of the check
+proc issue_3261_cleanup {} {
+   global issue_3261_config_backup
+
+   reset_config issue_3261_config_backup
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+
+   unset -nocomplain issue_3261_config_backup issue_3261_conf_host
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief arm a fault point of qmaster, or disarm all
+#
+# @param name the name of the fault point; an empty name restores the saved configuration
+# @return 1 on success, 0 if the configuration could not be changed (an error was raised)
+proc issue_3261_arm {name} {
+   global issue_3261_config_backup
+
+   if {$name == ""} {
+      return [expr [reset_config issue_3261_config_backup] >= 0]
+   }
+   get_config old_config
+   add_or_replace_array_param new_config old_config "qmaster_params" "__TEST_FAULT" $name
+   return [expr [set_config new_config] >= 0]
+}
+
+## @brief run a client command that has to fail with the message of a fault point
+#
+# @param name    the name of the fault point that is armed
+# @param binary  the client binary, e.g. qconf
+# @param arguments its arguments
+# @return 1 if the command failed with the message of the fault point, 0 otherwise (an error was raised)
+proc issue_3261_expect_fault {name binary arguments} {
+   set output [start_sge_bin $binary $arguments "" "" prg_exit_state 60]
+   if {$prg_exit_state == 0} {
+      ts_log_severe "$binary $arguments succeeded although fault point \"$name\" is armed:\n$output"
+      return 0
+   }
+   if {[string first "fault point \"$name\"" $output] < 0} {
+      ts_log_severe "$binary $arguments failed (exit state $prg_exit_state), but not with the message of fault point\
+                     \"$name\":\n$output"
+      return 0
+   }
+   ts_log_fine "$binary $arguments was answered with the error of fault point \"$name\":\n$output"
+   return 1
+}
+
+## @brief run a client command that has to succeed
+#
+# A timeout means that qmaster does not answer, a lock or mutex was left held.
+#
+# @param binary the client binary
+# @param arguments its arguments
+# @return the output on success, raises an error and returns "" otherwise
+proc issue_3261_expect_answer {binary arguments} {
+   set output [start_sge_bin $binary $arguments "" "" prg_exit_state 60]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "$binary $arguments did not succeed after the fault (exit state $prg_exit_state):\n$output"
+      return ""
+   }
+   return $output
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief a fault inside the JSV region of a job submission
+#
+# qmaster asks for every job whether a server JSV is configured, with the global write lock and
+# the jsv mutex held. After the fault a job is accepted and runs, which needs both again.
+proc issue_3261_jsv_region {} {
+   global CHECK_USER
+
+   if {![issue_3261_arm "jsv_enabled"]} {
+      return
+   }
+   set ok [issue_3261_expect_fault "jsv_enabled" "qsub" "-b y /bin/true"]
+   if {![issue_3261_arm ""] || !$ok} {
+      return
+   }
+
+   set job_id [submit_job "-b y /bin/sleep 5" 1 60 "" $CHECK_USER]
+   if {$job_id <= 0} {
+      return
+   }
+   if {[issue_3261_expect_answer "qstat" "-j $job_id"] == ""} {
+      return
+   }
+   if {[wait_for_jobstart $job_id "" 60] != 0} {
+      return
+   }
+   wait_for_jobend $job_id "" 60 0
+}
+
+## @brief a fault inside an event master region
+#
+# qconf -secl selects the event clients under the event master mutex. After the fault the same
+# request lists the scheduler, and a job runs, which needs the event master to deliver events.
+proc issue_3261_event_master_region {} {
+   global CHECK_USER
+
+   if {![issue_3261_arm "evm_select_clients"]} {
+      return
+   }
+   set ok [issue_3261_expect_fault "evm_select_clients" "qconf" "-secl"]
+   if {![issue_3261_arm ""] || !$ok} {
+      return
+   }
+
+   set output [issue_3261_expect_answer "qconf" "-secl"]
+   if {$output == ""} {
+      return
+   }
+   if {[string first "scheduler" $output] < 0} {
+      ts_log_severe "qconf -secl does not list the scheduler after the fault:\n$output"
+      return
+   }
+
+   set job_id [submit_job "-b y /bin/sleep 5" 1 60 "" $CHECK_USER]
+   if {$job_id <= 0} {
+      return
+   }
+   if {[wait_for_jobstart $job_id "" 60] != 0} {
+      return
+   }
+   wait_for_jobend $job_id "" 60 0
+}
+
+## @brief a fault inside a configuration region
+#
+# qconf -dconf looks the configuration up under LOCK_MASTER_CONF before it deletes anything. The
+# name is that of the testsuite host, which has no local configuration (see the setup), so the
+# request changes nothing even if the fault point did not fire. After the fault the global
+# configuration is read, which needs LOCK_MASTER_CONF again, and the request is refused as for any
+# host without a configuration.
+proc issue_3261_configuration_region {} {
+   global issue_3261_conf_host
+
+   set host $issue_3261_conf_host
+
+   if {![issue_3261_arm "conf_exists"]} {
+      return
+   }
+   set ok [issue_3261_expect_fault "conf_exists" "qconf" "-dconf $host"]
+   if {![issue_3261_arm ""] || !$ok} {
+      return
+   }
+
+   if {[issue_3261_expect_answer "qconf" "-sconf global"] == ""} {
+      return
+   }
+   set output [start_sge_bin "qconf" "-dconf $host" "" "" prg_exit_state 60]
+   if {$prg_exit_state == 0 || [string first "fault point" $output] >= 0} {
+      ts_log_severe "qconf -dconf $host for a host without a local configuration was not refused as before\
+                     the fault (exit state $prg_exit_state):\n$output"
+   }
+}
