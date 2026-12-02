@@ -28,6 +28,8 @@
 #   get_value (CS-3306)  copies the job variable JSV_VALUE to JSV_COPY; the
 #                        getter must return the value unchanged: no wildcard
 #                        expansion, no word splitting, no backslash sequences
+#   env_roundtrip (CS-3315) copies JSV_VALUE to JSV_COPY and adds JSV_NL with
+#                        a line break; both must reach the job unchanged
 #   send_env (CS-3301)   only requests the environment and accepts the job
 #   del_param (CS-3307)  deletes the account (-A) with jsv_del_param; only the
 #                        parameter may be deleted, not the variables named in
@@ -49,6 +51,12 @@ jsv_on_verify()
       get_value)
          jsv_add_env JSV_COPY "`jsv_get_env JSV_VALUE`"
          jsv_correct "added JSV_COPY"
+         ;;
+      env_roundtrip)
+         jsv_add_env JSV_COPY "`jsv_get_env JSV_VALUE`"
+         jsv_add_env JSV_NL "x
+y"
+         jsv_correct "added JSV_COPY and JSV_NL"
          ;;
       del_param)
          jsv_del_param A

@@ -961,6 +961,14 @@ proc jsv_script_start_begin_env_send_nonprintable_receive_add {} {
    global jsv_enter_list
    global jsv_enter2_list
 
+   # CS-3315: the libraries decode environment values; before, a JSV got the escaped value, and
+   # the shell library decoded it depending on the echo of the shell
+   if {[is_version_in_range "9.1.9 9.2.0"]} {
+      set raw_ok 15
+   } else {
+      set raw_ok 5
+   }
+
    if {$CHECK_ACT_LEVEL == 0} {
       set i 0
       foreach id $jsv_id_list {
@@ -1006,6 +1014,11 @@ proc jsv_script_start_begin_env_send_nonprintable_receive_add {} {
             }
             -i $spawn_id -re "^ENV ADD ENV_RESULT TRUE$jsv_enter2" {
                lappend sequence_list 5
+               exp_continue
+            }
+            -i $spawn_id -re "^ENV ADD ENV_RESULT RAW$jsv_enter2" {
+               # the JSV got the escaped value instead of the decoded one, correct before CS-3315
+               lappend sequence_list $raw_ok
                exp_continue
             }
             -i $spawn_id -re "^SEND ENV$jsv_enter2" {

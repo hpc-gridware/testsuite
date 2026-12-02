@@ -63,8 +63,12 @@ jsv_on_verify(sub {
    }
 
    if (exists $evs{X}) {
-      if ($evs{X} eq 'a\\tb\\nc\\td') {
+      # CS-3315: the value arrives escaped and the library decodes it (TRUE); before, it got
+      # the escaped value (RAW)
+      if ($evs{X} eq "a\tb\nc\td") {
          jsv_add_env('ENV_RESULT','TRUE')
+      } elsif ($evs{X} eq 'a\tb\nc\td') {
+         jsv_add_env('ENV_RESULT','RAW')
       }
    }
 

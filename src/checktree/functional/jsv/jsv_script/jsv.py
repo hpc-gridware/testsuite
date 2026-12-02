@@ -92,9 +92,12 @@ def on_verify() -> None:
 
     # ENV tests: X/Y/Z
     x: str = jsv.get_env("X")
-    enter: str = "a\\tb\\nc\\td"
-    if x == enter:
+    # CS-3315: the value arrives escaped and the library decodes it (TRUE); before, it got
+    # the escaped value (RAW)
+    if x == "a\tb\nc\td":
         jsv.add_env("ENV_RESULT", "TRUE")
+    elif x == "a\\tb\\nc\\td":
+        jsv.add_env("ENV_RESULT", "RAW")
 
     y: str = jsv.get_env("Y")
     if y == "1":

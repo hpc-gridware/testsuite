@@ -111,10 +111,13 @@ proc jsv_on_verify {} {
    }
 
    set x [jsv_get_env "X"]
-   set enter "a\\tb\\nc\\td"
-   if {"$x" == "$enter"} {
+   # CS-3315: the value arrives escaped and the library decodes it (TRUE); before, it got
+   # the escaped value (RAW)
+   if {"$x" == "a\tb\nc\td"} {
       jsv_add_env "ENV_RESULT" "TRUE"
-   } 
+   } elseif {"$x" == {a\tb\nc\td}} {
+      jsv_add_env "ENV_RESULT" "RAW"
+   }
 
    set y [jsv_get_env "Y"]
    if {"$y" == "1"} {

@@ -77,6 +77,7 @@ lappend check_functions "jsv_issues_split_answer"
 lappend check_functions "jsv_issues_sub_bracket"
 lappend check_functions "jsv_issues_python_no_log"
 lappend check_functions "jsv_issues_forge_out"
+lappend check_functions "jsv_issues_env_roundtrip"
 
 proc file_touch {name} {
    global ts_config CHECK_USER
@@ -923,4 +924,44 @@ proc jsv_issues_forge_out {} {
       }
    }
    delete_all_jobs
+}
+
+## @brief Environment values with backslashes and line breaks pass the JSV unchanged (CS-3315)
+#
+# The JSV copies JSV_VALUE, which holds a literal "\n" and "\\", to JSV_COPY and adds JSV_NL with a
+# real line break. The values are escaped on the way to the JSV and back; before CS-3315 the
+# backslash was not escaped and the answers were not decoded, so JSV_NL reached the job with the
+# two characters "\n" and a literal "\n" could not be told from a line break.
+proc jsv_issues_env_roundtrip {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER jsv_base_path
+
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      ts_log_fine "environment values are escaped in one direction only up to 9.1.8, skipping"
+      return
+   }
+
+   set tmp_dir [get_tmp_directory_name]
+   file mkdir $tmp_dir
+   set out_file "$tmp_dir/env_roundtrip.out"
+   set value {a\nb\\c}
+   set script [jsv_issues_get_script_file "sh" "jsv_shell_values" "sh"]
+   set job_args "-o $out_file -j y -S /bin/sh -v JSV_TEST=env_roundtrip -v 'JSV_VALUE=$value' -jsv $script $jsv_base_path/jsv_env_job.sh"
+   set job_id [submit_job $job_args]
+   if {$job_id <= 0} {
+      return
+   }
+   if {[wait_for_jobend $job_id "" 60 0 1] != 0} {
+      return
+   }
+   wait_for_remote_file $ts_config(master_host) $CHECK_USER $out_file
+   set output [string map {"\r" ""} [start_remote_prog $ts_config(master_host) $CHECK_USER "cat" $out_file]]
+   if {[string first "copy=\[$value\]" $output] < 0} {
+      ts_log_severe "JSV_COPY did not reach the job as $value:\n$output"
+   }
+   if {[string first "nl=\[x\ny\]" $output] < 0} {
+      ts_log_severe "JSV_NL did not reach the job with its line break:\n$output"
+   } else {
+      ts_log_fine "the values with backslashes and a line break passed the JSV unchanged"
+   }
 }

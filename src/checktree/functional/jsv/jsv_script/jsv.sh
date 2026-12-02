@@ -156,16 +156,15 @@ jsv_on_verify()
    fi
 
    x=`jsv_get_env X`
-   # CS-3306: the value arrives escaped, as in the other JSV languages; the shell library
-   # no longer decodes it by accident through echo, which did so on dash but not on bash
-   enter='a\tb\nc\td'
-   saved_ifs="$IFS"
-   IFS=","
+   # CS-3315: the value arrives escaped and the library decodes it, the JSV sees tabs and
+   # a newline (TRUE); before, it got the escaped value (RAW)
+   enter=`printf 'a\tb\nc\td'`
+   raw='a\tb\nc\td'
    if [ "$x" = "$enter" ]; then
-      IFS="$saved_ifs"
       jsv_add_env ENV_RESULT TRUE
+   elif [ "$x" = "$raw" ]; then
+      jsv_add_env ENV_RESULT RAW
    fi
-   IFS="$saved_ifs"
 
    y=`jsv_get_env Y`
    if [ "$y" = "1" ]; then
