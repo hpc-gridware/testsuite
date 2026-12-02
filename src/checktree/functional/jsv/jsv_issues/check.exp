@@ -76,6 +76,7 @@ lappend check_functions "jsv_issues_restart_fails"
 lappend check_functions "jsv_issues_split_answer"
 lappend check_functions "jsv_issues_sub_bracket"
 lappend check_functions "jsv_issues_python_no_log"
+lappend check_functions "jsv_issues_forge_out"
 
 proc file_touch {name} {
    global ts_config CHECK_USER
@@ -895,6 +896,31 @@ proc jsv_issues_python_no_log {} {
       ts_log_severe "the Python JSV wrote a log file without being asked to (/tmp/jsv_*.log: $before before, $after after)"
    } else {
       ts_log_fine "the Python JSV wrote no log file"
+   }
+   delete_all_jobs
+}
+
+## @brief No JSV library sends a value with a line break (CS-3322)
+#
+# Each JSV sets the job name to "x<newline>RESULT STATE ACCEPT forged" and then rejects the job.
+# A library that sent the value as it is added the line RESULT STATE ACCEPT, so the job was
+# accepted. The libraries refuse the value now, and the job is never accepted.
+proc jsv_issues_forge_out {} {
+   get_current_cluster_config_array ts_config
+
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      ts_log_fine "the JSV libraries send values with a line break up to 9.1.8, skipping"
+      return
+   }
+
+   foreach {interpreter extension} {sh sh perl pl python3 py tclsh tcl} {
+      set script [jsv_issues_get_script_file $interpreter "jsv_forge_out" $extension]
+      set output [start_sge_bin "qsub" "-h -o /dev/null -j y -jsv $script $ts_config(product_root)/examples/jobs/sleeper.sh"]
+      if {$prg_exit_state == 0} {
+         ts_log_severe "the $interpreter JSV library sent a value with a line break, the forged line accepted the job:\n$output"
+      } else {
+         ts_log_fine "the $interpreter JSV library refused the value with a line break"
+      }
    }
    delete_all_jobs
 }
