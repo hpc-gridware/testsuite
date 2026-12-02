@@ -1,0 +1,253 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3296: a deleted advance reservation stays in state d when its jobs have tasks which never ran.
+#
+# A non-forced deletion of an advance reservation removed the pending tasks without a task element
+# at once, but only marked the tasks with one as deleted, also those which do not run, like tasks
+# in error state. The reservation was removed for good only when a deleted task which ran ended.
+# Tasks which never run kept the reservation in state d with its slots reserved, and when a task
+# which ran ended, the reservation was removed while the tasks in error state still referenced it.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range {"9.0.14 9.1.9" ""}
+
+set check_name           "issue_3296"
+set check_category       "BUG AR VERIFIED"
+set check_description(0) "a deleted advance reservation whose array job has tasks in error state\
+                          is removed together with the job (CS-3296)"
+
+set check_needs          "init_core_system"
+set check_root_access_needs "no"
+
+set check_setup_function issue_3296_setup
+set check_cleanup_function issue_3296_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3296_all_tasks_in_error"
+lappend check_functions "issue_3296_running_task_and_tasks_in_error"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief Creates the parallel environment and the queue of the check
+#
+# The queue on one host has the 4 slots the advance reservations of the check reserve.
+#
+# @return 0 on success, 99 if the objects cannot be created
+proc issue_3296_setup {} {
+   global issue_3296_host issue_3296_host_backup issue_3296_pe issue_3296_queue
+
+   set issue_3296_host [host_conf_get_suited_hosts 1]
+   set issue_3296_pe "issue_3296.pe"
+   set issue_3296_queue "issue_3296.q"
+
+   setup_host_slots_for_binding $issue_3296_host issue_3296_host_backup 10
+
+   set pe(slots) 999
+   set pe(allocation_rule) "\$fill_up"
+   if {[add_pe $issue_3296_pe pe] < 0} {
+      ts_log_config "cannot add the parallel environment $issue_3296_pe"
+      return 99
+   }
+
+   set q(slots) 4
+   set q(pe_list) $issue_3296_pe
+   if {[add_queue $issue_3296_queue $issue_3296_host q] < 0} {
+      ts_log_config "cannot add the queue $issue_3296_queue"
+      return 99
+   }
+
+   return 0
+}
+
+## @brief Removes the jobs, reservations and objects of the check
+proc issue_3296_cleanup {} {
+   global issue_3296_host issue_3296_host_backup issue_3296_pe issue_3296_queue
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   delete_all_ars
+
+   del_queue $issue_3296_queue "" 1 1
+   del_pe $issue_3296_pe
+
+   if {[info exists issue_3296_host_backup]} {
+      cleanup_host_slots_for_binding issue_3296_host_backup
+   }
+
+   unset -nocomplain issue_3296_host issue_3296_host_backup issue_3296_pe issue_3296_queue
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief Submits an advance reservation for the 4 slots of the queue of the check
+#
+# @return the id of the advance reservation, -1 if it could not be submitted
+proc issue_3296_submit_ar {} {
+   global issue_3296_pe
+
+   set ar_id [submit_ar "-pe $issue_3296_pe 4 -d 3600"]
+   if {$ar_id <= 0} {
+      return -1
+   }
+
+   return $ar_id
+}
+
+## @brief Submits an array job of 4 tasks into an advance reservation and waits for its failures
+#
+# The tasks exit with 100 and go into error state, except for one which runs for 10 minutes.
+#
+# @param ar_id the advance reservation
+# @param running_task the task which runs, 0 for none
+# @return the job id, -1 if the job could not be submitted or its tasks did not fail
+proc issue_3296_submit_job {ar_id running_task} {
+   global issue_3296_pe CHECK_ACTUAL_TEST_PATH
+
+   set job_args "-ar $ar_id -pe $issue_3296_pe 1 -t 1-4 -o /dev/null -j y"
+   append job_args " $CHECK_ACTUAL_TEST_PATH/cs3296_job.sh $running_task 600"
+   set job_id [submit_job $job_args]
+   if {$job_id <= 0} {
+      return -1
+   }
+
+   # every task which exited with 100 has its accounting record
+   set failing_tasks 4
+   if {$running_task != 0} {
+      set failing_tasks 3
+   }
+   if {[get_qacct $job_id qacct_info "" "" 1 $failing_tasks 60] != 0} {
+      return -1
+   }
+
+   return $job_id
+}
+
+## @brief Deletes an advance reservation without -f
+#
+# @param ar_id the advance reservation
+# @return 1 if qrdel succeeded, 0 if not (an error has been raised then)
+proc issue_3296_delete_ar {ar_id} {
+   set output [start_sge_bin "qrdel" $ar_id]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qrdel $ar_id failed:\n$output"
+      return 0
+   }
+
+   return 1
+}
+
+## @brief Waits until an advance reservation and its job are gone
+#
+# @param ar_id the advance reservation
+# @param job_id the job of the advance reservation
+# @param timeout how long to wait, in seconds
+proc issue_3296_wait_for_ar_and_job_end {ar_id job_id timeout} {
+   set end [expr {[clock seconds] + $timeout}]
+   set ar_gone 0
+   set job_gone 0
+   while {1} {
+      if {!$ar_gone && [parse_qrstat $ar_id] != 0} {
+         set ar_gone 1
+      }
+      if {!$job_gone} {
+         start_sge_bin "qstat" "-j $job_id"
+         if {$prg_exit_state != 0} {
+            set job_gone 1
+         }
+      }
+      if {$ar_gone && $job_gone} {
+         return
+      }
+      if {[clock seconds] >= $end} {
+         break
+      }
+      sleep_for_seconds 2
+   }
+
+   if {!$ar_gone} {
+      ts_log_severe "advance reservation $ar_id still exists $timeout s after its deletion\
+                     (state $qrstat_info(state))"
+   }
+   if {!$job_gone} {
+      ts_log_severe "job $job_id of the deleted advance reservation $ar_id still exists $timeout s\
+                     after the deletion"
+   }
+}
+
+## @brief Removes the job and the advance reservation of a check function
+#
+# The next check function needs the slots of the queue.
+#
+# @param ar_id the advance reservation
+# @param job_id the job, -1 if there is none
+proc issue_3296_remove {ar_id job_id} {
+   if {$job_id > 0} {
+      delete_job $job_id 1 0 0
+   }
+   if {[parse_qrstat $ar_id] == 0} {
+      start_sge_bin "qrdel" "-f $ar_id"
+   }
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief A reservation whose job only has tasks in error state is removed with the job
+proc issue_3296_all_tasks_in_error {} {
+   set ar_id [issue_3296_submit_ar]
+   if {$ar_id < 0} {
+      return
+   }
+   set job_id [issue_3296_submit_job $ar_id 0]
+   if {$job_id > 0 && [issue_3296_delete_ar $ar_id]} {
+      issue_3296_wait_for_ar_and_job_end $ar_id $job_id 60
+   }
+   issue_3296_remove $ar_id $job_id
+}
+
+## @brief A reservation whose job has a running task and tasks in error state is removed with it
+#
+# The running task is killed. When it has ended, neither the reservation nor any task of the job
+# is left.
+proc issue_3296_running_task_and_tasks_in_error {} {
+   set ar_id [issue_3296_submit_ar]
+   if {$ar_id < 0} {
+      return
+   }
+   set job_id [issue_3296_submit_job $ar_id 1]
+   if {$job_id > 0 && [issue_3296_delete_ar $ar_id]} {
+      issue_3296_wait_for_ar_and_job_end $ar_id $job_id 120
+   }
+   issue_3296_remove $ar_id $job_id
+}
