@@ -68,6 +68,7 @@ lappend check_functions "jsv_issues_GE-3311"
 lappend check_functions "jsv_issues_long_env"
 lappend check_functions "jsv_issues_line_above_128k"
 lappend check_functions "jsv_issues_shell_set_value"
+lappend check_functions "jsv_issues_shell_env_name"
 
 proc file_touch {name} {
    global ts_config CHECK_USER
@@ -663,6 +664,33 @@ proc jsv_issues_shell_set_value {} {
       ts_log_severe "JSV_VALUE was not stored unchanged, expected ${value}_x in:\n$output"
    } else {
       ts_log_fine "the shell JSV stored and returned the value unchanged"
+   }
+   delete_job $job_id
+}
+
+## @brief The shell JSV never runs the name of a job environment variable (CS-3299)
+#
+# The submitting user chooses the names of the job environment. Before CS-3299 a name like
+# "a;touch marker;b" went into eval when the JSV requested the environment and ran the command
+# in the JSV. Now the JSV ignores such a name and accepts the job.
+proc jsv_issues_shell_env_name {} {
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      ts_log_fine "the shell JSV runs environment variable names up to 9.1.8, skipping"
+      return
+   }
+
+   set tmp_dir [get_tmp_directory_name]
+   file mkdir $tmp_dir
+   set marker "$tmp_dir/env_name_marker"
+
+   set job_id [jsv_issues_submit_shell_jsv "env_name" "-v 'a;touch\${IFS}$marker;b=1'" output]
+   if {$job_id <= 0} {
+      return
+   }
+   if {[file exists $marker]} {
+      ts_log_severe "the shell JSV ran the name of a job environment variable as a command"
+   } else {
+      ts_log_fine "the shell JSV did not run the name of a job environment variable"
    }
    delete_job $job_id
 }
