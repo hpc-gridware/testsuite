@@ -19,14 +19,14 @@
 ###########################################################################
 #___INFO__MARK_END_NEW__
 
-# Server JSV of jsv_params_server_jsv_credentials (CS-3309) and
-# jsv_params_server_jsv_signals (CS-3317): when it starts, it writes its uid,
-# its groups and its blocked signals (Linux) to /tmp/jsv_params_identity on the
+# Server JSV of jsv_issues_server_jsv_credentials (CS-3309) and
+# jsv_issues_server_jsv_signals (CS-3317): when it starts, it writes its uid,
+# its groups and its blocked signals (Linux) to /tmp/jsv_issues_identity on the
 # master host, then accepts every job.
 
 PATH=/bin:/usr/bin
 
-out=/tmp/jsv_params_identity
+out=/tmp/jsv_issues_identity
 {
    echo "uid=`id -u`"
    echo "groups=`id -G`"

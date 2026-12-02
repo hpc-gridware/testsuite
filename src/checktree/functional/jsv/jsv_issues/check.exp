@@ -78,6 +78,8 @@ lappend check_functions "jsv_issues_sub_bracket"
 lappend check_functions "jsv_issues_python_no_log"
 lappend check_functions "jsv_issues_forge_out"
 lappend check_functions "jsv_issues_env_roundtrip"
+lappend check_functions "jsv_issues_server_jsv_credentials"
+lappend check_functions "jsv_issues_server_jsv_signals"
 
 proc file_touch {name} {
    global ts_config CHECK_USER
@@ -963,5 +965,138 @@ proc jsv_issues_env_roundtrip {} {
       ts_log_severe "JSV_NL did not reach the job with its line break:\n$output"
    } else {
       ts_log_fine "the values with backslashes and a line break passed the JSV unchanged"
+   }
+}
+
+## @brief Set or remove the server JSV, in jsv_params from 9.2 on and in jsv_url up to 9.1
+#
+# @param url the url of the server JSV, or NONE
+proc jsv_issues_set_server_jsv {url} {
+   if {[is_version_in_range "9.2.0"]} {
+      set conf(jsv_params) "url=$url"
+   } else {
+      set conf(jsv_url) $url
+   }
+   set_config conf
+}
+
+## @brief Configure a server JSV that runs as a given user, submit a job and read what the JSV wrote
+#
+# jsv_identity.sh writes its uid, its groups and, on Linux, its blocked signals to
+# /tmp/jsv_issues_identity on the master host when it starts.
+#
+# @param user           the user of the server JSV, from user@path in the url
+# @param identity_var   name of the array in the caller that receives uid, groups and SigBlk
+# @return 1 if the job was accepted and the file was written, else 0 (reported as severe)
+proc jsv_issues_identity {user identity_var} {
+   get_current_cluster_config_array ts_config
+   global jsv_base_path
+   upvar $identity_var identity
+
+   set file "/tmp/jsv_issues_identity"
+   start_remote_prog $ts_config(master_host) "root" "rm" "-f $file"
+   # the JSV writes the file when it starts: stop a running one first, the url alone may be unchanged
+   jsv_issues_set_server_jsv "NONE"
+   jsv_issues_set_server_jsv "script:$user@$jsv_base_path/jsv_identity.sh"
+   set output [start_sge_bin "qsub" "-h -b y -o /dev/null -j y /bin/true"]
+   jsv_issues_set_server_jsv "NONE"
+   if {$prg_exit_state != 0} {
+      ts_log_severe "the job was refused by the server JSV running as $user:\n$output"
+      return 0
+   }
+   set content [start_remote_prog $ts_config(master_host) "root" "cat" $file]
+   foreach line [split $content "\n"] {
+      if {[regexp {^(uid|groups)=(.*)$} [string trim $line] match key value]} {
+         set identity($key) [string trim $value]
+      } elseif {[regexp {^SigBlk:\s*(\S+)} [string trim $line] match value]} {
+         set identity(SigBlk) $value
+      }
+   }
+   if {![info exists identity(uid)]} {
+      ts_log_severe "the server JSV running as $user wrote no identity:\n$content"
+      return 0
+   }
+   return 1
+}
+## @brief Read the supplementary groups of the running qmaster from /proc (Linux only)
+#
+# @return the Groups line of /proc/<pid>/status, or "" if it cannot be read
+proc jsv_issues_qmaster_groups {} {
+   get_current_cluster_config_array ts_config
+
+   set pid [string trim [start_remote_prog $ts_config(master_host) "root" "cat" "[get_qmaster_spool_dir]/qmaster.pid"]]
+   if {![string is integer -strict $pid]} {
+      return ""
+   }
+   set status [start_remote_prog $ts_config(master_host) "root" "cat" "/proc/$pid/status"]
+   if {[regexp -line {^Groups:(.*)$} $status match groups]} {
+      return [string trim $groups]
+   }
+   return ""
+}
+## @brief A server JSV runs with the uid and the groups of its user, qmaster keeps its own (CS-3309)
+#
+# The JSV runs as the first foreign user given as user@path in the url. Its uid and groups must
+# be the user's, and the supplementary groups of qmaster must not change: before CS-3309 qmaster
+# called initgroups() for the JSV user in its own process and kept the groups.
+proc jsv_issues_server_jsv_credentials {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_FIRST_FOREIGN_SYSTEM_USER
+
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      ts_log_fine "qmaster takes the groups of the server JSV user up to 9.1.8, skipping"
+      return
+   }
+
+   set user $CHECK_FIRST_FOREIGN_SYSTEM_USER
+   set is_linux [string match "lx-*" [resolve_arch $ts_config(master_host)]]
+   if {$is_linux} {
+      set groups_before [jsv_issues_qmaster_groups]
+   }
+   if {![jsv_issues_identity $user identity]} {
+      return
+   }
+
+   set uid [string trim [start_remote_prog $ts_config(master_host) $user "id" "-u"]]
+   set groups [lsort -integer [string trim [start_remote_prog $ts_config(master_host) $user "id" "-G"]]]
+   if {$identity(uid) != $uid} {
+      ts_log_severe "the server JSV runs with uid $identity(uid) instead of $uid of $user"
+   }
+   if {[lsort -integer $identity(groups)] != $groups} {
+      ts_log_severe "the server JSV runs with the groups $identity(groups) instead of $groups of $user"
+   }
+   if {$is_linux} {
+      set groups_after [jsv_issues_qmaster_groups]
+      if {$groups_after ne $groups_before} {
+         ts_log_severe "qmaster changed its groups from \"$groups_before\" to \"$groups_after\" when it started the server JSV"
+      }
+   }
+   ts_log_fine "the server JSV runs as $user with its groups"
+}
+## @brief A server JSV runs with no blocked signals (CS-3317)
+#
+# The threads of qmaster block all signals, and the JSV inherited the mask of the thread that
+# started it: traps never ran, SIGTERM and SIGPIPE had no effect. jsv_identity.sh writes its
+# SigBlk from /proc, which exists on Linux only.
+proc jsv_issues_server_jsv_signals {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_FIRST_FOREIGN_SYSTEM_USER
+
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      ts_log_fine "a server JSV inherits the blocked signals of qmaster up to 9.1.8, skipping"
+      return
+   }
+   if {![string match "lx-*" [resolve_arch $ts_config(master_host)]]} {
+      ts_log_fine "the blocked signals are read from /proc, which only Linux has, skipping"
+      return
+   }
+
+   if {![jsv_issues_identity $CHECK_FIRST_FOREIGN_SYSTEM_USER identity]} {
+      return
+   }
+   if {![info exists identity(SigBlk)] || ![regexp {^0+$} $identity(SigBlk)]} {
+      ts_log_severe "the server JSV runs with blocked signals: SigBlk [expr {[info exists identity(SigBlk)] ? $identity(SigBlk) : "missing"}]"
+   } else {
+      ts_log_fine "the server JSV runs with no blocked signals"
    }
 }
