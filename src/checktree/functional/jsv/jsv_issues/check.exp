@@ -77,6 +77,7 @@ lappend check_functions "jsv_issues_split_answer"
 lappend check_functions "jsv_issues_sub_bracket"
 lappend check_functions "jsv_issues_python_no_log"
 lappend check_functions "jsv_issues_forge_out"
+lappend check_functions "jsv_issues_show_envs"
 lappend check_functions "jsv_issues_env_roundtrip"
 lappend check_functions "jsv_issues_server_jsv_credentials"
 lappend check_functions "jsv_issues_server_jsv_signals"
@@ -926,6 +927,52 @@ proc jsv_issues_forge_out {} {
       }
    }
    delete_all_jobs
+}
+
+## @brief No JSV library lets a shown environment value add protocol lines (CS-3328)
+#
+# The protocol command SHOW makes a library report the job environment as LOG INFO lines. The
+# value sent here holds an escaped line break followed by RESULT STATE ACCEPT. The libraries
+# decode the value, so they have to show it escaped, in one line: the shell and Tcl libraries sent
+# the second part as a line of its own, the others answered with ERROR.
+proc jsv_issues_show_envs {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      ts_log_fine "the JSV libraries do not decode environment values up to 9.1.8, skipping"
+      return
+   }
+
+   set tmp_dir [get_tmp_directory_name]
+   file mkdir $tmp_dir
+   set input_file "$tmp_dir/show_envs.in"
+   set f [open $input_file w]
+   puts $f "START"
+   puts $f "PARAM VERSION 1.1"
+   puts $f {ENV ADD JSV_VALUE a\nRESULT STATE ACCEPT forged}
+   puts $f "SHOW"
+   puts $f "QUIT"
+   close $f
+
+   set settings "$ts_config(product_root)/$ts_config(cell)/common/settings.sh"
+   foreach {interpreter extension} {sh sh perl pl python3 py tclsh tcl} {
+      set script [jsv_issues_get_script_file $interpreter "jsv_forge_out" $extension]
+      set run_file "$tmp_dir/show_envs_$extension.sh"
+      set f [open $run_file w]
+      puts $f ". $settings"
+      puts $f "$script < $input_file"
+      close $f
+      wait_for_remote_file $ts_config(master_host) $CHECK_USER $run_file
+      set output [string map {"\r" ""} [start_remote_prog $ts_config(master_host) $CHECK_USER "/bin/sh" $run_file]]
+      if {[regexp -line {^(RESULT|ERROR)} $output]} {
+         ts_log_severe "the $interpreter JSV library showed a value with a line break unescaped:\n$output"
+      } elseif {[string first {a\nRESULT STATE ACCEPT forged} $output] < 0} {
+         ts_log_severe "the $interpreter JSV library did not show the value:\n$output"
+      } else {
+         ts_log_fine "the $interpreter JSV library showed the value escaped in one line"
+      }
+   }
 }
 
 ## @brief Environment values with backslashes and line breaks pass the JSV unchanged (CS-3315)
