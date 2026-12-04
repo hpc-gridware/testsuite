@@ -1574,15 +1574,16 @@ proc qalter_v {} {
 
 ## @brief qalter -verify shows the would-be change instead of applying it
 #
-# Without further options for the test job, then (9.2 and up) for a sequential,
-# an array, a PE job and one with requests, context and environment (all
-# submitted on hold, so none starts), each with options that change it: qalter
-# has to exit with 0 and print the sections the options set. The shown request is rendered by the job view of
-# qstat -j, and a field the view read that the reduced request did not hold
-# made qalter abort (CS-3344: -h on a job or on array tasks). An option qalter
-# does not support has to be reported as with qalter without -verify, with the
-# same non-zero exit status (CS-3349). A new working directory is shown in one
-# cwd line (CS-3350).
+# Without further options for the test job, then for a sequential, an array, a
+# PE job and one with requests, context and environment (all submitted on hold,
+# so none starts), each with options that change it: qalter has to exit with 0
+# and print the sections the options set. The shown request is rendered by the
+# job view of qstat -j, and a field the view read that the reduced request did
+# not hold made qalter abort (CS-3344: -h on a job or on array tasks, fixed in
+# 9.1.9 and 9.2.0). 9.1 runs the -h cases only, as its job view names the other
+# sections differently. An option qalter does not support has to be reported as
+# with qalter without -verify, with the same non-zero exit status (CS-3349). A
+# new working directory is shown in one cwd line (CS-3350).
 #
 # @return none
 proc qalter_verify {} {
@@ -1596,10 +1597,12 @@ proc qalter_verify {} {
       return
    }
 
-   # the job view of 9.2 names its sections differently from earlier versions
-   if {![is_version_in_range "9.2.0"]} {
+   # the abort on -h (CS-3344) is fixed in 9.1.9 and 9.2.0
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
       return
    }
+   # the job view of 9.2 names its sections differently from earlier versions
+   set is_92 [is_version_in_range "9.2.0"]
 
    set sleeper "$ts_config(product_root)/examples/jobs/sleeper.sh 1000"
    set jobs(seq)   [submit_job "-h $sleeper"]
@@ -1623,20 +1626,23 @@ proc qalter_verify {} {
    # job, options, task ids, the sections the output has to show (each a regular expression matched against one
    # line); job_name is in every request
    set seq $jobs(seq)
+   # the -h cases, which aborted (CS-3344)
    set cases {}
-   lappend cases [list seq   "-N qalter_verify_name"  "" {{^job_name:\s+qalter_verify_name$}}]
    lappend cases [list seq   "-h u"                   "" {{^job_name:}}]
    lappend cases [list held  "-h n"                   "" {{^job_name:}}]
-   lappend cases [list held  "-h u -l h_rt=100"       "" {{^job_name:} {^hard_resource_list:\s+h_rt=100$}}]
    lappend cases [list array "-h u"                   "" {{^job_name:}}]
    lappend cases [list array "-h s"                   ".1-2" {{^job_name:}}]
-   lappend cases [list array "-tc 1"                  "" {{^task_concurrency:\s+1$}}]
-   lappend cases [list pe    "-pe mytestpe 2-4"       "" {{^parallel_environment:\s+mytestpe range: 2-4$}}]
-   lappend cases [list reqs  "-l h_rt=200 -q all.q"   "" \
-                  {{^hard_resource_list:\s+h_rt=200$} {^hard_queue_list:\s+all\.q$}}]
-   lappend cases [list reqs  "-ac ctx=v2 -v QALTER_VERIFY=2" "" {{^env_list:\s+QALTER_VERIFY=2$}}]
-   lappend cases [list reqs  "-hold_jid $seq -A qalter_acc" "" \
-                  [list {^account:\s+qalter_acc$} "^jid_request_list \\(req\\):\\s+$seq\$"]]
+   if {$is_92} {
+      lappend cases [list seq   "-N qalter_verify_name"  "" {{^job_name:\s+qalter_verify_name$}}]
+      lappend cases [list held  "-h u -l h_rt=100"       "" {{^job_name:} {^hard_resource_list:\s+h_rt=100$}}]
+      lappend cases [list array "-tc 1"                  "" {{^task_concurrency:\s+1$}}]
+      lappend cases [list pe    "-pe mytestpe 2-4"       "" {{^parallel_environment:\s+mytestpe range: 2-4$}}]
+      lappend cases [list reqs  "-l h_rt=200 -q all.q"   "" \
+                     {{^hard_resource_list:\s+h_rt=200$} {^hard_queue_list:\s+all\.q$}}]
+      lappend cases [list reqs  "-ac ctx=v2 -v QALTER_VERIFY=2" "" {{^env_list:\s+QALTER_VERIFY=2$}}]
+      lappend cases [list reqs  "-hold_jid $seq -A qalter_acc" "" \
+                     [list {^account:\s+qalter_acc$} "^jid_request_list \\(req\\):\\s+$seq\$"]]
+   }
 
    foreach case $cases {
       lassign $case name options tasks sections
@@ -1651,6 +1657,13 @@ proc qalter_verify {} {
             ts_log_severe "qalter $qalter_args ($name job) shows no line \"$section\":\n$output"
          }
       }
+   }
+
+   if {!$is_92} {
+      foreach name [array names jobs] {
+         delete_job $jobs($name)
+      }
+      return
    }
 
    # options qalter does not support are reported as unknown and end qalter with the same exit status, with
