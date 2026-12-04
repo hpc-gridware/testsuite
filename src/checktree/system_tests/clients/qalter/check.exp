@@ -1581,7 +1581,8 @@ proc qalter_v {} {
 # qstat -j, and a field the view read that the reduced request did not hold
 # made qalter abort (CS-3344: -h on a job or on array tasks). An option qalter
 # does not support has to be reported as with qalter without -verify, with the
-# same non-zero exit status (CS-3349).
+# same non-zero exit status (CS-3349). A new working directory is shown in one
+# cwd line (CS-3350).
 #
 # @return none
 proc qalter_verify {} {
@@ -1670,6 +1671,15 @@ proc qalter_verify {} {
       if {[string first "-verify" $output] >= 0} {
          ts_log_severe "qalter $qalter_args reports -verify as an option:\n$output"
       }
+   }
+
+   # the working directory is shown once; the job view printed the cwd line twice (CS-3350)
+   set qalter_args "-verify -wd /tmp $seq"
+   set output [string map {"\r" ""} [start_sge_bin "qalter" $qalter_args]]
+   set cwd_lines [regexp -all -line -- {^cwd:\s+/tmp$} $output]
+   if {$prg_exit_state != 0 || $cwd_lines != 1 || [regexp -all -line -- {^cwd:} $output] != 1} {
+      ts_log_severe "qalter $qalter_args exited with $prg_exit_state and shows $cwd_lines cwd lines, 1 expected:\
+                     \n$output"
    }
 
    foreach name [array names jobs] {
