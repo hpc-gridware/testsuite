@@ -1572,35 +1572,16 @@ proc qalter_v {} {
    }
 }
 
-#                                                             max. column:     |
-#****** qalter/qalter_verify() ******
-# 
-#  NAME
-#     qalter_verify -- ??? 
+## @brief qalter -verify shows the would-be change instead of applying it
 #
-#  SYNOPSIS
-#     qalter_verify { } 
+# Without further options for the test job, then (9.2 and up) for a sequential,
+# an array, a PE job and one with requests, context and environment (all
+# submitted on hold, so none starts), each with options that change it: qalter
+# has to exit with 0 and print the sections the options set. The shown request is rendered by the job view of
+# qstat -j, and a field the view read that the reduced request did not hold
+# made qalter abort (CS-3344: -h on a job or on array tasks).
 #
-#  FUNCTION
-#     ??? 
-#
-#  INPUTS
-#
-#  RESULT
-#     ??? 
-#
-#  EXAMPLE
-#     ??? 
-#
-#  NOTES
-#     ??? 
-#
-#  BUGS
-#     ??? 
-#
-#  SEE ALSO
-#     ???/???
-#*******************************
+# @return none
 proc qalter_verify {} {
    global ts_config
    global submitresult
@@ -1610,6 +1591,67 @@ proc qalter_verify {} {
    if {$prg_exit_state != 0} {
       ts_log_severe "qalter $option failed:\n$qalteroutput"
       return
+   }
+
+   # the job view of 9.2 names its sections differently from earlier versions
+   if {![is_version_in_range "9.2.0"]} {
+      return
+   }
+
+   set sleeper "$ts_config(product_root)/examples/jobs/sleeper.sh 1000"
+   set jobs(seq)   [submit_job "-h $sleeper"]
+   set jobs(array) [submit_job "-h -t 1-3 $sleeper"]
+   # mytestpe is set up by install_core_system
+   set jobs(pe)    [submit_job "-h -pe mytestpe 2 $sleeper"]
+   set jobs(held)  [submit_job "-h $sleeper"]
+   set jobs(reqs)  [submit_job "-h -l h_rt=1000 -ac ctx=v1 -v QALTER_VERIFY=1 $sleeper"]
+   foreach name [array names jobs] {
+      if {$jobs($name) <= 0} {
+         ts_log_severe "cannot submit the $name job for qalter -verify"
+         foreach other [array names jobs] {
+            if {$jobs($other) > 0} {
+               delete_job $jobs($other)
+            }
+         }
+         return
+      }
+   }
+
+   # job, options, task ids, the sections the output has to show (each a regular expression matched against one
+   # line); job_name is in every request
+   set seq $jobs(seq)
+   set cases {}
+   lappend cases [list seq   "-N qalter_verify_name"  "" {{^job_name:\s+qalter_verify_name$}}]
+   lappend cases [list seq   "-h u"                   "" {{^job_name:}}]
+   lappend cases [list held  "-h n"                   "" {{^job_name:}}]
+   lappend cases [list held  "-h u -l h_rt=100"       "" {{^job_name:} {^hard_resource_list:\s+h_rt=100$}}]
+   lappend cases [list array "-h u"                   "" {{^job_name:}}]
+   lappend cases [list array "-h s"                   ".1-2" {{^job_name:}}]
+   lappend cases [list array "-tc 1"                  "" {{^task_concurrency:\s+1$}}]
+   lappend cases [list pe    "-pe mytestpe 2-4"       "" {{^parallel_environment:\s+mytestpe range: 2-4$}}]
+   lappend cases [list reqs  "-l h_rt=200 -q all.q"   "" \
+                  {{^hard_resource_list:\s+h_rt=200$} {^hard_queue_list:\s+all\.q$}}]
+   lappend cases [list reqs  "-ac ctx=v2 -v QALTER_VERIFY=2" "" {{^env_list:\s+QALTER_VERIFY=2$}}]
+   lappend cases [list reqs  "-hold_jid $seq -A qalter_acc" "" \
+                  [list {^account:\s+qalter_acc$} "^jid_request_list \\(req\\):\\s+$seq\$"]]
+
+   foreach case $cases {
+      lassign $case name options tasks sections
+      set qalter_args "-verify $options $jobs($name)$tasks"
+      set output [string map {"\r" ""} [start_sge_bin "qalter" $qalter_args]]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "qalter $qalter_args ($name job) exited with $prg_exit_state:\n$output"
+         continue
+      }
+      foreach section $sections {
+         if {![regexp -line -- $section $output]} {
+            ts_log_severe "qalter $qalter_args ($name job) shows no line \"$section\":\n$output"
+         }
+      }
+   }
+
+   foreach name [array names jobs] {
+      delete_job $jobs($name)
    }
 }
 
