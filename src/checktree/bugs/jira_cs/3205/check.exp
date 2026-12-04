@@ -1,0 +1,147 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3205: the PDC of sge_execd skipped every process whose command name in /proc/<pid>/stat
+# contains whitespace, e.g. "(my busy)". sscanf() read the command name with "%*s", which stops
+# at the first space, so the following fields were read from the wrong position and the process
+# was dropped: its cpu, memory and I/O usage was missing from the job's online usage.
+#
+# The check lets the PDC collect the online usage (USAGE_COLLECTION=PDC) and runs a job whose cpu
+# time is used by a copy of bash named "my busy". The job has to report the cpu time of that
+# process.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_version_range
+global check_root_access_needs
+
+set check_version_range {"9.1.9" ""}
+
+set check_root_access_needs "no"
+
+set check_name           "issue_3205"
+set check_category       "BUG EXECD VERIFIED"
+set check_description(0) "the PDC reports the usage of a process whose command name has a space"
+
+set check_needs          "init_core_system"
+
+set check_setup_function issue_3205_setup
+set check_cleanup_function issue_3205_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3205_command_name_with_space"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+proc issue_3205_setup {} {
+   global issue_3205_host issue_3205_job_id issue_3205_backup
+
+   set issue_3205_job_id 0
+
+   # /proc/<pid>/stat is parsed on Linux only
+   set issue_3205_host [host_conf_get_suited_hosts 1 {} {"lx-amd64" "lx-arm64" "lx-riscv64"} {} 0 1]
+   if {$issue_3205_host == ""} {
+      ts_log_config "the cluster has no Linux execution host"
+      return 99
+   }
+
+   if {[get_config issue_3205_backup $issue_3205_host] != 0} {
+      ts_log_config "cannot read the local configuration of host $issue_3205_host"
+      return 99
+   }
+
+   # execd_params of the local configuration replace the global ones: extend the local ones, or
+   # the global ones if the host has none, and let the PDC deliver the online usage also on hosts
+   # with systemd
+   if {[info exists issue_3205_backup(execd_params)]} {
+      array set base_config [array get issue_3205_backup]
+   } elseif {[get_config base_config] != 0} {
+      ts_log_config "cannot read the global configuration of the cluster"
+      return 99
+   }
+   add_or_replace_array_param conf base_config "execd_params" "USAGE_COLLECTION" "PDC"
+   # set_config_and_propagate reports its errors itself
+   set_config_and_propagate conf $issue_3205_host
+
+   return 0
+}
+
+proc issue_3205_cleanup {} {
+   global issue_3205_host issue_3205_job_id issue_3205_backup
+
+   if {[info exists issue_3205_job_id] && $issue_3205_job_id > 0} {
+      delete_job $issue_3205_job_id 1
+   }
+
+   if {[info exists issue_3205_backup]} {
+      reset_config_and_propagate issue_3205_backup $issue_3205_host
+   }
+
+   unset -nocomplain issue_3205_host issue_3205_job_id issue_3205_backup
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief require the cpu time of a process named "my busy" in the online usage of its job
+proc issue_3205_command_name_with_space {} {
+   global CHECK_ACTUAL_TEST_PATH
+   global issue_3205_host issue_3205_job_id
+
+   set issue_3205_job_id [submit_job "-l h=$issue_3205_host -o /dev/null -j y\
+                                      $CHECK_ACTUAL_TEST_PATH/cs3205_job.sh 300"]
+   if {$issue_3205_job_id <= 0} {
+      return
+   }
+   if {[wait_for_jobstart $issue_3205_job_id "" 60] != 0} {
+      return
+   }
+
+   # "my busy" uses one cpu all the time, the job script itself almost none:
+   # without the process the job reports (nearly) no cpu time
+   set min_cpu 10
+   set timeout [ts_scale_timeout 90]
+   set end [expr [clock seconds] + $timeout]
+   set cpu -1
+   while {[clock seconds] < $end} {
+      set cpu [get_online_usage $issue_3205_job_id "cpu"]
+      ts_log_fine "job $issue_3205_job_id reports cpu $cpu"
+      if {$cpu >= $min_cpu} {
+         break
+      }
+      sleep_for_seconds 5
+   }
+
+   if {$cpu < $min_cpu} {
+      ts_log_severe "job $issue_3205_job_id on host $issue_3205_host reports cpu $cpu after\
+                     $timeout s, expected at least $min_cpu s - the PDC did not count the\
+                     process \"my busy\""
+   }
+
+   delete_job $issue_3205_job_id 1
+   set issue_3205_job_id 0
+}

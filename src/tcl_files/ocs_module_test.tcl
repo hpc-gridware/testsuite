@@ -38,7 +38,7 @@ set module_tests_with_report {test_comm_xml_parse test_sgeobj_rsmap test_sgeobj_
                               test_sgeobj_unique_keys test_sgeobj_priority_key
                               test_sgeobj_priority_data test_mir_priority_events
                               test_sched_ticket_orders test_evm_event_payload
-                              test_comm_compare_hosts}
+                              test_comm_compare_hosts test_common_procfs}
 
 ## @brief Leave out the levels whose binary the version of the cluster does not have
 #
