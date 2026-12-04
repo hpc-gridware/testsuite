@@ -1,0 +1,192 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3352: qevent stopped with CTRL-C sometimes stayed registered as event client. The SIGINT
+# handler makes the commlib ignore all timeouts, so the commlib shutdown closed the connection to
+# qmaster right after writing the exit message of the event client, without the connection close
+# handshake. qmaster deletes the messages of a closed connection which its listener did not fetch
+# yet, so the exit message was lost now and then (about one stop in ten), and the event client
+# stayed registered until its acknowledge timeout.
+#
+# The loss is a race, so the check stops qevent many times and expects every one of them to
+# deregister.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range "9.2.0"
+
+set check_name           "issue_3352"
+set check_category       "BUG EVENTCLIENT VERIFIED"
+set check_description(0) "qevent stopped with CTRL-C deregisters as event client, 20 times in a row"
+
+set check_needs          "init_core_system"
+
+set check_setup_function issue_3352_setup
+set check_cleanup_function issue_3352_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3352_stop_qevent"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief find the qevent test binary
+#
+# @return 0 on success, 99 when the qevent test binary does not exist
+proc issue_3352_setup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+   global issue_3352_qevent issue_3352_ec_ids
+
+   set issue_3352_ec_ids {}
+   set issue_3352_qevent [get_test_or_source_path "qevent" $ts_config(master_host)]
+   if {![is_remote_file $ts_config(master_host) $CHECK_USER $issue_3352_qevent]} {
+      ts_log_config "the qevent test binary does not exist as\
+                     $issue_3352_qevent on host $ts_config(master_host)"
+      return 99
+   }
+
+   return 0
+}
+
+## @brief ask the event clients of the check which are still registered to shut down
+#
+# A qevent which did not deregister stays registered until the acknowledge timeout of at least
+# 600 s - do not leave it behind for the following checks.
+#
+# @return nothing
+proc issue_3352_cleanup {} {
+   global issue_3352_qevent issue_3352_ec_ids
+
+   set registered [issue_3352_qevent_ids]
+   foreach id $issue_3352_ec_ids {
+      if {[lsearch -exact $registered $id] >= 0} {
+         del_event_client_list "id" $id "" "" 0
+      }
+   }
+
+   unset -nocomplain issue_3352_qevent issue_3352_ec_ids
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief which event clients named qevent are registered?
+#
+# @return the ids of the registered event clients named qevent
+proc issue_3352_qevent_ids {} {
+   set ids {}
+   if {[get_event_client_list "" "" 1 result] == 0} {
+      foreach elem $result {
+         if {[string trim [lindex $elem 1]] == "qevent"} {
+            lappend ids [string trim [lindex $elem 0]]
+         }
+      }
+   }
+
+   return $ids
+}
+
+## @brief start qevent, wait for its registration, stop it with CTRL-C and wait for its end
+#
+# @param round number of the round, for the messages
+# @return the event client id of the qevent, "" when it did not start or register (which is logged)
+proc issue_3352_run_qevent {round} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER issue_3352_qevent issue_3352_ec_ids
+
+   # a qevent of an earlier run may still be registered - wait for the id of this qevent
+   set ids_before [issue_3352_qevent_ids]
+
+   set sid [open_remote_spawn_process $ts_config(master_host) $CHECK_USER $issue_3352_qevent "-ts"]
+   if {[llength $sid] < 2} {
+      ts_log_severe "round $round: cannot start $issue_3352_qevent on host $ts_config(master_host)"
+      return ""
+   }
+
+   set ec_id ""
+   set end [expr {[clock seconds] + 60}]
+   while {$ec_id == "" && [clock seconds] < $end} {
+      foreach id [issue_3352_qevent_ids] {
+         if {[lsearch -exact $ids_before $id] < 0} {
+            set ec_id $id
+            break
+         }
+      }
+      if {$ec_id == ""} {
+         after 500
+      }
+   }
+   if {$ec_id == ""} {
+      ts_log_severe "round $round: qevent did not register at the qmaster within 60 seconds"
+      close_spawn_process $sid
+      return ""
+   }
+   lappend issue_3352_ec_ids $ec_id
+
+   # stop qevent with CTRL-C. close_spawn_process returns when the shell of the session answers
+   # again, that is when qevent has ended. The script around qevent dies from the CTRL-C as well and
+   # prints no exit status, so the end of qevent cannot be read from the output of the session.
+   ts_send [lindex $sid 1] "\003" $ts_config(master_host)
+   close_spawn_process $sid
+
+   return $ec_id
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief every qevent stopped with CTRL-C deregisters
+#
+# Without the fix about one stop in ten lost the exit message, so 20 rounds find the defect with
+# a probability of about 88 percent. With the fix the event client is gone when qevent has ended;
+# the check allows 10 seconds for the qmaster to remove it.
+#
+# @return nothing
+proc issue_3352_stop_qevent {} {
+   set rounds 20
+   for {set round 1} {$round <= $rounds} {incr round} {
+      set ec_id [issue_3352_run_qevent $round]
+      if {$ec_id == ""} {
+         return
+      }
+
+      set end [expr {[clock seconds] + 10}]
+      while {[lsearch -exact [issue_3352_qevent_ids] $ec_id] >= 0} {
+         if {[clock seconds] >= $end} {
+            ts_log_severe "round $round of $rounds: qevent (event client $ec_id) ended after CTRL-C,\
+                           but it is still registered 10 seconds later"
+            return
+         }
+         after 500
+      }
+      ts_log_fine "round $round of $rounds: qevent (event client $ec_id) deregistered"
+   }
+}
