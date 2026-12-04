@@ -2091,8 +2091,9 @@ proc qalter_t {} {
 # the submission, has to set the working directory which qsub -cwd sets in that
 # directory; it cleared the working directory before (CS-3355). qalter -verify
 # -cwd shows it and leaves the job unchanged. Finally qalter -wd with a working
-# directory which qsub -wd rejects has to be rejected with the same message and
-# has to leave the working directory of the job unchanged (CS-3355).
+# directory which qsub -wd rejects (too long or empty) has to be rejected with
+# the same message and has to leave the working directory of the job unchanged
+# (CS-3355).
 #
 # @return none
 proc qalter_wd {} {
@@ -2177,7 +2178,7 @@ proc qalter_wd {} {
       }
    }
 
-   # a working directory which qmaster rejects at submission (longer than SGE_PATH_MAX) is rejected by qalter too
+   # a working directory which qsub rejects (longer than SGE_PATH_MAX, or empty) is rejected by qalter too
    qalter_wd_rejected $host $wd_job $sleeper
 
    delete_job $ref_job 1
@@ -2190,6 +2191,11 @@ proc qalter_wd {} {
 # a path longer than SGE_PATH_MAX (1024) is refused. qalter -wd with the same
 # path has to be refused with the same message and must not change the working
 # directory of the job (CS-3355, fixed in 9.1.9 and 9.2.0).
+#
+# An empty working directory arrived at qmaster as no working directory at all:
+# qsub -wd "" submitted a job without one, qalter -wd "" cleared the one of the
+# job. Both clients have to reject the empty argument (CS-3355, fixed in 9.1.9
+# and 9.2.0).
 #
 # @param host the host to run qsub and qalter on
 # @param job_id a pending job whose working directory is modified
@@ -2226,6 +2232,30 @@ proc qalter_wd_rejected {host job_id sleeper} {
    get_qstat_j_info $job_id after_info
    if {![info exists after_info(cwd)] || $after_info(cwd) ne $before_info(cwd)} {
       ts_log_severe "rejected qalter -wd changed the working directory of job $job_id from\
+                     \"$before_info(cwd)\":\n$after_info(output)"
+   }
+
+   # an empty working directory is rejected by qsub and by qalter, qalter leaves the job unchanged
+   set expected [translate_macro MSG_PARSE_EMPTYSTRINGARGUMENTTOXOPTIONINVALID_S "-wd"]
+   set output [start_sge_bin qsub "-wd \"\" $sleeper" $host "" prg_exit_state 60]
+   if {$prg_exit_state == 0} {
+      ts_log_severe "qsub -wd accepted an empty working directory:\n$output"
+      if {[regexp {Your job (\d+)} $output -> bad_job]} {
+         delete_job $bad_job 1
+      }
+   } elseif {[string first $expected $output] < 0} {
+      ts_log_severe "qsub -wd with an empty path did not report \"$expected\":\n$output"
+   }
+
+   set output [start_sge_bin qalter "-wd \"\" $job_id" $host "" prg_exit_state 60]
+   if {$prg_exit_state == 0} {
+      ts_log_severe "qalter -wd accepted an empty working directory:\n$output"
+   } elseif {[string first $expected $output] < 0} {
+      ts_log_severe "qalter -wd with an empty path did not report \"$expected\":\n$output"
+   }
+   get_qstat_j_info $job_id after_info
+   if {![info exists after_info(cwd)] || $after_info(cwd) ne $before_info(cwd)} {
+      ts_log_severe "rejected qalter -wd \"\" changed the working directory of job $job_id from\
                      \"$before_info(cwd)\":\n$after_info(output)"
    }
 }
