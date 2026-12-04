@@ -1579,7 +1579,9 @@ proc qalter_v {} {
 # submitted on hold, so none starts), each with options that change it: qalter
 # has to exit with 0 and print the sections the options set. The shown request is rendered by the job view of
 # qstat -j, and a field the view read that the reduced request did not hold
-# made qalter abort (CS-3344: -h on a job or on array tasks).
+# made qalter abort (CS-3344: -h on a job or on array tasks). An option qalter
+# does not support has to be reported as with qalter without -verify, with the
+# same non-zero exit status (CS-3349).
 #
 # @return none
 proc qalter_verify {} {
@@ -1647,6 +1649,26 @@ proc qalter_verify {} {
          if {![regexp -line -- $section $output]} {
             ts_log_severe "qalter $qalter_args ($name job) shows no line \"$section\":\n$output"
          }
+      }
+   }
+
+   # options qalter does not support are reported as unknown and end qalter with the same exit status, with
+   # -verify as without it; -verify swallowed them and exited with 0 (CS-3349)
+   foreach option {"-sync y" "-now y"} {
+      set plain_output [string map {"\r" ""} [start_sge_bin "qalter" "$option $seq"]]
+      set plain_exit $prg_exit_state
+      set qalter_args "-verify $option $seq"
+      set output [string map {"\r" ""} [start_sge_bin "qalter" $qalter_args]]
+      set expected [translate_macro MSG_ANSWER_UNKNOWNOPTIONX_S $option]
+      if {$prg_exit_state == 0 || $prg_exit_state != $plain_exit} {
+         ts_log_severe "qalter $qalter_args exited with $prg_exit_state, qalter $option with $plain_exit:\n$output\
+                        \n$plain_output"
+      }
+      if {[string first $expected $output] < 0} {
+         ts_log_severe "qalter $qalter_args does not report \"$expected\":\n$output"
+      }
+      if {[string first "-verify" $output] >= 0} {
+         ts_log_severe "qalter $qalter_args reports -verify as an option:\n$output"
       }
    }
 
