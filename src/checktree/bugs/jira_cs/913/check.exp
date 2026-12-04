@@ -43,6 +43,11 @@
 #
 # The running task of an array job keeps the urgency of the job when its other tasks are held back by maxujobs
 # (CS-3280); stage 2 of the first check covers the same for held tasks.
+#
+# The tickets of the granted queue instances of a tightly integrated parallel job (CS-3330): with a reprioritize
+# interval the scheduler hands the tickets of the job out to its queue instances, qstat -ext -g t shows them per
+# line, and they travel with the tickets event instead of a modify event of the task. With the interval 0 again
+# the queue instances keep the tickets they have.
 
 # define global variable in this namespace
 global check_name
@@ -69,12 +74,16 @@ lappend check_functions "issue_913_running_and_held_tasks"
 lappend check_functions "issue_913_rescheduled_and_held"
 lappend check_functions "issue_913_maxujobs_excluded"
 lappend check_functions "issue_913_maxujobs_array"
+lappend check_functions "issue_913_granted_queue_tickets"
 
 # ---------------------------------------------------------------------------
 # setup / cleanup
 # ---------------------------------------------------------------------------
 
 ## @brief set the scheduler configuration the check relies on and add its queue, two slots on one host
+#
+# With two execution hosts a parallel environment with controlled slaves and a queue with one slot on each of
+# the first two execution hosts are added as well, for issue_913_granted_queue_tickets.
 #
 # The pending tickets are reported, the urgency has a weight and the waiting time none, so the values do not
 # change between scheduling runs. The share tree and the functional policy get no tickets: a running task
@@ -87,10 +96,12 @@ proc issue_913_setup {} {
    get_current_cluster_config_array ts_config
    global CHECK_USER
    global issue_913_queue issue_913_job issue_913_schedd_backup issue_913_qevent issue_913_qevent_sid
-   global issue_913_other_jobs
+   global issue_913_other_jobs issue_913_pe issue_913_pe_queue
 
    set issue_913_qevent_sid {}
    set issue_913_other_jobs {}
+   set issue_913_pe ""
+   set issue_913_pe_queue ""
    set issue_913_qevent [get_test_or_source_path "qevent" $ts_config(master_host)]
    if {![is_remote_file $ts_config(master_host) $CHECK_USER $issue_913_qevent]} {
       ts_log_config "the qevent test binary does not exist as\
@@ -111,17 +122,37 @@ proc issue_913_setup {} {
    set queue_conf(slots) 2
    add_queue $issue_913_queue [lindex $ts_config(execd_nodes) 0] queue_conf
 
+   if {[llength $ts_config(execd_nodes)] >= 2} {
+      set pe_conf(slots) 999
+      set pe_conf(allocation_rule) "1"
+      set pe_conf(control_slaves) "TRUE"
+      set pe_conf(job_is_first_task) "TRUE"
+      if {[add_pe "cs913.pe" pe_conf] < 0} {
+         ts_log_config "cannot add the parallel environment cs913.pe"
+         return 99
+      }
+      set issue_913_pe "cs913.pe"
+      set pe_queue_conf(slots) 1
+      set pe_queue_conf(pe_list) $issue_913_pe
+      if {[add_queue "cs913pe.q" [lrange $ts_config(execd_nodes) 0 1] pe_queue_conf] < 0} {
+         ts_log_config "cannot add the queue cs913pe.q"
+         return 99
+      }
+      set issue_913_pe_queue "cs913pe.q"
+   }
+
    return 0
 }
 
-## @brief stop qevent, delete the jobs and the queue of the check and restore the scheduler configuration
+## @brief stop qevent, delete the jobs, the queues and the parallel environment of the check and restore the
+#         scheduler configuration
 #
-# The restored scheduler configuration also resets maxujobs.
+# The restored scheduler configuration also resets maxujobs and the reprioritize interval.
 #
 # @return none
 proc issue_913_cleanup {} {
    global issue_913_queue issue_913_job issue_913_schedd_backup issue_913_qevent issue_913_qevent_sid
-   global issue_913_other_jobs
+   global issue_913_other_jobs issue_913_pe issue_913_pe_queue
 
    issue_913_stop_qevent
    if {$issue_913_job > 0} {
@@ -131,10 +162,16 @@ proc issue_913_cleanup {} {
       delete_job $job_id 1 0 0
    }
    del_queue $issue_913_queue "" 1 1
+   if {[info exists issue_913_pe_queue] && $issue_913_pe_queue != ""} {
+      del_queue $issue_913_pe_queue "" 1 1
+   }
+   if {[info exists issue_913_pe] && $issue_913_pe != ""} {
+      del_pe $issue_913_pe
+   }
    set_schedd_config issue_913_schedd_backup
 
    unset -nocomplain issue_913_queue issue_913_job issue_913_schedd_backup issue_913_qevent issue_913_qevent_sid
-   unset -nocomplain issue_913_other_jobs
+   unset -nocomplain issue_913_other_jobs issue_913_pe issue_913_pe_queue
 }
 
 # ---------------------------------------------------------------------------
@@ -491,6 +528,70 @@ proc issue_913_all_zero {values} {
    return 1
 }
 
+## @brief the tickets of the lines of the granted queue instances, from the tckts column of qstat -ext -g t
+#
+# Every line of a granted queue instance names it in the queue column, also the lines that do not repeat the job
+# id. The queue column follows the columns tckts ovrts otckt ftckt stckt share, so the tickets are the sixth
+# column before it. The parallel queue of the check holds the job of issue_913_granted_queue_tickets only.
+#
+# @param tickets_var name of a variable that gets the list of {<queue instance> <master> <tickets>} per line
+# @return the number of queue instances the lines name, 0 when qstat failed or shows no line of the queue
+proc issue_913_read_queue_tickets {tickets_var} {
+   global issue_913_pe_queue
+   upvar $tickets_var tickets
+
+   set tickets {}
+   set output [start_sge_bin "qstat" "-u '*' -ext -g t"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qstat -ext -g t failed:\n$output"
+      return 0
+   }
+   set queues {}
+   foreach line [split $output "\n"] {
+      set index [lsearch -glob $line "$issue_913_pe_queue@*"]
+      if {$index < 6} {
+         continue
+      }
+      set queue [lindex $line $index]
+      lappend tickets [list $queue [lindex $line [expr {$index + 1}]] [lindex $line [expr {$index - 6}]]]
+      if {[lsearch -exact $queues $queue] < 0} {
+         lappend queues $queue
+      }
+   }
+
+   return [llength $queues]
+}
+
+## @brief wait until every line of the granted queue instances shows tickets greater than a minimum
+#
+# @param minimum the tickets of every line must be greater than this
+# @param timeout timeout in seconds, scaled with the timeout factor
+# @param tickets_var name of a variable that gets the lines as issue_913_read_queue_tickets reads them
+# @return 1 when two queue instances show such tickets on all of their lines, 0 on timeout (logged as severe)
+proc issue_913_wait_for_queue_tickets {minimum timeout tickets_var} {
+   upvar $tickets_var tickets
+
+   set end [expr {[clock seconds] + [ts_scale_timeout $timeout]}]
+   while {[clock seconds] < $end} {
+      set reached [expr {[issue_913_read_queue_tickets tickets] >= 2}]
+      foreach entry $tickets {
+         set value [lindex $entry 2]
+         if {![string is double -strict $value] || $value <= $minimum} {
+            set reached 0
+            break
+         }
+      }
+      if {$reached} {
+         return 1
+      }
+      ts_log_progress
+      after 1000
+   }
+   ts_log_severe "the granted queue instances do not show tickets greater than $minimum:\n[join $tickets "\n"]"
+
+   return 0
+}
+
 # ---------------------------------------------------------------------------
 # checks
 # ---------------------------------------------------------------------------
@@ -761,3 +862,127 @@ proc issue_913_maxujobs_array {} {
    issue_913_check_values $job_id "one task running, the others held back by maxujobs" values {2 3}
 }
 
+## @brief the tickets of the granted queue instances of a parallel job travel with the tickets event (CS-3330)
+#
+# A tightly integrated parallel job runs with one slot on each of two hosts: the master task on one, a task
+# started with qrsh -inherit on the other (pe_job.sh). The scheduler hands tickets out only to queue instances with
+# an active task, the master queue always counts. With the reprioritize interval 0:0:5 the scheduler hands the
+# override tickets of the job out to its granted queue instances, and qstat -ext -g t shows them on the lines of
+# both queue instances. A change of them comes with sgeE_JOB_TICKETS_MOD and no
+# longer with sgeE_JATASK_MOD. With the interval 0 again the queue instances keep the tickets they have, as
+# before: the scheduler hands tickets out to the queue instances only with the reprioritize interval.
+#
+# qhost -j shows no ticket columns, so the check reads qstat only. It needs two execution hosts.
+#
+# @return none
+proc issue_913_granted_queue_tickets {} {
+   get_current_cluster_config_array ts_config
+   global issue_913_pe issue_913_pe_queue issue_913_other_jobs
+
+   if {$issue_913_pe_queue == ""} {
+      ts_log_info "the granted queue tickets need two execution hosts, skipped"
+      return
+   }
+   issue_913_clean_slate
+
+   set schedd_conf(reprioritize_interval) "0:0:5"
+   set_schedd_config schedd_conf
+
+   set job_script "$ts_config(testsuite_root_dir)/scripts/pe_job.sh"
+   set task_script "$ts_config(testsuite_root_dir)/scripts/pe_task.sh"
+   set job_id [submit_job "-pe $issue_913_pe 2 -q $issue_913_pe_queue -N cs913pe -o /dev/null -j y\
+                           $job_script $task_script 1 3600"]
+   if {$job_id <= 0} {
+      return
+   }
+   lappend issue_913_other_jobs $job_id
+   trigger_scheduling
+   if {[wait_for_jobstart $job_id "cs913pe" 120] != 0} {
+      return
+   }
+
+   # override tickets of the job: the queue instances get them with the next reprioritize interval
+   set output [start_sge_bin "qalter" "-ot 1000 $job_id"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qalter -ot 1000 $job_id failed:\n$output"
+      return
+   }
+   if {![issue_913_wait_for_queue_tickets 0 60 tickets]} {
+      return
+   }
+   ts_log_fine "queue instance tickets with 1000 override tickets:\n[join $tickets "\n"]"
+
+   # more override tickets: the change of the queue instance tickets comes with the tickets event of the task,
+   # not with a modify event of the task (CS-3330)
+   set sp_id [issue_913_start_qevent]
+   if {$sp_id == ""} {
+      return
+   }
+   set output [start_sge_bin "qalter" "-ot 3000 $job_id"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qalter -ot 3000 $job_id failed:\n$output"
+      return
+   }
+   set minimum 0
+   foreach entry $tickets {
+      set minimum [expr {max($minimum, [lindex $entry 2])}]
+   }
+   # qevent is read while waiting, so that its output does not pile up unread
+   set events ""
+   set changed 0
+   set end [expr {[clock seconds] + [ts_scale_timeout 60]}]
+   while {!$changed && [clock seconds] < $end} {
+      append events [issue_913_read_qevent $sp_id 2]
+      issue_913_read_queue_tickets tickets
+      set changed [expr {[llength $tickets] > 0}]
+      foreach entry $tickets {
+         if {![string is double -strict [lindex $entry 2]] || [lindex $entry 2] <= $minimum} {
+            set changed 0
+         }
+      }
+   }
+   # the events of the scheduling run that changed the tickets
+   append events [issue_913_read_qevent $sp_id 3]
+   issue_913_stop_qevent
+   if {!$changed} {
+      ts_log_severe "the queue instance tickets did not grow above $minimum with 3000 override tickets:\n\
+                     [join $tickets "\n"]"
+      return
+   }
+   if {![regexp "EVENT MOD JOB_TICKETS $job_id\\.1 " $events]} {
+      ts_log_severe "no tickets event of task $job_id.1 while its queue instance tickets changed:\n$events"
+   }
+   # qalter modifies the job and its task in one request, both events carry the unique id of that request; a
+   # modify event of the task with another unique id comes from the scheduler orders
+   set qalter_ids {}
+   foreach line [split $events "\n"] {
+      if {[regexp "EVENT MOD JOB $job_id \\(# (\[0-9\]+)\\)" $line match unique_id]} {
+         lappend qalter_ids $unique_id
+      }
+   }
+   foreach line [split $events "\n"] {
+      if {[is_version_in_range "9.2.0"] &&
+          [regexp "EVENT MOD JATASK $job_id\\.1 \\(# (\[0-9\]+)\\)" $line match unique_id] &&
+          [lsearch -exact $qalter_ids $unique_id] < 0} {
+         ts_log_severe "the queue instance tickets of task $job_id.1 changed with a modify event of the task:\n\
+                        $events"
+         break
+      }
+   }
+
+   # the interval 0 again: the queue instances keep their tickets although the tickets of the job change
+   set schedd_conf(reprioritize_interval) "0:0:0"
+   set_schedd_config schedd_conf
+   set output [start_sge_bin "qalter" "-ot 6000 $job_id"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qalter -ot 6000 $job_id failed:\n$output"
+      return
+   }
+   issue_913_next_scheduling_run
+   issue_913_next_scheduling_run
+   issue_913_read_queue_tickets tickets_after
+   if {[lsort $tickets_after] != [lsort $tickets]} {
+      ts_log_severe "the queue instance tickets changed without a reprioritize interval:\n\
+                     [join $tickets "\n"]\n->\n[join $tickets_after "\n"]"
+   }
+}
