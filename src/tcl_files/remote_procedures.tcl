@@ -1317,6 +1317,120 @@ proc get_ssh_ip_args {} {
    return {}
 }
 
+## @brief Run one basic remote command of the testsuite startup and wait for it
+#
+# Spawns the given command line (an ssh or a scp call through start_cmd.sh)
+# once and waits for its result. Used by ssh_start_remote_prog and
+# scp_remote_file, which retry it.
+#
+# Both factors scale the timeout, not just the per host one. Five seconds to
+# get an ssh session up is generous on an idle lab and tight when several
+# runners open sessions to the same six machines at once - the same
+# contention that makes a check.exp invocation cost 48 s instead of 25 under
+# eight parallel runs (gcs-testscan, GCS_TS_OVERHEAD). Observed once with
+# three concurrent runners: the directory to create had existed for days, so
+# nothing but the connection can have timed out. See CS-704.
+#
+# @param hostname the host the command connects to (selects the timeout scale)
+# @param spawn_args the command and its arguments as a list, passed to spawn
+# @param description the command line as text, for the log
+# @param reason_var name of a variable in the caller that receives the reason
+#                   of a failure ("" on success)
+# @return 0 on success, a non zero exit state otherwise
+proc ts_run_basic_remote_cmd {hostname spawn_args description reason_var} {
+   upvar $reason_var reason
+   set reason ""
+
+   set prg_exit_state [catch {
+      spawn {*}$spawn_args
+   } catch_output]
+   if {$prg_exit_state != 0} {
+      set reason "spawn failed: $catch_output"
+      return $prg_exit_state
+   }
+
+   set timeout [ts_scale_timeout [host_conf_scale_timeout $hostname 5]]
+   expect {
+      eof {
+         ts_log_finer "   -> $description: eof, $expect_out(buffer)"
+         set prg_exit_state [parse_ts_exit_code $expect_out(buffer)]
+         if {$prg_exit_state != 0} {
+            set reason "eof, exit state $prg_exit_state: [string trim $expect_out(buffer)]"
+         }
+      }
+      timeout {
+         ts_log_finer "   -> $description: timeout"
+         set prg_exit_state 1
+         set reason "timeout after $timeout s"
+      }
+      "*ermission denied*" {
+         set prg_exit_state 1
+         set reason "permission denied"
+      }
+      "*onnection refused*" {
+         set prg_exit_state 1
+         set reason "connection refused"
+      }
+      "*Are you sure you want to continue connecting*" {
+         ts_send $spawn_id "yes\n"
+         exp_continue
+      }
+      "ts_exit_code*" {
+         set prg_exit_state [parse_ts_exit_code $expect_out(buffer)]
+         ts_log_finer "   -> $description returned $prg_exit_state"
+         if {$prg_exit_state != 0} {
+            set reason "exit state $prg_exit_state"
+         }
+      }
+   }
+   close_spawn_id $spawn_id
+
+   return $prg_exit_state
+}
+
+## @brief Run a basic remote command of the testsuite startup, with retries
+#
+# Runs the command up to three times with a short pause in between and shuts
+# the testsuite down when every attempt failed. The commands used here (mkdir
+# -p, copying a script) are idempotent, so repeating them is safe. A single
+# failed ssh or scp - a connection that did not come up in time while many
+# runners start at once - used to end the whole invocation; on 2026-12-04 six
+# of 32 runner installs failed that way.
+#
+# @param hostname the host the command connects to
+# @param spawn_args the command and its arguments as a list, passed to spawn
+# @param description the command line as text, for the log
+# @return nothing; does not return when all attempts failed
+proc ts_run_basic_remote_cmd_retry {hostname spawn_args description} {
+   set attempts 3
+   for {set attempt 1} {$attempt <= $attempts} {incr attempt} {
+      if {[ts_run_basic_remote_cmd $hostname $spawn_args $description reason] == 0} {
+         if {$attempt > 1} {
+            ts_log_fine "   -> $description succeeded in attempt $attempt of $attempts"
+         }
+         return
+      }
+      ts_log_fine "   -> $description failed in attempt $attempt of $attempts: $reason"
+      if {$attempt < $attempts} {
+         after 2000
+      }
+   }
+
+   # if such a basic operation fails, then exit
+   ts_log_fine "   -> $description failed $attempts times, giving up"
+   testsuite_shutdown 1
+}
+
+## @brief Start a command on a remote host as the test user via ssh
+#
+# Meant for basic operations at testsuite startup, before the remote
+# mechanism (open_remote_spawn_process) works. Retries a failed attempt and
+# shuts the testsuite down when all attempts failed.
+#
+# @param hostname the host to run the command on
+# @param command the command to run
+# @param args further arguments, appended to the command line
+# @return nothing; does not return on failure
 proc ssh_start_remote_prog {hostname command args} {
    get_current_cluster_config_array ts_config
 
@@ -1326,67 +1440,21 @@ proc ssh_start_remote_prog {hostname command args} {
       append cmd " $arg"
    }
    ts_log_finer "   -> starting ssh $hostname $cmd"
-   set prg_exit_state [catch {
-      spawn "ssh" {*}[get_ssh_ip_args] $hostname $cmd
-   } catch_output]
-   if {$prg_exit_state == 0} {
-      # Both factors, not just the per host one. Five seconds to get an ssh
-      # session up is generous on an idle lab and tight when several runners
-      # open sessions to the same six machines at once - the same contention
-      # that makes a check.exp invocation cost 48 s instead of 25 under eight
-      # parallel runs (gcs-testscan, GCS_TS_OVERHEAD). And the consequence here
-      # is not a failed check but testsuite_shutdown below, which takes the
-      # whole invocation down whatever it was testing. Observed once with three
-      # concurrent runners: the directory this was to create had existed for
-      # days, so nothing but the connection can have timed out. See CS-704.
-      set timeout [ts_scale_timeout [host_conf_scale_timeout $hostname 5]]
-      expect {
-         eof {
-            ts_log_finer "   -> ssh($hostname): eof, $expect_out(buffer)"
-            set prg_exit_state [parse_ts_exit_code $expect_out(buffer)]
-         }
-         timeout {
-            ts_log_finer "   -> ssh($hostname): timeout"
-            set prg_exit_state 1
-         }
-         "*ermission denied*" {
-            set prg_exit_state 1
-         }
-         "*onnection refused*" {
-            set prg_exit_state 1
-         }
-         "*Are you sure you want to continue connecting*" {
-            ts_send $spawn_id "yes\n"
-            exp_continue
-         }
-         "ts_exit_code*" {
-            set prg_exit_state [parse_ts_exit_code $expect_out(buffer)]
-            ts_log_finer "   -> ssh($hostname) returned $prg_exit_state"
-         }
-      }
-      close_spawn_id $spawn_id
-   }
-
-   # if such a basic operation failes, then exit
-   if {$prg_exit_state != 0} {
-      ts_log_fine "   -> ssh $hostname $cmd failed"
-      testsuite_shutdown 1
-   }
+   ts_run_basic_remote_cmd_retry $hostname [list "ssh" {*}[get_ssh_ip_args] $hostname $cmd] "ssh $hostname $cmd"
 }
 
-###
-# @brief copies a file to a remote host as the test user via scp
+## @brief Copy a file to a remote host as the test user via scp
 #
 # Uses scp to copy an arbitrary file to a target directory on a remote host.
-# Expects passwordless ssh/scp to work.
-# In case of errors will shutdown testsuite.
-# Meant for distributing basic files (e.g. files used in open_remote_spawn process)
-# at testsuite startup before the remote mechanism is working.
+# Expects passwordless ssh/scp to work. Meant for distributing basic files
+# (e.g. files used in open_remote_spawn_process) at testsuite startup before
+# the remote mechanism works. Retries a failed attempt and shuts the
+# testsuite down when all attempts failed.
 #
-# @param[in] hostname
-# @param[in] src
-# @param[in] dest
-##
+# @param hostname the target host
+# @param src the local file
+# @param dest the target directory on the remote host
+# @return nothing; does not return on failure
 proc scp_remote_file {hostname src dest} {
    get_current_cluster_config_array ts_config
    set start_script "$ts_config(testsuite_root_dir)/scripts/start_cmd.sh"
@@ -1396,46 +1464,7 @@ proc scp_remote_file {hostname src dest} {
    }
    append cmd " $src $hostname:$dest"
    ts_log_finer "   -> starting $start_script $cmd"
-   set prg_exit_state [catch {
-      spawn $start_script $cmd
-   } catch_output]
-   if {$prg_exit_state == 0} {
-      # Both factors - same reasoning as in ssh_start_remote_prog above, and the
-      # same consequence: a timeout here ends the invocation, it does not fail a
-      # check.
-      set timeout [ts_scale_timeout [host_conf_scale_timeout $hostname 5]]
-      expect {
-         eof {
-            ts_log_finer "   -> $cmd: eof, $expect_out(buffer)"
-            set prg_exit_state [parse_ts_exit_code $expect_out(buffer)]
-         }
-         timeout {
-            ts_log_finer "   -> $cmd: timeout"
-            set prg_exit_state 1
-         }
-         "*ermission denied*" {
-            set prg_exit_state 1
-         }
-         "*onnection refused*" {
-            set prg_exit_state 1
-         }
-         "*Are you sure you want to continue connecting*" {
-            ts_send $spawn_id "yes\n"
-            exp_continue
-         }
-         "ts_exit_code*" {
-            set prg_exit_state [parse_ts_exit_code $expect_out(buffer)]
-            ts_log_finer "   -> $cmd returned $prg_exit_state"
-         }
-      }
-      close_spawn_id $spawn_id
-   }
-
-   # if such a basic operation failes, then exit
-   if {$prg_exit_state != 0} {
-      ts_log_fine "   -> $cmd failed"
-      testsuite_shutdown 1
-   }
+   ts_run_basic_remote_cmd_retry $hostname [list $start_script $cmd] $cmd
 }
 
 ###
