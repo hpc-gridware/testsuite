@@ -2084,15 +2084,15 @@ proc qalter_t {} {
    }
 }
 
-#****** qalter/qalter_wd() ******
+## @brief qalter -wd and -cwd set the working directory of a job
 #
-#  NAME
-#     qalter_wd -- test if -wd/-cwd work
+# A job submitted with -cwd gets a new working directory with qalter -wd. Then
+# (9.1.9 and 9.2.0 on) qalter -cwd, called in another directory than the one of
+# the submission, has to set the working directory which qsub -cwd sets in that
+# directory; it cleared the working directory before (CS-3355). qalter -verify
+# -cwd shows it and leaves the job unchanged.
 #
-#  SYNOPSIS
-#     qalter_wd { }
-#
-#*******************************
+# @return none
 proc qalter_wd {} {
    global ts_config
 
@@ -2117,6 +2117,66 @@ proc qalter_wd {} {
       ts_log_severe $error_text
    }
    delete_job $hold_job1 1
+
+   # qalter -cwd cleared the working directory, fixed in 9.1.9 and 9.2.0 (CS-3355)
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      return
+   }
+
+   set host $ts_config(master_host)
+   set cwd_dir $ts_config(product_root)
+   set sleeper "-h -o /dev/null -j y $ts_config(product_root)/examples/jobs/sleeper.sh"
+
+   # the reference: the working directory qsub -cwd sets in that directory
+   set ref_job [submit_job "-cwd $sleeper" 1 60 $host "" $cwd_dir]
+   set wd_job [submit_job "-wd $wdir $sleeper" 1 60 $host]
+   if {$ref_job <= 0 || $wd_job <= 0} {
+      # submit_job has reported the error
+      delete_all_jobs
+      return
+   }
+   get_qstat_j_info $ref_job ref_info
+   if {![info exists ref_info(cwd)] || $ref_info(cwd) eq "" || $ref_info(cwd) eq $wdir} {
+      ts_log_severe "qsub -cwd in $cwd_dir set no usable working directory:\n$ref_info(output)"
+      delete_job $ref_job 1
+      delete_job $wd_job 1
+      return
+   }
+
+   # -verify shows the new working directory and does not change the job
+   set output [start_sge_bin qalter "-verify -cwd $wd_job" $host "" prg_exit_state 60 $cwd_dir]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qalter -verify -cwd failed (exit $prg_exit_state):\n$output"
+   } else {
+      set shown ""
+      foreach line [split [string map {"\r" ""} $output] "\n"] {
+         if {[regexp {^cwd:\s+(\S+)\s*$} $line -> value]} {
+            set shown $value
+         }
+      }
+      if {$shown ne $ref_info(cwd)} {
+         ts_log_severe "qalter -verify -cwd in $cwd_dir showed cwd \"$shown\", expected \"$ref_info(cwd)\":\n$output"
+      }
+   }
+   get_qstat_j_info $wd_job wd_info
+   if {![info exists wd_info(cwd)] || $wd_info(cwd) ne $wdir} {
+      ts_log_severe "qalter -verify -cwd changed the working directory of job $wd_job:\n$wd_info(output)"
+   }
+
+   # qalter -cwd sets what qsub -cwd sets in the same directory
+   set output [start_sge_bin qalter "-cwd $wd_job" $host "" prg_exit_state 60 $cwd_dir]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qalter -cwd failed (exit $prg_exit_state):\n$output"
+   } else {
+      get_qstat_j_info $wd_job wd_info
+      if {![info exists wd_info(cwd)] || $wd_info(cwd) ne $ref_info(cwd)} {
+         ts_log_severe "qalter -cwd in $cwd_dir did not set the working directory\
+                        \"$ref_info(cwd)\":\n$wd_info(output)"
+      }
+   }
+
+   delete_job $ref_job 1
+   delete_job $wd_job 1
 }
 
 #****** qalter/qalter_iz_2575() ******
