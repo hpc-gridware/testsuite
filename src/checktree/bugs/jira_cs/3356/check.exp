@@ -1,0 +1,344 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3356: qconf -kec did not remove an event client whose process was gone. qmaster only queued the
+# shutdown event and waited for the exit message of the event client, which a killed process never
+# sends, so the event client stayed registered until its acknowledge timeout of at least 600 seconds.
+# A second qconf -kec reported "sent shutdown notification" again, although the event was dropped.
+#
+# Now qmaster removes an external event client which is shutting down and has no connection anymore
+# right away, and a second qconf -kec reports that the event client is already shutting down.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range "9.1.9"
+
+set check_name           "issue_3356"
+set check_category       "BUG EVENTCLIENT TESTBIN VERIFIED"
+set check_description(0) "qconf -kec removes a killed event client at once and reports a second -kec as already shutting down"
+
+set check_needs          "init_core_system"
+
+set check_setup_function issue_3356_setup
+set check_cleanup_function issue_3356_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3356_killed_qevent"
+lappend check_functions "issue_3356_kec_twice"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief find the qevent test binary
+#
+# @return 0 on success, 99 when the qevent test binary does not exist
+proc issue_3356_setup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+   global issue_3356_qevent issue_3356_ec_ids issue_3356_pids issue_3356_sids
+
+   set issue_3356_ec_ids {}
+   set issue_3356_pids {}
+   set issue_3356_sids {}
+   set issue_3356_qevent [get_test_or_source_path "qevent" $ts_config(master_host)]
+   if {![is_remote_file $ts_config(master_host) $CHECK_USER $issue_3356_qevent]} {
+      ts_log_config "the qevent test binary does not exist as\
+                     $issue_3356_qevent on host $ts_config(master_host)"
+      return 99
+   }
+
+   return 0
+}
+
+## @brief kill the qevent processes of the check and remove their event clients
+#
+# A stopped qevent is killed as well, and an event client which is still registered is asked to shut
+# down; without the fix it would stay until the acknowledge timeout of at least 600 s.
+#
+# @return nothing
+proc issue_3356_cleanup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+   global issue_3356_qevent issue_3356_ec_ids issue_3356_pids issue_3356_sids
+
+   foreach pid $issue_3356_pids {
+      start_remote_prog $ts_config(master_host) $CHECK_USER "kill" "-9 $pid"
+   }
+   foreach sid $issue_3356_sids {
+      close_spawn_process $sid
+   }
+
+   set registered [issue_3356_qevent_ids]
+   foreach id $issue_3356_ec_ids {
+      if {[lsearch -exact $registered $id] >= 0} {
+         del_event_client_list "" $id "" "" 0
+      }
+   }
+
+   unset -nocomplain issue_3356_qevent issue_3356_ec_ids issue_3356_pids issue_3356_sids
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief which event clients named qevent are registered?
+#
+# @return the ids of the registered event clients named qevent
+proc issue_3356_qevent_ids {} {
+   set ids {}
+   if {[get_event_client_list "" "" 1 result] == 0} {
+      foreach elem $result {
+         if {[string trim [lindex $elem 1]] == "qevent"} {
+            lappend ids [string trim [lindex $elem 0]]
+         }
+      }
+   }
+
+   return $ids
+}
+
+## @brief which processes on the master host run the qevent binary of the check?
+#
+# The process list is filtered here, by the first word of the command, so the lookup cannot match
+# a shell that carries the binary path in its arguments.
+#
+# @return the pids of the processes whose command is the qevent binary of the check
+proc issue_3356_qevent_pids {} {
+   get_current_cluster_config_array ts_config
+   global issue_3356_qevent
+
+   set pids {}
+   get_ps_info 0 $ts_config(master_host) psinfo
+   for {set i 0} {$i < $psinfo(proc_count)} {incr i} {
+      if {[lindex $psinfo(command,$i) 0] == $issue_3356_qevent} {
+         lappend pids $psinfo(pid,$i)
+      }
+   }
+
+   return $pids
+}
+
+## @brief start qevent and wait for its registration
+#
+# @param pid_var name of a variable that gets the pid of the qevent process
+# @return the event client id of the qevent, "" when it did not start or register (which is logged)
+proc issue_3356_start_qevent {pid_var} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER issue_3356_qevent issue_3356_ec_ids issue_3356_pids issue_3356_sids
+   upvar $pid_var pid
+
+   set pid ""
+   # a qevent of an earlier run may still be registered or running - wait for this one
+   set ids_before [issue_3356_qevent_ids]
+   set pids_before [issue_3356_qevent_pids]
+
+   set sid [open_remote_spawn_process $ts_config(master_host) $CHECK_USER $issue_3356_qevent "-ts"]
+   if {[llength $sid] < 2} {
+      ts_log_severe "cannot start $issue_3356_qevent on host $ts_config(master_host)"
+      return ""
+   }
+   lappend issue_3356_sids $sid
+
+   set ec_id ""
+   set end [expr {[clock seconds] + 60}]
+   while {$ec_id == "" && [clock seconds] < $end} {
+      foreach id [issue_3356_qevent_ids] {
+         if {[lsearch -exact $ids_before $id] < 0} {
+            set ec_id $id
+            break
+         }
+      }
+      if {$ec_id == ""} {
+         after 500
+      }
+   }
+   if {$ec_id == ""} {
+      ts_log_severe "qevent did not register at the qmaster within 60 seconds"
+      return ""
+   }
+   lappend issue_3356_ec_ids $ec_id
+
+   foreach p [issue_3356_qevent_pids] {
+      if {[lsearch -exact $pids_before $p] < 0} {
+         set pid $p
+         break
+      }
+   }
+   if {$pid == ""} {
+      ts_log_severe "qevent (event client $ec_id) registered, but its process was not found on host\
+                     $ts_config(master_host)"
+      return ""
+   }
+   lappend issue_3356_pids $pid
+   ts_log_fine "qevent registered as event client $ec_id, pid $pid"
+
+   return $ec_id
+}
+
+## @brief wait until an event client is no longer registered
+#
+# @param ec_id the event client id
+# @param timeout timeout in seconds
+# @return 1 when the event client is gone, 0 when it is still registered after the timeout
+proc issue_3356_wait_gone {ec_id timeout} {
+   set end [expr {[clock seconds] + [ts_scale_timeout $timeout]}]
+   while {[lsearch -exact [issue_3356_qevent_ids] $ec_id] >= 0} {
+      if {[clock seconds] >= $end} {
+         return 0
+      }
+      after 500
+   }
+
+   return 1
+}
+
+## @brief send a signal to a qevent process of the check
+#
+# @param pid the pid of the qevent process
+# @param signal the signal, as kill takes it (e.g. 9, STOP, CONT)
+# @return 1 on success, 0 when kill failed (which is logged)
+proc issue_3356_signal {pid signal} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   set output [start_remote_prog $ts_config(master_host) $CHECK_USER "kill" "-$signal $pid"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "kill -$signal $pid on host $ts_config(master_host) failed:\n$output"
+      return 0
+   }
+
+   return 1
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief qconf -kec removes an event client whose process was killed within a few seconds
+#
+# Without the fix the event client stays registered until its acknowledge timeout of at least
+# 600 seconds; the check allows 30 seconds.
+#
+# @return nothing
+proc issue_3356_killed_qevent {} {
+   global issue_3356_pids
+
+   set ec_id [issue_3356_start_qevent pid]
+   if {$ec_id == ""} {
+      return
+   }
+
+   if {![issue_3356_signal $pid 9]} {
+      return
+   }
+   set issue_3356_pids [lsearch -all -inline -not -exact $issue_3356_pids $pid]
+   # give qmaster the time to notice the closed connection
+   after 2000
+
+   set output [start_sge_bin "qconf" "-kec $ec_id"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qconf -kec $ec_id failed (exit status $prg_exit_state):\n$output"
+      return
+   }
+   ts_log_fine "qconf -kec $ec_id:\n$output"
+
+   if {![issue_3356_wait_gone $ec_id 30]} {
+      ts_log_severe "qevent (event client $ec_id) was killed and shut down with qconf -kec, but it is\
+                     still registered 30 seconds later"
+      return
+   }
+   ts_log_fine "the killed qevent (event client $ec_id) was removed after qconf -kec"
+}
+
+## @brief a second qconf -kec for an event client shutting down reports that it is already shutting down
+#
+# qevent is stopped with SIGSTOP, so it keeps its connection but does not handle the shutdown event.
+# The first qconf -kec sends the shutdown notification, a later one reports that the event client is
+# already shutting down. After SIGCONT qevent handles the shutdown event and deregisters.
+#
+# @return nothing
+proc issue_3356_kec_twice {} {
+   global issue_3356_pids
+
+   set ec_id [issue_3356_start_qevent pid]
+   if {$ec_id == ""} {
+      return
+   }
+
+   if {![issue_3356_signal $pid STOP]} {
+      return
+   }
+
+   set output [start_sge_bin "qconf" "-kec $ec_id"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "first qconf -kec $ec_id failed (exit status $prg_exit_state):\n$output"
+      return
+   }
+   ts_log_fine "first qconf -kec $ec_id:\n$output"
+
+   # qmaster sets the event client to shutting down when its event master thread handles the
+   # shutdown event, which happens within a second or two
+   set expected [translate_macro MSG_EVE_ALREADYSHUTTINGDOWN_SUS "*" $ec_id "*"]
+   set found 0
+   set end [expr {[clock seconds] + [ts_scale_timeout 15]}]
+   while {[clock seconds] < $end} {
+      after 1000
+      set output [start_sge_bin "qconf" "-kec $ec_id"]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "second qconf -kec $ec_id failed (exit status $prg_exit_state):\n$output"
+         return
+      }
+      if {[string match "*$expected*" $output]} {
+         set found 1
+         break
+      }
+   }
+   if {!$found} {
+      ts_log_severe "a second qconf -kec $ec_id did not report the event client as already shutting down,\
+                     expected \"$expected\", got:\n$output"
+      return
+   }
+   ts_log_fine "second qconf -kec $ec_id:\n$output"
+
+   if {[lsearch -exact [issue_3356_qevent_ids] $ec_id] < 0} {
+      ts_log_severe "the stopped qevent (event client $ec_id) was removed, although its connection still exists"
+      return
+   }
+
+   if {![issue_3356_signal $pid CONT]} {
+      return
+   }
+   if {![issue_3356_wait_gone $ec_id 30]} {
+      ts_log_severe "qevent (event client $ec_id) was resumed after qconf -kec, but it is still registered\
+                     30 seconds later"
+      return
+   }
+   set issue_3356_pids [lsearch -all -inline -not -exact $issue_3356_pids $pid]
+   ts_log_fine "the resumed qevent (event client $ec_id) deregistered"
+}
