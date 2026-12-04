@@ -437,35 +437,13 @@ proc setup_testcheckpointobject {} {
    assign_queues_with_ckpt_object "all.q" "" $ckpt_name
 }
 
-#                                                             max. column:     |
-#****** install_core_system/setup_conf() ******
+## @brief Set the global configuration of a freshly installed cluster to the testsuite defaults
 #
-#  NAME
-#     setup_conf -- ???
+# Sets load_report_time, loglevel, prolog/epilog, shell_start_mode, user lists, mail settings,
+# execd_params and more, then verifies that only the expected attributes differ from the
+# configuration before. The AFS attributes are set only before 9.2, which removed them (CS-3326).
 #
-#  SYNOPSIS
-#     setup_conf { }
-#
-#  FUNCTION
-#     ???
-#
-#  INPUTS
-#
-#  RESULT
-#     ???
-#
-#  EXAMPLE
-#     ???
-#
-#  NOTES
-#     ???
-#
-#  BUGS
-#     ???
-#
-#  SEE ALSO
-#     ???/???
-#*******************************
+# @return nothing, a failure is reported with ts_log_severe
 proc setup_conf {} {
   global CHECK_DEFAULT_DOMAIN
   global CHECK_REPORT_EMAIL_TO
@@ -480,7 +458,7 @@ proc setup_conf {} {
   get_config old_config
 
   # set finished_job in global config if version is < 9.2.0
-  if {[is_version_in_range "" 9.2.0"]} {
+  if {[is_version_in_range "" "9.2.0"]} {
      set params(finished_jobs) "0"
   }
 
@@ -508,9 +486,12 @@ proc setup_conf {} {
      set params(administrator_mail) $CHECK_REPORT_EMAIL_TO
   }
 
-  set params(set_token_cmd) "none"
-  set params(pag_cmd) "none"
-  set params(token_extend_time) "none"
+  # the AFS attributes were removed in 9.2 (CS-3326), the qmaster refuses them
+  if {[is_version_in_range "" "9.2.0"]} {
+     set params(set_token_cmd) "none"
+     set params(pag_cmd) "none"
+     set params(token_extend_time) "none"
+  }
   set params(shepherd_cmd) "none"
   set params(qmaster_params) "none"
   set params(reporting_params) "accounting=true reporting=false flush_time=00:00:05 joblog=true sharelog=00:10:00"

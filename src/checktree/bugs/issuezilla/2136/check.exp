@@ -112,6 +112,12 @@ proc issue_2136_do_test {host test} {
    }
 }
 
+## @brief Set valid and invalid paths for the path attributes of the global and local configurations
+#
+# Each case names the attribute, the value and whether qconf has to accept it. Since 9.2 the AFS
+# attributes set_token_cmd, pag_cmd and token_extend_time are refused with any value (CS-3326).
+#
+# @return nothing, a failure is reported with ts_log_severe
 proc issue_2136_test {} {
    global ts_config CHECK_USER
    global issue_2136_hosts
@@ -127,14 +133,6 @@ proc issue_2136_test {} {
       {0 "load_sensor" "$ts_config(product_root)/util/resources/loadsensors/load.sh,blah"}
       {0 "load_sensor" "blah"}
       {1 "load_sensor" "none"}
-
-      {1 "set_token_cmd" "/usr/bin/true"}
-      {0 "set_token_cmd" "blah"}
-      {1 "set_token_cmd" "none"}
-
-      {1 "pag_cmd" "/usr/bin/true"}
-      {0 "pag_cmd" "blah"}
-      {1 "pag_cmd" "none"}
 
       {1 "shepherd_cmd" "/usr/bin/true"}
       {0 "shepherd_cmd" "blah"}
@@ -160,6 +158,22 @@ proc issue_2136_test {} {
       {1 "rsh_daemon" "/usr/bin/true"}
       {0 "rsh_daemon" "blah"}
       {0 "rsh_daemon" "none"}
+   }
+
+   # the AFS attributes were removed in 9.2 (CS-3326): every value is refused, NONE included
+   if {[is_version_in_range "9.2.0"]} {
+      lappend tests {0 "set_token_cmd" "/usr/bin/true"}
+      lappend tests {0 "set_token_cmd" "none"}
+      lappend tests {0 "pag_cmd" "/usr/bin/true"}
+      lappend tests {0 "pag_cmd" "none"}
+      lappend tests {0 "token_extend_time" "24:0:0"}
+   } else {
+      lappend tests {1 "set_token_cmd" "/usr/bin/true"}
+      lappend tests {0 "set_token_cmd" "blah"}
+      lappend tests {1 "set_token_cmd" "none"}
+      lappend tests {1 "pag_cmd" "/usr/bin/true"}
+      lappend tests {0 "pag_cmd" "blah"}
+      lappend tests {1 "pag_cmd" "none"}
    }
 
    lappend tests {1 "qlogin_daemon" "builtin"}

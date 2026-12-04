@@ -73,13 +73,22 @@ proc jemalloc_setup {} {
    return 0
 }
 
+## @brief Check that the daemons and clients of lx-amd64 are linked with jemalloc
+#
+# sge_coshepherd is only checked before 9.2, which removed it with the AFS support (CS-3326).
+#
+# @return nothing, a failure is reported with ts_log_severe
 proc jemalloc_verify {} {
    global ts_config CHECK_USER
  
    # binaries to test
    # @todo should we better build the list dynamically?
    # @todo also test utilbin and jobsbin binaries?
-   set binaries "qacct qconf qmod qping qrdel qrls qrstat qselect qstat sge_execd sge_qmaster sge_shepherd qalter qdel qhost qquota qresub qrsh qrsub qsh qsub sge_coshepherd sge_shadowd"
+   set binaries "qacct qconf qmod qping qrdel qrls qrstat qselect qstat sge_execd sge_qmaster sge_shepherd qalter qdel qhost qquota qresub qrsh qrsub qsh qsub sge_shadowd"
+   # sge_coshepherd was removed together with the AFS support in 9.2 (CS-3326)
+   if {[is_version_in_range "" "9.2.0"]} {
+      lappend binaries "sge_coshepherd"
+   }
 
    # we use jemalloc only on lx-amd64
    # @todo extend test when we link it on other archs as well

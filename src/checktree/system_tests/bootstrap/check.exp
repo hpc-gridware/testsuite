@@ -374,7 +374,7 @@ proc bootstrap_parsing_stored_attributes {} {
 # a mode is told nothing, so the file reads as if it had asked for no mode at all.
 # From 9.2.0 on such a file is refused, because the typo would otherwise leave a
 # cluster unsecured that its administrator believes to be secured. The modes removed
-# in 9.2.0 (csp, dce, kerberos) are refused for the same reason.
+# in 9.2.0 (afs, csp, dce, kerberos) are refused for the same reason.
 #
 # @return nothing, a failed case is reported with ts_log_severe
 proc bootstrap_parsing_security_mode {} {
@@ -413,6 +413,12 @@ proc bootstrap_parsing_security_mode {} {
       set replace(security_mode) "security_mode csp"
       bootstrap_parsing_expect_refused replace "the removed security_mode csp" \
                                        "security mode \"csp\" is no longer supported"
+      array unset replace
+
+      # CS-3326: the AFS support is gone as well
+      set replace(security_mode) "security_mode afs"
+      bootstrap_parsing_expect_refused replace "the removed security_mode afs" \
+                                       "security mode \"afs\" is no longer supported"
       array unset replace
    }
 
