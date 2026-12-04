@@ -66,6 +66,7 @@ lappend check_functions "jsv_issues_iz3088"
 lappend check_functions "jsv_A_comma_list"
 lappend check_functions "jsv_issues_GE-3311"
 lappend check_functions "jsv_issues_long_env"
+lappend check_functions "jsv_issues_drmaa_long_env"
 lappend check_functions "jsv_issues_line_above_128k"
 lappend check_functions "jsv_issues_shell_set_value"
 lappend check_functions "jsv_issues_shell_env_name"
@@ -493,6 +494,53 @@ proc jsv_issues_long_env {} {
       ts_log_severe "the job did not get the variable of 30000 characters the JSV added:\n$text"
    } else {
       ts_log_fine "the job got the variable of 30000 characters the JSV added"
+   }
+}
+
+## @brief A DRMAA job with a long variable passes a server JSV that requests the environment (GS-107)
+#
+# Rebuilds the submission path of GS-107: test_drmaa submits a job through DRMAA with a
+# variable of 30000 characters in DRMAA_V_ENV, and a server JSV requests the environment of the
+# job with jsv_send_env, once in Perl (JSV.pm, as in the report) and once in the Bourne shell
+# (jsv_include.sh). The JSV rejects the job unless the variable arrived complete, and the job
+# prints the length of the variable it got. Up to 9.1.8 the shell JSV cut the ENV line at
+# 8 KiB and answered ERROR, and the shepherd split the variable at 10000 characters.
+#
+# @return nothing, a failure is reported with ts_log_severe
+proc jsv_issues_drmaa_long_env {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+   global jsv_base_path
+
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      ts_log_fine "the shell JSV and the shepherd cut long variables up to 9.1.8, skipping"
+      return
+   }
+
+   set length 30000
+   set tmp_dir [get_tmp_directory_name]
+   file mkdir $tmp_dir
+
+   # interpreter and script extension of each JSV language
+   foreach {interpreter extension} {perl pl sh sh} {
+      set out_file "$tmp_dir/drmaa_long_env_$extension.out"
+      set script [jsv_issues_get_script_file $interpreter "jsv_drmaa_long_env" $extension]
+      jsv_issues_set_server_jsv "script:$script"
+      set output [start_test_bin "test_drmaa" "ST_LONG_ENV $jsv_base_path/long_env_job.sh $out_file $length" \
+                                 "" $CHECK_USER prg_exit_state 120]
+      jsv_issues_set_server_jsv "NONE"
+      if {$prg_exit_state != 0} {
+         ts_log_severe "the DRMAA job with the $interpreter server JSV failed (exit state $prg_exit_state):\n$output"
+         continue
+      }
+
+      wait_for_remote_file $ts_config(master_host) $CHECK_USER $out_file
+      set text [string map {"\r" ""} [start_remote_prog $ts_config(master_host) $CHECK_USER "cat" $out_file]]
+      if {[string first "length=$length\n" $text] < 0 || [string first "other=0\n" $text] < 0} {
+         ts_log_severe "the DRMAA job with the $interpreter server JSV did not get the variable of $length characters:\n$text"
+      } else {
+         ts_log_fine "the DRMAA job with the $interpreter server JSV got the variable of $length characters"
+      }
    }
 }
 
