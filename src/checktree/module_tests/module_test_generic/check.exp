@@ -135,6 +135,8 @@ lappend generic_module_tests {test_comm_compare_hosts "9.0.14 9.1.9" 0 ""}
 lappend generic_module_tests {test_gdi_act_qmaster "9.2.0" 0 ""}
 # CS-3205: the data collector skipped processes whose command name contains whitespace
 lappend generic_module_tests {test_common_procfs "9.1.9" 0 ""}
+# CS-3340: an exception in the client context of a procedure is reported, the client does not abort
+lappend generic_module_tests {test_procedure_client_net "9.2.0" 0 ""}
 
 # the levels of binaries which the version of the cluster does not have are left out
 # when the check tree is read, see ocs_module_test_set_version_ranges
@@ -170,6 +172,7 @@ set check_description(23) "test_evm_event_payload"
 set check_description(24) "test_comm_compare_hosts"
 set check_description(25) "test_gdi_act_qmaster"
 set check_description(26) "test_common_procfs"
+set check_description(27) "test_procedure_client_net"
 
 set check_functions {}
 lappend check_functions "generic_module_tests_run"
