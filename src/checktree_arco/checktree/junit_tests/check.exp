@@ -118,9 +118,15 @@ proc arco_junit_check {} {
 
    ts_log_fine "starting the junit tests ..."
    if {[arco_build $test_host "test" report $build_options 1800] != 0} {
+      # arco_build writes the output of the build into the file of the report task it creates
+      set task_nr [expr $report(task_count) - 1]
+      set surefire_dir $arco_config(arco_source_dir)/target/surefire-reports
       report_add_message report "ARCo junit tests failed"
       report_finish report -1
-      ts_log_severe "ARCo junit tests failed, see the report"
+      set msg "ARCo junit tests failed on host $test_host, see\n"
+      append msg "   the output of the build in $report(task_$task_nr,filename)\n"
+      append msg "   the reports of the tests in $surefire_dir on host $test_host"
+      ts_log_severe $msg
       return
    }
 
