@@ -933,8 +933,7 @@ proc issue_913_granted_queue_tickets {} {
    set end [expr {[clock seconds] + [ts_scale_timeout 60]}]
    while {!$changed && [clock seconds] < $end} {
       append events [issue_913_read_qevent $sp_id 2]
-      issue_913_read_queue_tickets tickets
-      set changed [expr {[llength $tickets] > 0}]
+      set changed [expr {[issue_913_read_queue_tickets tickets] >= 2}]
       foreach entry $tickets {
          if {![string is double -strict [lindex $entry 2]] || [lindex $entry 2] <= $minimum} {
             set changed 0
@@ -960,14 +959,17 @@ proc issue_913_granted_queue_tickets {} {
          lappend qalter_ids $unique_id
       }
    }
+   # the check runs from 9.2.0 on (check_version_range), where the tickets event carries them
+   set foreign {}
    foreach line [split $events "\n"] {
-      if {[is_version_in_range "9.2.0"] &&
-          [regexp "EVENT MOD JATASK $job_id\\.1 \\(# (\[0-9\]+)\\)" $line match unique_id] &&
+      if {[regexp "EVENT MOD JATASK $job_id\\.1 \\(# (\[0-9\]+)\\)" $line match unique_id] &&
           [lsearch -exact $qalter_ids $unique_id] < 0} {
-         ts_log_severe "the queue instance tickets of task $job_id.1 changed with a modify event of the task:\n\
-                        $events"
-         break
+         lappend foreign [string trim $line]
       }
+   }
+   if {[llength $foreign] > 0} {
+      ts_log_severe "the queue instance tickets of task $job_id.1 changed with a modify event of the task:\n\
+                     [join $foreign "\n"]"
    }
 
    # the interval 0 again: the queue instances keep their tickets although the tickets of the job change
