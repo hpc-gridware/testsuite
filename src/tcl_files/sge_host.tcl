@@ -504,37 +504,29 @@ proc get_queue_config_list {{output_var result} {on_host ""} {as_user ""} {arg "
    return [get_qconf_list "get_queue_config_list" "-sconfl" out $on_host $as_user $raise_error]
 
 }
-#****** sge_host/get_processor_list() *****************************************
-#  NAME
-#     get_processor_list() -- get a list of all processors
-#
-#  SYNOPSIS
-#     get_processor_list { {output_var result} {on_host ""} {as_user ""} {raise_error 1}  }
-#
-#  FUNCTION
-#     Calls qconf -sep to retrieve all processors
-#
-#  INPUTS
-#     output_var      - result will be placed here
-#     {on_host ""}    - execute qconf on this host, default is master host
-#     {as_user ""}    - execute qconf as this user, default is $CHECK_USER
-#     {raise_error 1} - raise an error condition on error (default), or just
-#                       output the error message to stdout
-#
-#  RESULT
-#     0 on success, an error code on error.
-#     For a list of error codes, see sge_procedures/get_sge_error().
-#
-#  SEE ALSO
-#     sge_procedures/get_sge_error()
-#     sge_procedures/get_qconf_list()
-#*******************************************************************************
-proc get_processor_list {{output_var result} {on_host ""} {as_user ""} {raise_error 1}} {
 
+## @brief Get the processor table of qconf -sep
+#
+# Sets SGE_LONG_HOSTNAMES to -1, so that qconf shows host names longer than 24 characters in full
+# (CS-3211). A release without it ignores the variable and still cuts them.
+#
+# @param output_var receives the lines of the output as a list
+# @param on_host execute qconf on this host, default is the master host
+# @param as_user execute qconf as this user, default is $CHECK_USER
+# @param raise_error raise an error condition on error (default), or only output the message
+# @return 0 on success, an error code on error, see sge_procedures/get_sge_error()
+proc get_processor_list {{output_var result} {on_host ""} {as_user ""} {raise_error 1}} {
    upvar $output_var out
 
-   return [get_qconf_list "get_processor_list" "-sep" out $on_host $as_user $raise_error]
-
+   set out {}
+   set sep_env(SGE_LONG_HOSTNAMES) -1
+   set result [start_sge_bin "qconf" "-sep" $on_host $as_user prg_exit_state 60 "" "bin" \
+                  output_lines sep_env]
+   if {$prg_exit_state != 0} {
+      return [get_sge_error "get_processor_list" "qconf -sep" $result $raise_error]
+   }
+   parse_multiline_list result out
+   return 0
 }
 
 #****** sge_host/del_adminhost_error() ******************************************
