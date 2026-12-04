@@ -2090,7 +2090,9 @@ proc qalter_t {} {
 # (9.1.9 and 9.2.0 on) qalter -cwd, called in another directory than the one of
 # the submission, has to set the working directory which qsub -cwd sets in that
 # directory; it cleared the working directory before (CS-3355). qalter -verify
-# -cwd shows it and leaves the job unchanged.
+# -cwd shows it and leaves the job unchanged. Finally qalter -wd with a working
+# directory which qsub -wd rejects has to be rejected with the same message and
+# has to leave the working directory of the job unchanged (CS-3355).
 #
 # @return none
 proc qalter_wd {} {
@@ -2175,8 +2177,57 @@ proc qalter_wd {} {
       }
    }
 
+   # a working directory which qmaster rejects at submission (longer than SGE_PATH_MAX) is rejected by qalter too
+   qalter_wd_rejected $host $wd_job $sleeper
+
    delete_job $ref_job 1
    delete_job $wd_job 1
+}
+
+## @brief qalter -wd rejects a working directory which qsub -wd rejects
+#
+# qmaster verifies the working directory of a submitted job with path_verify();
+# a path longer than SGE_PATH_MAX (1024) is refused. qalter -wd with the same
+# path has to be refused with the same message and must not change the working
+# directory of the job (CS-3355, fixed in 9.1.9 and 9.2.0).
+#
+# @param host the host to run qsub and qalter on
+# @param job_id a pending job whose working directory is modified
+# @param sleeper the remaining qsub arguments, a held sleeper job
+# @return none
+proc qalter_wd_rejected {host job_id sleeper} {
+   set bad_wd [string repeat "/d" 600]
+   set expected [translate_macro MSG_PATH_TOOLONG_I 1024]
+
+   get_qstat_j_info $job_id before_info
+   if {![info exists before_info(cwd)]} {
+      ts_log_severe "job $job_id has no working directory:\n$before_info(output)"
+      return
+   }
+
+   # the reference: qsub -wd is rejected by qmaster
+   set output [start_sge_bin qsub "-wd $bad_wd $sleeper" $host "" prg_exit_state 60]
+   if {$prg_exit_state == 0} {
+      ts_log_severe "qsub -wd accepted a working directory of [string length $bad_wd] characters:\n$output"
+      if {[regexp {Your job (\d+)} $output -> bad_job]} {
+         delete_job $bad_job 1
+      }
+   } elseif {[string first $expected $output] < 0} {
+      ts_log_severe "qsub -wd with a too long path did not report \"$expected\":\n$output"
+   }
+
+   # qalter -wd is rejected with the same message and leaves the job unchanged
+   set output [start_sge_bin qalter "-wd $bad_wd $job_id" $host "" prg_exit_state 60]
+   if {$prg_exit_state == 0} {
+      ts_log_severe "qalter -wd accepted a working directory of [string length $bad_wd] characters:\n$output"
+   } elseif {[string first $expected $output] < 0} {
+      ts_log_severe "qalter -wd with a too long path did not report \"$expected\":\n$output"
+   }
+   get_qstat_j_info $job_id after_info
+   if {![info exists after_info(cwd)] || $after_info(cwd) ne $before_info(cwd)} {
+      ts_log_severe "rejected qalter -wd changed the working directory of job $job_id from\
+                     \"$before_info(cwd)\":\n$after_info(output)"
+   }
 }
 
 #****** qalter/qalter_iz_2575() ******
