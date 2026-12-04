@@ -136,7 +136,7 @@ proc bootstrap_get_gridengine_version {bootstrap_var} {
    upvar $bootstrap_var bootstrap
 
    set output [bootstrap_exec bootstrap "qconf" "-help"]
-   set version_line [string trim [lindex [split $output "\n"] 0]]
+   set version_line [get_version_line_from_help $output]
    set version [lindex [split $version_line " "] 1]
    set split_version [split $version "."]
    set ret "[lindex $split_version 0][lindex $split_version 1]"

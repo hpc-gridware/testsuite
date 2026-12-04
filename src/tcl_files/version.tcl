@@ -290,12 +290,32 @@ proc detect_sanitizer_build {} {
    return $CHECK_IS_SANITIZER_RUN
 }
 
+## @brief find the version line in the output of qconf -help
+#
+# qconf -help prints "<product> <version>", e.g. "GCS 9.2.0prealpha (281126-1725)",
+# as its first usage line. A client can print warnings before it, e.g. when the
+# qmaster certificate for the act_qmaster host is not yet available (CS-3265),
+# so the first line which looks like a version line is taken.
+#
+# @param[in] output - the output of qconf -help
+# @return the trimmed version line, or "" if the output contains none
+#
+proc get_version_line_from_help {output} {
+   foreach line [split $output "\n"] {
+      set line [string trim $line]
+      if {[regexp {^[A-Za-z]+ [0-9]+\.[0-9]+} $line]} {
+         return $line
+      }
+   }
+   return ""
+}
+
 ## @brief get the Cluster Scheduler (Grid Engine) version
 #
 # This procedure tries to get the Cluster Scheduler (Grid Engine) version
 # in different ways:
 # 1) from global variable g_rel_info if already parsed
-# 2) by starting "qconf -help" on the qmaster host and parsing the first line of output
+# 2) by starting "qconf -help" on the qmaster host and parsing its version line
 # 3) by starting the install script with "-v" option
 #
 # If the caller requests detailed release info, it is copied from the
@@ -332,17 +352,11 @@ proc get_version_info {{version_information_array_name ""} {do_cleanup 0}} {
 
       if {[is_remote_file $qconf_host $CHECK_USER $qconf_bin]} {
          set result [start_remote_prog $qconf_host $CHECK_USER $qconf_bin "-help" prg_exit_state 15 0 "" "" 1 1 0 1]
-         set help [split $result "\n"]
-         if {([string first "fopen" [ lindex $help 0]]        >= 0) ||
-             ([string first "error" [ lindex $help 0]]        >= 0) ||
-             ([string first "product_mode" [ lindex $help 0]] >= 0)} {
-             ts_log_finer "cannot get version starting qconf -help!"
+         set version_line [get_version_line_from_help $result]
+         if {$version_line == ""} {
+            ts_log_finer "cannot get version starting qconf -help! Output:\n$result"
          } else {
-            set CHECK_PRODUCT_VERSION_NUMBER [string trim [lindex $help 0]]
-            if {[string first "exit" $CHECK_PRODUCT_VERSION_NUMBER ] >= 0} {
-               ts_log_finer "output of qconf -help contains \"exit\"! Output: \"$CHECK_PRODUCT_VERSION_NUMBER\""
-               set CHECK_PRODUCT_VERSION_NUMBER "n.a."
-            }
+            set CHECK_PRODUCT_VERSION_NUMBER $version_line
          }
       }
 
