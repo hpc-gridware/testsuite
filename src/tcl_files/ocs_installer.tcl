@@ -427,6 +427,52 @@ proc installer_save_config {{backup_dir ""}} {
    return $prg_exit_state
 }
 
+## @brief Get a backup whose auto users the qmaster does not delete right after loading it
+#
+# A backup stores the delete_time of an auto user as an absolute time, so in a backup older than
+# auto_user_delete_time it has expired. load_config.sh loads such users, and the qmaster deletes
+# them again at its next cleanup pass, which runs about once a minute: a backup taken after the
+# load may or may not contain them (CS-3226).
+#
+# If the backup holds an auto user with an expired delete_time, it is copied and the copy gets a
+# delete_time one day ahead for each such user. The backup itself is never changed, it may be a
+# reference tracked in git. A backup comparison does not see the difference, diff_backups.sh
+# leaves delete_time out.
+#
+# @param backup_dir the backup
+# @return the backup to load: backup_dir, or the copy, which the caller deletes; "" on error
+#
+proc installer_renew_auto_users {backup_dir} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   set hostname [installer_get_hostname]
+   set script "$ts_config(testsuite_root_dir)/scripts/renew_auto_users.sh"
+   set now [clock microseconds]
+   set delete_time [expr {$now + 86400 * 1000000}]
+
+   set users [start_remote_prog $hostname $CHECK_USER $script "-n $backup_dir $now $delete_time"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "$script failed on $backup_dir:\n$users"
+      return ""
+   }
+   if {[string trim $users] eq ""} {
+      return $backup_dir
+   }
+
+   set copy_dir [get_tmp_directory_name $hostname "renew_auto_users"]
+   copy_directory $backup_dir $copy_dir
+   set output [start_remote_prog $hostname $CHECK_USER $script "$copy_dir $now $delete_time"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "$script failed on $copy_dir:\n$output"
+      delete_directory $copy_dir
+      return ""
+   }
+   ts_log_fine "auto users with an expired delete_time in $backup_dir, loading $copy_dir with\
+                delete_time $delete_time for: [string trim $output]"
+   return $copy_dir
+}
+
 ## @brief load cluster configuration from backup
 #
 # @param backup_dir directory where the backup is stored, default is the path returned by installer_get_backup_dir.
@@ -463,8 +509,14 @@ proc installer_load_config {{backup_dir ""} {on_error "cont_if_exist"}} {
       set cs_version $version_array(detected_version)
       set backup_dir [installer_get_backup_dir $cs_version]
    }
+   # the expired delete_time of an auto user would get it deleted right after the load
+   set load_dir [installer_renew_auto_users $backup_dir]
+   if {$load_dir eq ""} {
+      return 1
+   }
+
    set log_file [get_tmp_file_name]
-   set arguments "$backup_dir $log_file -mode upgrade -log I"
+   set arguments "$load_dir $log_file -mode upgrade -log I"
 
    # continue only if an object already exists (default also for the upgrade)
    # all other errors will lead to a failure and an exit code != 0
@@ -475,6 +527,9 @@ proc installer_load_config {{backup_dir ""} {on_error "cont_if_exist"}} {
    set exit_state $prg_exit_state
    if {$exit_state != 0} {
       ts_log_severe "Load config script failed, see log file $log_file for details:\n$result"
+   }
+   if {$load_dir ne $backup_dir} {
+      delete_directory $load_dir
    }
 
    # the loaded configuration may differ from the installed one in what
