@@ -141,7 +141,9 @@ proc issue_3356_qevent_pids {} {
    set pids {}
    get_ps_info 0 $ts_config(master_host) psinfo
    for {set i 0} {$i < $psinfo(proc_count)} {incr i} {
-      if {[lindex $psinfo(command,$i) 0] == $issue_3356_qevent} {
+      # split first: a command line is no Tcl list, an unbalanced brace in another process's arguments
+      # would make lindex fail
+      if {[lindex [split [string trim $psinfo(command,$i)]] 0] == $issue_3356_qevent} {
          lappend pids $psinfo(pid,$i)
       }
    }
