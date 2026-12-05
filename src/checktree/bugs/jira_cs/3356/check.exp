@@ -24,7 +24,10 @@
 # A second qconf -kec reported "sent shutdown notification" again, although the event was dropped.
 #
 # Now qmaster removes an external event client which is shutting down and has no connection anymore
-# right away, and a second qconf -kec reports that the event client is already shutting down.
+# after a short grace period (at most 60 seconds), and a second qconf -kec reports that the event client
+# is already shutting down. The grace period gives the exit message of a normally exiting event client,
+# which may not be handled yet when the connection is already closed, the chance to arrive, so
+# no false error about a removal without connection or about an unknown event client is logged.
 
 # define global variable in this namespace
 global check_name
@@ -39,7 +42,8 @@ set check_version_range "9.1.9"
 
 set check_name           "issue_3356"
 set check_category       "BUG EVENTCLIENT TESTBIN VERIFIED"
-set check_description(0) "qconf -kec removes a killed event client at once and reports a second -kec as already shutting down"
+set check_description(0) "qconf -kec removes a killed event client soon, reports a second -kec as already shutting down\
+                          and logs no false error for a normally exiting event client"
 
 set check_needs          "init_core_system"
 
@@ -49,6 +53,7 @@ set check_cleanup_function issue_3356_cleanup
 set check_functions {}
 lappend check_functions "issue_3356_killed_qevent"
 lappend check_functions "issue_3356_kec_twice"
+lappend check_functions "issue_3356_normal_exit"
 
 # ---------------------------------------------------------------------------
 # setup / cleanup
@@ -240,10 +245,11 @@ proc issue_3356_signal {pid signal} {
 # checks
 # ---------------------------------------------------------------------------
 
-## @brief qconf -kec removes an event client whose process was killed within a few seconds
+## @brief qconf -kec removes an event client whose process was killed within a short time
 #
 # Without the fix the event client stays registered until its acknowledge timeout of at least
-# 600 seconds; the check allows 30 seconds.
+# 600 seconds. With the fix it is removed when the shutdown grace period has passed since the last
+# delivery to it, which is at most 60 seconds; the check allows 90 seconds.
 #
 # @return nothing
 proc issue_3356_killed_qevent {} {
@@ -268,9 +274,9 @@ proc issue_3356_killed_qevent {} {
    }
    ts_log_fine "qconf -kec $ec_id:\n$output"
 
-   if {![issue_3356_wait_gone $ec_id 30]} {
+   if {![issue_3356_wait_gone $ec_id 90]} {
       ts_log_severe "qevent (event client $ec_id) was killed and shut down with qconf -kec, but it is\
-                     still registered 30 seconds later"
+                     still registered 90 seconds later"
       return
    }
    ts_log_fine "the killed qevent (event client $ec_id) was removed after qconf -kec"
@@ -341,4 +347,88 @@ proc issue_3356_kec_twice {} {
    }
    set issue_3356_pids [lsearch -all -inline -not -exact $issue_3356_pids $pid]
    ts_log_fine "the resumed qevent (event client $ec_id) deregistered"
+}
+
+## @brief count the lines of the qmaster messages file which match a pattern
+#
+# @param pattern a string match pattern for one line
+# @return the number of matching lines, -1 when the messages file cannot be read (which is logged)
+proc issue_3356_count_messages {pattern} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   set messages_file [get_qmaster_messages_file]
+   get_file_content $ts_config(master_host) $CHECK_USER $messages_file messages
+   if {$messages(0) == 0} {
+      ts_log_severe "cannot read the messages file $messages_file of the master daemon"
+      return -1
+   }
+
+   set count 0
+   for {set i 1} {$i <= $messages(0)} {incr i} {
+      if {[string match "*$pattern*" $messages($i)]} {
+         incr count
+      }
+   }
+
+   return $count
+}
+
+## @brief a qevent which exits normally after qconf -kec leaves no error in the qmaster messages file
+#
+# qevent sends its exit message on its connection and closes the connection. qmaster may notice the
+# closed connection before the listener thread handles the exit message. Without the shutdown grace period
+# the event master removed the event client as one without connection and the listener thread then reported the
+# exit message for an unknown event client. The race depends on timing, so it is run several times.
+#
+# @return nothing
+proc issue_3356_normal_exit {} {
+   global issue_3356_pids
+
+   set runs 5
+   set false_errors 0
+   for {set run 1} {$run <= $runs} {incr run} {
+      set ec_id [issue_3356_start_qevent pid]
+      if {$ec_id == ""} {
+         return
+      }
+
+      set no_connection [translate_macro MSG_EVE_SHUTDOWNNOCONNECTION_SUSIS "*" $ec_id "*" "*" "*"]
+      set unknown [translate_macro MSG_EVE_UNKNOWNEVCLIENT_US $ec_id "remove"]
+      set no_connection_before [issue_3356_count_messages $no_connection]
+      set unknown_before [issue_3356_count_messages $unknown]
+      if {$no_connection_before < 0 || $unknown_before < 0} {
+         return
+      }
+
+      set output [start_sge_bin "qconf" "-kec $ec_id"]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "qconf -kec $ec_id failed (exit status $prg_exit_state):\n$output"
+         return
+      }
+      if {![issue_3356_wait_gone $ec_id 30]} {
+         ts_log_severe "qevent (event client $ec_id) was shut down with qconf -kec, but it is still registered\
+                        30 seconds later"
+         return
+      }
+      set issue_3356_pids [lsearch -all -inline -not -exact $issue_3356_pids $pid]
+
+      # both errors are logged within milliseconds of the removal, the messages file may be on NFS
+      after 3000
+      set no_connection_after [issue_3356_count_messages $no_connection]
+      set unknown_after [issue_3356_count_messages $unknown]
+      if {$no_connection_after < 0 || $unknown_after < 0} {
+         return
+      }
+      set new_errors [expr {$no_connection_after - $no_connection_before + $unknown_after - $unknown_before}]
+      ts_log_fine "run $run: qevent (event client $ec_id) exited after qconf -kec, $new_errors false errors"
+      if {$new_errors > 0} {
+         incr false_errors
+      }
+   }
+
+   if {$false_errors > 0} {
+      ts_log_severe "in $false_errors of $runs runs a qevent exiting normally after qconf -kec left an error about\
+                     a removal without connection or an unknown event client in the qmaster messages file"
+   }
 }
