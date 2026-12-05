@@ -137,6 +137,12 @@ lappend generic_module_tests {test_gdi_act_qmaster "9.2.0" 0 ""}
 lappend generic_module_tests {test_common_procfs "9.1.9" 0 ""}
 # CS-3340: an exception in the client context of a procedure is reported, the client does not abort
 lappend generic_module_tests {test_procedure_client_net "9.2.0" 0 ""}
+# CS-3341: three commlib lock paths (error list setup, log list flush, cancelled condition wait)
+lappend generic_module_tests {test_comm_lock_paths "9.2.0" 0 ""}
+# CS-3347: a new commlib connection that cannot be added to the connection list is closed
+lappend generic_module_tests {test_comm_open_connection "9.1.9" 0 ""}
+# CS-3347: the endpoint list keeps list and hash consistent
+lappend generic_module_tests {test_comm_endpoint_list "9.1.9" 0 ""}
 
 # the levels of binaries which the version of the cluster does not have are left out
 # when the check tree is read, see ocs_module_test_set_version_ranges
@@ -173,6 +179,9 @@ set check_description(24) "test_comm_compare_hosts"
 set check_description(25) "test_gdi_act_qmaster"
 set check_description(26) "test_common_procfs"
 set check_description(27) "test_procedure_client_net"
+set check_description(28) "test_comm_lock_paths"
+set check_description(29) "test_comm_open_connection"
+set check_description(30) "test_comm_endpoint_list"
 
 set check_functions {}
 lappend check_functions "generic_module_tests_run"
