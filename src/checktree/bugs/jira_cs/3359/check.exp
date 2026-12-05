@@ -1,0 +1,258 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3359: sge_qmaster accepted the exit message of an event client from any process of the user who
+# registered it. A late exit message of an event client that was already gone terminated a new event
+# client that got the same id, and any process of the user could terminate the event client of another
+# process by guessing its id. sge_qmaster now also compares the commlib endpoint (host, component name
+# and component id) of the sender with the endpoint that registered the event client.
+# The test client test_qmaster_foreign_requests registers an event client as CHECK_USER; a second
+# instance, also run as CHECK_USER, sends the exit message from another endpoint.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range "9.2.0"
+
+set check_name           "issue_3359"
+set check_category       "BUG EVENTCLIENT SECURITY TESTBIN VERIFIED"
+set check_description(0) "sge_qmaster rejects the exit message of an event client sent from another\
+                          endpoint than the one that registered the event client (CS-3359)"
+
+set check_needs          "init_core_system"
+set check_root_access_needs "no"
+
+set check_setup_function issue_3359_setup
+set check_cleanup_function issue_3359_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3359_exit_from_other_endpoint"
+lappend check_functions "issue_3359_exit_from_own_endpoint"
+
+# ---------------------------------------------------------------------------
+
+## @brief Checks that the test client is installed
+#
+# @return 0 on success, 99 if the test client is not installed
+proc issue_3359_setup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER issue_3359_host issue_3359_client
+
+   set issue_3359_host $ts_config(master_host)
+   set issue_3359_client [get_test_path "test_qmaster_foreign_requests" $issue_3359_host]
+   if {![is_remote_file $issue_3359_host $CHECK_USER $issue_3359_client]} {
+      ts_log_config "test binary $issue_3359_client is not installed"
+      return 99
+   }
+
+   return 0
+}
+
+## @brief Forgets the global variables of the check
+#
+# @return nothing
+proc issue_3359_cleanup {} {
+   global issue_3359_host issue_3359_client
+
+   unset -nocomplain issue_3359_host issue_3359_client
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief Registers an event client as CHECK_USER
+#
+# Starts the test client in register mode; it stays registered for the given time and then sends its
+# own exit message.
+#
+# @param seconds how long the event client stays registered
+# @param id_var  name of the variable which receives the id of the event client
+# @return the spawn id list of the test client, empty if the event client was not registered
+proc issue_3359_start_event_client {seconds id_var} {
+   global CHECK_USER issue_3359_host issue_3359_client
+   upvar $id_var id
+
+   set id 0
+   set sid [open_remote_spawn_process $issue_3359_host $CHECK_USER $issue_3359_client "register $seconds 5"]
+   if {[llength $sid] < 2} {
+      ts_log_severe "cannot start $issue_3359_client on host $issue_3359_host"
+      return {}
+   }
+   set line [issue_3359_wait_for_line $sid "EVENT_CLIENT_ID *" 60]
+   if {$line == ""} {
+      ts_log_severe "the test client did not register an event client"
+      close_spawn_process $sid
+      return {}
+   }
+   set id [lindex $line 1]
+   ts_log_fine "event client $id of user $CHECK_USER is registered"
+
+   return $sid
+}
+
+## @brief Waits for an output line of a test client started in the background
+#
+# @param sid     the spawn id list of the test client
+# @param pattern a string match pattern for the line
+# @param seconds how long to wait
+# @return the first matching line, empty on timeout or when the test client exited
+proc issue_3359_wait_for_line {sid pattern seconds} {
+   set sp_id [lindex $sid 1]
+   set end_time [expr {[timestamp] + $seconds}]
+   while {[timestamp] < $end_time} {
+      set timeout 5
+      expect {
+         -i $sp_id full_buffer {
+            ts_log_severe "expect full_buffer error while reading from the test client"
+            return ""
+         }
+         -i $sp_id timeout {
+         }
+         -i $sp_id eof {
+            ts_log_fine "the test client exited"
+            return ""
+         }
+         -i $sp_id -- "*\n" {
+            foreach line [split $expect_out(0,string) "\n"] {
+               set line [string trim $line]
+               if {$line != ""} {
+                  ts_log_finer "test client: $line"
+                  if {[string match $pattern $line]} {
+                     return $line
+                  }
+               }
+            }
+         }
+      }
+   }
+   return ""
+}
+
+## @brief Waits for the test client started in the background to finish
+#
+# The test client prints "register done, rc=<rc>" after it sent its own exit message; the remote spawn session
+# itself stays open, so its end cannot be waited for.
+#
+# @param sid     the spawn id list of the test client
+# @param seconds how long to wait
+# @return 1 if the test client finished with rc=0, 0 on timeout or another rc
+proc issue_3359_wait_for_exit {sid seconds} {
+   set line [issue_3359_wait_for_line $sid "register done, rc=*" $seconds]
+   if {$line == ""} {
+      return 0
+   }
+   if {$line != "register done, rc=0"} {
+      ts_log_fine "the test client finished with \"$line\""
+      return 0
+   }
+   return 1
+}
+
+## @brief Checks whether an event client is registered
+#
+# @param id the id of the event client
+# @return 1 if qconf -secl lists the event client, 0 otherwise
+proc issue_3359_event_client_exists {id} {
+   global issue_3359_host
+
+   set output [start_sge_bin "qconf" "-secl" $issue_3359_host]
+   foreach line [split $output "\n"] {
+      if {[lindex $line 0] == $id} {
+         return 1
+      }
+   }
+   return 0
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief The exit message of the same user, sent from another endpoint, leaves the event client in place
+#
+# @return nothing
+proc issue_3359_exit_from_other_endpoint {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER issue_3359_host
+
+   set sid [issue_3359_start_event_client 40 id]
+   if {$sid == {}} {
+      return
+   }
+
+   init_logfile_wait $ts_config(master_host) [get_qmaster_messages_file]
+   set output [start_test_bin "test_qmaster_foreign_requests" "exit $id" $issue_3359_host $CHECK_USER]
+   if {$prg_exit_state != 0 || ![string match "*done, rc=0*" $output]} {
+      ts_log_severe "test_qmaster_foreign_requests exit $id failed as user $CHECK_USER\
+                     (exit state $prg_exit_state):\n$output"
+      close_logfile_wait
+   } else {
+      set pattern [translate_macro MSG_EVE_WRONGEXITSENDER_USSUSSU $id "*" "*" "*" "*" "*" "*"]
+      logfile_wait $pattern 60 1 0
+      if {$logfile_wait_error != 0} {
+         ts_log_severe "sge_qmaster did not log the rejected exit message of event client $id sent from\
+                        another endpoint"
+      }
+      # a terminated event client is removed within a few seconds
+      sleep_for_seconds 10 "giving sge_qmaster time to remove a terminated event client"
+      if {![issue_3359_event_client_exists $id]} {
+         ts_log_severe "event client $id of user $CHECK_USER was removed by an exit message sent from\
+                        another endpoint"
+      }
+   }
+
+   # the client sends its own exit message at the end, so that no event client is left behind
+   if {![issue_3359_wait_for_exit $sid 90]} {
+      ts_log_severe "the test client registering event client $id did not finish with rc=0"
+   }
+   close_spawn_process $sid
+}
+
+## @brief The exit message of the event client itself still removes it
+#
+# @return nothing
+proc issue_3359_exit_from_own_endpoint {} {
+   set sid [issue_3359_start_event_client 10 id]
+   if {$sid == {}} {
+      return
+   }
+
+   if {![issue_3359_wait_for_exit $sid 60]} {
+      ts_log_severe "the test client registering event client $id did not finish with rc=0"
+   } else {
+      # the event client is set to terminated by its exit message and removed within a few seconds
+      set end_time [expr {[timestamp] + 30}]
+      while {[issue_3359_event_client_exists $id] && [timestamp] < $end_time} {
+         after 1000
+      }
+      if {[issue_3359_event_client_exists $id]} {
+         ts_log_severe "event client $id is still registered 30 seconds after its own exit message"
+      }
+   }
+
+   close_spawn_process $sid
+}
