@@ -8224,7 +8224,6 @@ set do_one_test_list  {}
 # checks a second time -- including the ones deliberately left out of the run
 # because they are JENKINS_DISABLED or not VERIFIED. See CS-2520.
 set CHECK_NO_DESCEND  0
-set do_dump_test_list 0
 set do_category       0
 set do_nomain         0
 set do_prog_start     0
@@ -9098,12 +9097,6 @@ for {set i 0} {$i < $argc} {incr i} {
       continue
    }
 
-   if { ( [string compare [lindex $argv $i] "--dump_test_list"] == 0 ) || ([string compare [lindex $argv $i] "dump_test_list"] == 0 ) } {
-      set do_dump_test_list 1
-      puts " ---> dumping test list <--- "
-      continue
-   }
-
    if {[string compare [lindex $argv $i] "--check_all"] == 0 ||
        [string compare [lindex $argv $i] "check_all"] == 0} {
       set do_one_test 1
@@ -9475,84 +9468,6 @@ if {$do_compile || $do_compile_binaries} {
       }
       wait_for_enter
    }
-}
-
-if {$do_dump_test_list} {
-   foreach level_name [list "short" "medium" "long" "day" "week"] {
-
-      set test_group "Tests[string toupper $level_name 0 0]"
-      set test_list_file [open "jenkins_generate_${level_name}.groovy" w+]
-      puts $test_list_file "folder('GCS-CI-CD/$test_group') {"
-      puts $test_list_file "   displayName('$test_group')"
-      puts $test_list_file "   description('Tests in level $level_name of GCS-CI-CD environemnt')"
-      puts $test_list_file "}"
-      foreach key [array names ts_checktree] {\
-         # identify the node_id
-         if {[regexp "(.*),dir_name" $key match node_id] == 0} {
-            continue
-         }
-         # does the path start with a slash
-         if {[string match "/*" $ts_checktree(${node_id},dir_name)] == 0} {
-            puts "skipped $ts_checktree(${node_id},dir_name) because it is no absolute path"
-            continue
-         }
-         if {[info exists ts_checktree(${node_id},check_functions)] && $ts_checktree(${node_id},check_functions) == ""} {
-            puts "skipped $ts_checktree(${node_id},dir_name) because it has no check functions"
-            continue
-         }
-         if {[info exists ts_checktree(${node_id},children)] && $ts_checktree(${node_id},children) != ""} {
-            puts "skipped $ts_checktree(${node_id},dir_name) because it has children"
-            continue
-         }
-         if {[info exists ts_checktree(${node_id},check_category)] == 0} {
-            puts "skipped $ts_checktree(${node_id},dir_name) because it has no category variable"
-            continue
-         }
-         if {[string first "JENKINS_DISABLED" $ts_checktree(${node_id},check_category)] > 0} {
-            puts "skipped $ts_checktree(${node_id},dir_name) because it is in JENKINS_DISABLED category"
-            continue
-         }
-         if {[string first "VERIFIED" $ts_checktree(${node_id},check_category)] == -1} {
-            puts "skipped $ts_checktree(${node_id},dir_name) because it is not in VERIFIED category"
-            continue
-         }
-
-         # make one jenkins test for eeach supportet level of the test
-         foreach level [split [checktree_get_check_levels_by_path $ts_checktree(${node_id},dir_name)] " "] {
-            if {$level_name == "short" && $level >= 100} {
-               continue
-            } elseif {$level_name == "medium" && ($level < 100 || $level >= 200)} {
-               continue
-            } elseif {$level_name == "long" && ($level < 200 || $level >= 300)} {
-               continue
-            } elseif {$level_name == "day" && ($level < 300 || $level >= 400)} {
-               continue
-            } elseif {$level_name == "week" && ($level < 400 || $level >= 500)} {
-               continue
-            }
-
-            set test_name_token [split $ts_checktree(${node_id},dir_name) "/"]
-            set test_name "[lindex $test_name_token end]_$level"
-
-            puts $test_list_file "job('GCS-CI-CD/${test_group}/${test_name}') {"
-            puts $test_list_file "   lockableResources {"
-            puts $test_list_file "      label('gcs-ci-cd-cluster')"
-            puts $test_list_file "      resourcesVariable('CLUSTER')"
-            puts $test_list_file "      resourceNumber(1)"
-            puts $test_list_file "   }"
-            puts $test_list_file "   wrappers {"
-            puts $test_list_file "      sshAgent('tstusr-rsa-key')"
-            puts $test_list_file "   }"
-            puts $test_list_file "   steps {"
-            puts $test_list_file "      shell('ssh tstusr@h007 /tools/CS/bin/gcs-ci-cd \${CLUSTER} check $ts_checktree(${node_id},dir_name) $level')"
-            puts $test_list_file "   }"
-            puts $test_list_file "}"
-            puts $test_list_file "queue('GCS-CI-CD/${test_group}/${test_name}')"
-         }
-      }
-      close $test_list_file
-   }
-   testsuite_shutdown 0
 }
 
 if {$do_one_test} {

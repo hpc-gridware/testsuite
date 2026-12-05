@@ -30,20 +30,6 @@ pipeline {
                 }
             }
         }
-        stage('gcs-ci-cd 0 dump') {
-            steps {
-                lock(resource: '0') {
-                    sshagent(credentials : ['tstusr-rsa-key']) {
-                        sh 'ssh tstusr@h007 /tools/CS/bin/gcs-ci-cd 0 dump'
-                    }
-                    sh 'cp /home/tstusr/CS/gcs-ci-cd-0/testsuite/src/jenkins_generate_day.groovy /var/lib/jenkins/workspace/GCS-CI-CD/TriggerTestsDay/jenkins_generate_day.groovy'
-                    sh 'cp /home/tstusr/CS/gcs-ci-cd-0/testsuite/src/jenkins_generate_long.groovy /var/lib/jenkins/workspace/GCS-CI-CD/TriggerTestsLong/jenkins_generate_long.groovy'
-                    sh 'cp /home/tstusr/CS/gcs-ci-cd-0/testsuite/src/jenkins_generate_medium.groovy /var/lib/jenkins/workspace/GCS-CI-CD/TriggerTestsMedium/jenkins_generate_medium.groovy'
-                    sh 'cp /home/tstusr/CS/gcs-ci-cd-0/testsuite/src/jenkins_generate_short.groovy /var/lib/jenkins/workspace/GCS-CI-CD/TriggerTestsShort/jenkins_generate_short.groovy'
-                    sh 'cp /home/tstusr/CS/gcs-ci-cd-0/testsuite/src/jenkins_generate_week.groovy /var/lib/jenkins/workspace/GCS-CI-CD/TriggerTestsWeek/jenkins_generate_week.groovy'
-                }
-            }
-        }
         stage('gcs-ci-cd 0 build') {
             steps {
                 lock(resource: '0') {
