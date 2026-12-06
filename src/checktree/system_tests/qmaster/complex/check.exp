@@ -432,7 +432,7 @@ proc complex_run_job {scenario variable value submittable pending { runnable "0"
       # submit errors are handled in submit_job, but don't continue, if submission failed
       if {$job_id > 0} {
          # job should start within some seconds - wait 10 seconds
-         set ret [wait_for_jobstart $job_id "Sleeper" 10 0 1]
+         set ret [wait_for_jobstart $job_id "Sleeper" 10 0 1 [expr {$pending ? 3 : -1}]]
          # test case: job should not be scheduled
          if {$pending} {
             if {$ret == 0} {

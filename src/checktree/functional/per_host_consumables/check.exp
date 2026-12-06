@@ -318,7 +318,7 @@ proc per_host_consumable_int_sequential {} {
       set last_job_id [submit_job "$job_opts $job_args"]
    }
    # expect last one to stay pending
-   if {[wait_for_jobstart $last_job_id "" 10 0 0] == 0} {
+   if {[wait_for_jobstart $last_job_id "" 10 0 0 3] == 0} {
       ts_log_severe "job $last_job_id shouldn't be running"
    }
    # expect 4 to be running in total
@@ -350,7 +350,7 @@ proc per_host_consumable_rsmap_sequential {} {
       set last_job_id [submit_job "$job_opts $job_args"]
    }
    # expect last one to stay pending
-   if {[wait_for_jobstart $last_job_id "" 10 0 0] == 0} {
+   if {[wait_for_jobstart $last_job_id "" 10 0 0 3] == 0} {
       ts_log_severe "job $last_job_id shouldn't be running"
    }
    # expect 2 to be running in total

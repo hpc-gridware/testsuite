@@ -191,7 +191,7 @@ proc ge_3306_do_test {params_var job_ids_var} {
    mod_attr exechost complex_values "$params(variable)=$params(value_change)" $params(host)
 
    # check if the job is running
-   if {[wait_for_jobstart $job_id "" 20 0] == 0} {
+   if {[wait_for_jobstart $job_id "" 20 0 0 [expr {$params(job_running) ? -1 : 3}]] == 0} {
       # job is running
       lappend job_ids $job_id
       # if it shouldn't be running: error

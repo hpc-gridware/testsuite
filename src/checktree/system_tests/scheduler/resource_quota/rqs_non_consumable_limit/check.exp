@@ -254,7 +254,7 @@ proc rqs_nc_run_pair {label extra} {
    # A job asking for more than the limit must not run. Here the timeout is the
    # expected outcome, so do_errorcheck is off and the wait is short; do_tsm asks
    # for one more scheduler run first so a short wait is still conclusive.
-   set above_started [expr {[wait_for_jobstart $job_above "rqsnc_$above" 5 0 1] == 0}]
+   set above_started [expr {[wait_for_jobstart $job_above "rqsnc_$above" 5 0 1 3] == 0}]
 
    ts_log_fine "$label: limit rqsnc=$rqs_nc_limit - request $below started=$below_started,\
                 request $above started=$above_started"

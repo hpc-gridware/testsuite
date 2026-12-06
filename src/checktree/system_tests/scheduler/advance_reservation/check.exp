@@ -252,7 +252,7 @@ proc scheduler_ar_unlimited_runtime_job {} {
 
    set job_id [submit_job "-pe mytestpe 2 $job_args"]
    trigger_scheduling
-   set job_state [wait_for_jobstart $job_id "leeper" 20 0]
+   set job_state [wait_for_jobstart $job_id "leeper" 20 0 0 3]
    if {$job_state != -1} {
       ts_log_severe "parallel job was scheduled into a full cluster"
    }
@@ -449,7 +449,7 @@ proc scheduler_pending_ar_jobs {} {
    set job_id [submit_job "$job_args"]
    if {$job_id > 0} {
       trigger_scheduling
-      set job_state [wait_for_jobstart $job_id "leeper" 10 0]
+      set job_state [wait_for_jobstart $job_id "leeper" 10 0 0 3]
       if {$job_state == 0} {
          ts_log_severe "sequential job was wrongly scheduled"
          return
@@ -481,7 +481,7 @@ proc scheduler_pending_ar_jobs {} {
    set job_id [submit_job "$job_args"]
    if {$job_id > 0} {
       trigger_scheduling
-      set job_state [wait_for_jobstart $job_id "leeper" 10 0]
+      set job_state [wait_for_jobstart $job_id "leeper" 10 0 0 3]
       if {$job_state == 0} {
          ts_log_severe "parallel job was wrongly scheduled"
          return

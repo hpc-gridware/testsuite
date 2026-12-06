@@ -231,7 +231,7 @@ proc do_exclusive_usage_test { first_is_exclusive {pe_name ""} {rqs_test 0} {hos
    if {$ret == 0} {
       # a exclusive job should now not started
       set job_id [submit_job "$job_request -l ${shortcut}=true $job_script" 1 60 "" $user]
-      if {[wait_for_jobstart $job_id "sleep" 5 0] == 0} {
+      if {[wait_for_jobstart $job_id "sleep" 5 0 0 3] == 0} {
          # job has to run, error was generated in wait_for_jobstart
          ts_log_severe "exclusive job $job_id was started even consumable is already in use"
 
@@ -259,7 +259,7 @@ proc do_exclusive_usage_test { first_is_exclusive {pe_name ""} {rqs_test 0} {hos
       # b) stay pending if first job was exclusive
       set job_id [submit_job "$job_request -l ${shortcut}=false $job_script" 1 60 "" $user]
       if {$first_is_exclusive == 1} {
-         if {[wait_for_jobstart $job_id "sleep" 5 0] == 0} {
+         if {[wait_for_jobstart $job_id "sleep" 5 0 0 3] == 0} {
             # job has to run, error was generated in wait_for_jobstart
             ts_log_severe "non-exclusive job was started even consumable is already in use by exclusive job"
             set ret 1
@@ -283,7 +283,7 @@ proc do_exclusive_usage_test { first_is_exclusive {pe_name ""} {rqs_test 0} {hos
       # now do the same with the default request of false
       set job_id [submit_job "$job_request $job_script" 1 60 "" $user]
       if {$first_is_exclusive == 1} {
-         if {[wait_for_jobstart $job_id "sleep" 5 0] == 0} {
+         if {[wait_for_jobstart $job_id "sleep" 5 0 0 3] == 0} {
             # job has to run, error was generated in wait_for_jobstart
             ts_log_severe "non-exclusive job (by default request) was started even consumable is already in use by exclusive job"
             set ret 1
@@ -466,7 +466,7 @@ proc do_AR_exclusive_usage_test {first_is_exclusive {pe_name ""} {host_exclusive
 
       # a exclusive job should now not started
       set job_id [submit_job "$job_request -l ${shortcut}=true $job_script"]
-      if {[wait_for_jobstart $job_id "sleep" 5 0] == 0} {
+      if {[wait_for_jobstart $job_id "sleep" 5 0 0 3] == 0} {
          # job has to run, error was generated in wait_for_jobstart
          ts_log_severe "exclusive job was started even consumable is already in use"
          set ret 1
@@ -495,7 +495,7 @@ proc do_AR_exclusive_usage_test {first_is_exclusive {pe_name ""} {host_exclusive
       # b) stay pending if first job was exclusive
       set job_id [submit_job "$job_request -l ${shortcut}=false $job_script"]
       if {$first_is_exclusive == 1} {
-         if {[wait_for_jobstart $job_id "sleep" 5 0] == 0} {
+         if {[wait_for_jobstart $job_id "sleep" 5 0 0 3] == 0} {
             # job has to run, error was generated in wait_for_jobstart
             ts_log_severe "non-exclusive job was started even consumable is already in use by exclusive job"
             set ret 1
@@ -527,7 +527,7 @@ proc do_AR_exclusive_usage_test {first_is_exclusive {pe_name ""} {host_exclusive
 
       set job_id [submit_job "$job_request $job_script"]
       if {$first_is_exclusive == 1} {
-         if {[wait_for_jobstart $job_id "sleep" 5 0] == 0} {
+         if {[wait_for_jobstart $job_id "sleep" 5 0 0 3] == 0} {
             # job has to run, error was generated in wait_for_jobstart
             ts_log_severe "non-exclusive job (by default request) was started even consumable is already in use by exclusive job"
             set ret 1
@@ -585,7 +585,7 @@ proc exclusive_job_consumables {} {
       if {[wait_for_jobstart $job_id1 "sleep" 5 0] == 0} {
          # OK, but a second pe job should be stay pending
          set job_id2 [submit_job "-pe $pe 2 -l jexcl=true -b y /bin/sleep 10000"]
-         if {[wait_for_jobstart $job_id2 "sleep" 5 0] == 0} {
+         if {[wait_for_jobstart $job_id2 "sleep" 5 0 0 3] == 0} {
             ts_log_severe "$pe pe does not enforce excl use"
             set ret 1
          }

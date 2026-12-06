@@ -221,9 +221,10 @@ proc per_job_consumables_run_test {scenario max_jobs_running slots_per_job {add_
    # buy nothing: waiting longer for something that must not happen only costs
    # time. Measured on a runner - the test has 30 such windows, and scaling them
    # took it from 579 s to 1474 s, the whole difference. See ts_no_timeout_scaling.
+   # qalter -w p ends the window after 3 s once the job is known not to fit.
    set job_id [submit_job "$add_job_args $job_args"]
    ts_no_timeout_scaling {
-      set started [wait_for_jobstart $job_id "sleep" 15 0 1]
+      set started [wait_for_jobstart $job_id "sleep" 15 0 1 3]
    }
    if {$started == 0} {
       ts_log_severe "job consumable not enforced for $scenario"
@@ -276,7 +277,7 @@ proc per_job_consumables_run_test_ar {scenario max_jobs_running slots_per_job {a
    # An observation window, not a timeout - see per_job_consumables_run_test().
    set job_id [submit_job "$add_job_args $job_args"]
    ts_no_timeout_scaling {
-      set started [wait_for_jobstart $job_id "sleep" 15 0 1]
+      set started [wait_for_jobstart $job_id "sleep" 15 0 1 3]
    }
    if {$started == 0} {
       ts_log_severe "job consumable not enforced for non-ar jobs in $scenario"
@@ -298,7 +299,7 @@ proc per_job_consumables_run_test_ar {scenario max_jobs_running slots_per_job {a
    # An observation window, not a timeout - see per_job_consumables_run_test().
    set job_id [submit_job "$add_job_args $job_args"]
    ts_no_timeout_scaling {
-      set started [wait_for_jobstart $job_id "sleep" 15 0 1]
+      set started [wait_for_jobstart $job_id "sleep" 15 0 1 3]
    }
    if {$started == 0} {
       ts_log_severe "job consumable not enforced inside ar for $scenario"
