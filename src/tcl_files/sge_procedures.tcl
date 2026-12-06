@@ -7171,8 +7171,11 @@ proc get_job_state {jobid {not_all_equal 0} {taskid task_id}} {
 # wait goes on as without the option. qalter -w p triggers no scheduling run,
 # so it fits checks that schedule on demand. Use it only where the job is
 # kept from running by something qalter -w p sees (access lists, resources,
-# capacities, PEs, RQS, ARs), not by a scheduler policy alone (job order,
-# maxujobs, share tree, reservation).
+# capacities, PEs, RQS), not by a scheduler policy alone (job order,
+# maxujobs, share tree, reservation). Advance reservations are seen only in
+# part (CS-3386): a sequential job kept out by slots an AR reserves, a job in
+# an AR that has not started yet and a job in an AR in error state all get
+# "found suitable queue(s)", so for them the option only costs a qalter call.
 #
 # Example:
 #    foreach elem $jobs {
