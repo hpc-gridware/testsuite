@@ -46,7 +46,7 @@ global check_root_access_needs
 set check_root_access_needs "yes"
 
 set check_name            "module_test_generic"
-set check_category        "MODULE TESTBIN VERIFIED COMMLIB"
+set check_category        "MODULE TESTBIN VERIFIED"
 # start_test_bin runs the binary from the INSTALLED $SGE_ROOT/testbin and fails
 # with "cannot find test binary" if the product is not installed -- so even the
 # tests that need no running cluster need init_core_system. This used to be ""
@@ -73,10 +73,11 @@ set check_needs           "init_core_system"
 #
 # The index IS the level, so entries must never be reordered or deleted -- that
 # would silently repoint every level below. To retire a binary, keep its slot
-# and let the run function skip it. The one exception so far: on 2026-11-04 the
-# The list library, uti and sgeobj binaries moved into module_test_tom, module_test_uti and
+# and let the run function skip it. The exceptions so far: on 2026-11-04 the
+# list library, uti and sgeobj binaries moved into module_test_tom, module_test_uti and
 # module_test_sgeobj and this list was renumbered compactly, as only levels 0-99
-# run (CS-2996).
+# run (CS-2996); on 2026-12-06 the commlib binaries moved into module_test_commlib
+# and the list was renumbered again (CS-3262).
 #
 # Version gating is expressed with check_version_range(N), set from the list by
 # ocs_module_test_set_version_ranges: every level exists in the list, which keeps
@@ -86,8 +87,9 @@ set check_needs           "init_core_system"
 # skips the binary with ts_log_info when the cluster lacks the gcs feature.
 #
 # Binaries that need a running cluster do NOT belong here -- check_needs is "".
-# They live in module_test_cluster. The binaries of libs/cull (9.1) or libs/tom (9.2), libs/uti and
-# libs/sgeobj live in module_test_tom, module_test_uti and module_test_sgeobj.
+# They live in module_test_cluster. The binaries of libs/cull (9.1) or libs/tom (9.2), libs/uti,
+# libs/sgeobj and libs/comm live in module_test_tom, module_test_uti, module_test_sgeobj and
+# module_test_commlib.
 # ---------------------------------------------------------------------------
 
 # {binary min_version needs_gcs max_version}
@@ -97,8 +99,6 @@ set check_needs           "init_core_system"
 global generic_module_tests
 set generic_module_tests {}
 lappend generic_module_tests {test_qmaster_timed_event "" 0 ""}
-lappend generic_module_tests {test_commlib_issue "" 0 ""}
-lappend generic_module_tests {test_comm_xml_parse "9.1.4" 0 ""}
 lappend generic_module_tests {test_common_category "" 0 ""}
 lappend generic_module_tests {test_qmaster_calendar "" 0 ""}
 lappend generic_module_tests {test_sched_resource_utilization "" 0 ""}
@@ -129,20 +129,12 @@ lappend generic_module_tests {test_mir_priority_events "9.2.0" 0 ""}
 lappend generic_module_tests {test_sched_ticket_orders "9.2.0" 0 ""}
 # CS-913: the event master leaves the job urgency and the task tickets out of the modify events
 lappend generic_module_tests {test_evm_event_payload "9.2.0" 0 ""}
-# CS-3287: the long host name compare of the commlib ignored the last character of a name
-lappend generic_module_tests {test_comm_compare_hosts "9.0.14 9.1.9" 0 ""}
 # CS-3327: reading and writing the act_qmaster file
 lappend generic_module_tests {test_gdi_act_qmaster "9.2.0" 0 ""}
 # CS-3205: the data collector skipped processes whose command name contains whitespace
 lappend generic_module_tests {test_common_procfs "9.1.9" 0 ""}
 # CS-3340: an exception in the client context of a procedure is reported, the client does not abort
 lappend generic_module_tests {test_procedure_client_net "9.2.0" 0 ""}
-# CS-3341: three commlib lock paths (error list setup, log list flush, cancelled condition wait)
-lappend generic_module_tests {test_comm_lock_paths "9.2.0" 0 ""}
-# CS-3347: a new commlib connection that cannot be added to the connection list is closed
-lappend generic_module_tests {test_comm_open_connection "9.1.9" 0 ""}
-# CS-3347: the endpoint list keeps list and hash consistent
-lappend generic_module_tests {test_comm_endpoint_list "9.1.9" 0 ""}
 # CS-3368: the phase timing of job submissions
 lappend generic_module_tests {test_qmaster_job_add_timing "9.2.0" 0 ""}
 
@@ -154,37 +146,31 @@ ocs_module_test_set_version_ranges $generic_module_tests
 # entry of generic_module_tests in the same order: tools that list the supported
 # levels (gcs-testscan) read these lines without running the Tcl
 set check_description(0) "test_qmaster_timed_event"
-set check_description(1) "test_commlib_issue"
-set check_description(2) "test_comm_xml_parse"
-set check_description(3) "test_common_category"
-set check_description(4) "test_qmaster_calendar"
-set check_description(5) "test_sched_resource_utilization"
-set check_description(6) "test_sched_load_formula"
-set check_description(7) "test_procedure_qquota_json"
-set check_description(8) "test_procedure_qquota_plain"
-set check_description(9) "test_procedure_qrstat_json"
-set check_description(10) "test_procedure_qstat_summary"
-set check_description(11) "test_qmaster_rusage"
-set check_description(12) "test_sched_request_amount"
-set check_description(13) "test_procedure_qconf_missing_argument"
-set check_description(14) "test_spool_classic_job"
-set check_description(15) "test_qmaster_utility"
-set check_description(16) "test_gdi_task_pack"
-set check_description(17) "test_sched_default_request"
-set check_description(18) "test_execd_load_sensor"
-set check_description(19) "test_sched_complex_schedd"
-set check_description(20) "test_spool_flatfile_fields"
-set check_description(21) "test_mir_priority_events"
-set check_description(22) "test_sched_ticket_orders"
-set check_description(23) "test_evm_event_payload"
-set check_description(24) "test_comm_compare_hosts"
-set check_description(25) "test_gdi_act_qmaster"
-set check_description(26) "test_common_procfs"
-set check_description(27) "test_procedure_client_net"
-set check_description(28) "test_comm_lock_paths"
-set check_description(29) "test_comm_open_connection"
-set check_description(30) "test_comm_endpoint_list"
-set check_description(31) "test_qmaster_job_add_timing"
+set check_description(1) "test_common_category"
+set check_description(2) "test_qmaster_calendar"
+set check_description(3) "test_sched_resource_utilization"
+set check_description(4) "test_sched_load_formula"
+set check_description(5) "test_procedure_qquota_json"
+set check_description(6) "test_procedure_qquota_plain"
+set check_description(7) "test_procedure_qrstat_json"
+set check_description(8) "test_procedure_qstat_summary"
+set check_description(9) "test_qmaster_rusage"
+set check_description(10) "test_sched_request_amount"
+set check_description(11) "test_procedure_qconf_missing_argument"
+set check_description(12) "test_spool_classic_job"
+set check_description(13) "test_qmaster_utility"
+set check_description(14) "test_gdi_task_pack"
+set check_description(15) "test_sched_default_request"
+set check_description(16) "test_execd_load_sensor"
+set check_description(17) "test_sched_complex_schedd"
+set check_description(18) "test_spool_flatfile_fields"
+set check_description(19) "test_mir_priority_events"
+set check_description(20) "test_sched_ticket_orders"
+set check_description(21) "test_evm_event_payload"
+set check_description(22) "test_gdi_act_qmaster"
+set check_description(23) "test_common_procfs"
+set check_description(24) "test_procedure_client_net"
+set check_description(25) "test_qmaster_job_add_timing"
 
 set check_functions {}
 lappend check_functions "generic_module_tests_run"

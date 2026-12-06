@@ -1,0 +1,114 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# define global variable in this namespace
+
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+
+set check_root_access_needs "yes"
+
+set check_name            "module_test_commlib"
+set check_category        "MODULE TESTBIN COMMLIB VERIFIED"
+# start_test_bin runs the binary from the INSTALLED $SGE_ROOT/testbin, so the
+# product has to be installed (see module_test_generic)
+set check_needs           "init_core_system"
+
+# ---------------------------------------------------------------------------
+# The module tests of libs/comm that need no running cluster, one level per
+# binary, laid out like module_test_generic (see there): the level is the index
+# into the list, in the short band 0-99, entries are appended and never
+# reordered or deleted. Version gating is done by check_version_range(N), see
+# ocs_module_test_set_version_ranges, feature gating by the run function.
+#
+# Levels 0-5 are the commlib binaries that ran in module_test_generic until
+# 2026-12-06, in their old relative order and with their version fields; they
+# moved here with CS-3262 and module_test_generic was renumbered.
+#
+# The fifth field holds the fixed arguments of a binary; @HOST@ stands for the
+# host it runs on (see ocs_module_test_run_level).
+# ---------------------------------------------------------------------------
+
+# {binary min_version needs_gcs max_version args}
+# check.exp is sourced from inside a proc, so the list has to be declared global
+# here, at file scope
+global commlib_module_tests
+set commlib_module_tests {}
+lappend commlib_module_tests {test_commlib_issue "" 0 ""}
+lappend commlib_module_tests {test_comm_xml_parse "9.1.4" 0 ""}
+# CS-3287: the long host name compare of the commlib ignored the last character of a name
+lappend commlib_module_tests {test_comm_compare_hosts "9.0.14 9.1.9" 0 ""}
+# CS-3341: three commlib lock paths (error list setup, log list flush, cancelled condition wait)
+lappend commlib_module_tests {test_comm_lock_paths "9.2.0" 0 ""}
+# CS-3347: a new commlib connection that cannot be added to the connection list is closed
+lappend commlib_module_tests {test_comm_open_connection "9.1.9" 0 ""}
+# CS-3347: the endpoint list keeps list and hash consistent
+lappend commlib_module_tests {test_comm_endpoint_list "9.1.9" 0 ""}
+# CS-3272: the host name cache of the commlib, its times and dropping a deleted host
+lappend commlib_module_tests {test_comm_host_list "9.1.9" 0 ""}
+# CS-3357: the commlib list functions honour lock and unlock results
+lappend commlib_module_tests {test_comm_list_contract "9.2.0" 0 ""}
+# CS-3262: parameter list of the commlib (set, get, append, the parameter string)
+lappend commlib_module_tests {test_cl_com_parameter_list "" 0 ""}
+# CS-3262: host alias list of the commlib (add, duplicate, remove, look up)
+lappend commlib_module_tests {test_cl_hostalias_list "" 0 ""}
+# CS-3262: host name resolution and its cache; arguments: three rounds, debug level, host names
+lappend commlib_module_tests {test_cl_hostname_list "9.2.0" 0 "" "-loops 3 0 localhost @HOST@"}
+# CS-3262: endpoint list, static and expiring entries; arguments: debug level, endpoint host names
+lappend commlib_module_tests {test_cl_endpoint_list "" 0 "" "0 ep_host_a ep_host_b ep_host_c"}
+# CS-3262: payloads of any size, many messages and the payload ownership over a real TCP connection
+lappend commlib_module_tests {test_comm_loopback "9.2.0" 0 ""}
+
+# the levels of binaries which the version of the cluster does not have are left out
+# when the check tree is read, see ocs_module_test_set_version_ranges
+ocs_module_test_set_version_ranges $commlib_module_tests
+
+# the description of a level is the name of its binary, one literal line per
+# entry of commlib_module_tests in the same order: tools that list the supported
+# levels (gcs-testscan) read these lines without running the Tcl
+set check_description(0) "test_commlib_issue"
+set check_description(1) "test_comm_xml_parse"
+set check_description(2) "test_comm_compare_hosts"
+set check_description(3) "test_comm_lock_paths"
+set check_description(4) "test_comm_open_connection"
+set check_description(5) "test_comm_endpoint_list"
+set check_description(6) "test_comm_host_list"
+set check_description(7) "test_comm_list_contract"
+set check_description(8) "test_cl_com_parameter_list"
+set check_description(9) "test_cl_hostalias_list"
+set check_description(10) "test_cl_hostname_list"
+set check_description(11) "test_cl_endpoint_list"
+set check_description(12) "test_comm_loopback"
+
+set check_functions {}
+lappend check_functions "commlib_module_tests_run"
+
+
+## @brief Run the one commlib module test binary this level selects
+#
+# @return none; reports failures through ts_log_severe
+proc commlib_module_tests_run {} {
+   global commlib_module_tests
+   ocs_module_test_run_level $commlib_module_tests
+}

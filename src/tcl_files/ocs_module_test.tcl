@@ -20,7 +20,11 @@
 
 ## @file
 # @brief Running module test binaries, one binary per level (module_test_generic, module_test_tom,
-#        module_test_uti, module_test_sgeobj)
+#        module_test_uti, module_test_sgeobj, module_test_commlib)
+#
+# An entry of a list is {binary min_version needs_gcs max_version args}. The fields after the
+# binary may be left out from the end. args are the fixed command line arguments of the binary;
+# the word @HOST@ in them is replaced by the name of the host the binary runs on.
 
 # A library file may be sourced from inside a proc, so the list is declared
 # global before it is set.
@@ -30,7 +34,7 @@ global module_tests_with_report
 # the report options and their records become a stream of their own, so each
 # scenario and CHECK shows up in the test report. Any other binary gets no
 # extra arguments: some read their own.
-set module_tests_with_report {test_comm_xml_parse test_sgeobj_rsmap test_sgeobj_ulong test_sgeobj_var
+set module_tests_with_report {test_comm_xml_parse test_comm_loopback test_sgeobj_rsmap test_sgeobj_ulong test_sgeobj_var
                               test_uti_peopen test_cull_select_pack test_uti_lock_held
                               test_uti_cpus test_uti_format_text test_cull_owner test_cull_pack_format
                               test_cull_lazy test_cull_descr test_cull_plugin
@@ -38,7 +42,8 @@ set module_tests_with_report {test_comm_xml_parse test_sgeobj_rsmap test_sgeobj_
                               test_sgeobj_unique_keys test_sgeobj_priority_key
                               test_sgeobj_priority_data test_mir_priority_events
                               test_sched_ticket_orders test_evm_event_payload
-                              test_comm_compare_hosts test_common_procfs test_uti_output_buffer}
+                              test_comm_compare_hosts test_common_procfs test_uti_output_buffer
+                              test_comm_host_list test_comm_list_contract}
 
 ## @brief Leave out the levels whose binary the version of the cluster does not have
 #
@@ -51,7 +56,7 @@ set module_tests_with_report {test_comm_xml_parse test_sgeobj_rsmap test_sgeobj_
 #
 # Called at file scope of a module test check.exp, after the list is complete.
 #
-# @param module_tests list of {binary min_version needs_gcs max_version}, indexed by level; a
+# @param module_tests list of {binary min_version needs_gcs max_version args}, indexed by level; a
 #                     shorter entry, e.g. {binary min_version}, has no max_version
 # @return none
 proc ocs_module_test_set_version_ranges {module_tests} {
@@ -73,9 +78,10 @@ proc ocs_module_test_set_version_ranges {module_tests} {
 # host. A binary whose version or feature requirement the cluster does not meet
 # is skipped via ts_log_info (a configuration issue, not a failure). Used by the
 # module test checks whose levels are one binary each (module_test_generic,
-# module_test_tom, module_test_uti, module_test_sgeobj).
+# module_test_tom, module_test_uti, module_test_sgeobj, module_test_commlib).
 #
-# @param module_tests list of {binary min_version needs_gcs max_version}, indexed by level
+# @param module_tests list of {binary min_version needs_gcs max_version args}, indexed by level;
+#                     args are the fixed arguments of the binary, @HOST@ stands for the test host
 # @return none; reports failures through ts_log_severe
 proc ocs_module_test_run_level {module_tests} {
    global ts_config CHECK_USER CHECK_ACT_LEVEL
@@ -88,7 +94,7 @@ proc ocs_module_test_run_level {module_tests} {
       return
    }
 
-   lassign [lindex $module_tests $index] module_test min_version needs_gcs max_version
+   lassign [lindex $module_tests $index] module_test min_version needs_gcs max_version fixed_args
 
    # ------------------------------------------------------------------------
    # ts_log_info, NEVER ts_log_config, in a check function.
@@ -143,6 +149,10 @@ proc ocs_module_test_run_level {module_tests} {
          global CHECK_FIRST_FOREIGN_SYSTEM_USER
          set test_user "root"
          set test_args $CHECK_FIRST_FOREIGN_SYSTEM_USER
+      }
+      # the fixed arguments of the list entry, read by position like the one above
+      if {$fixed_args ne ""} {
+         set test_args [concat $test_args [string map [list @HOST@ $host] $fixed_args]]
       }
 
       # appended, not prepended: a binary of a line not yet on the frame reads
