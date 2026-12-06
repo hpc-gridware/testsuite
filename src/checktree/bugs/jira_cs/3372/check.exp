@@ -1,0 +1,179 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3372: since CS-3359 sge_qmaster accepts the exit message of an event client only from the commlib endpoint
+# that registered it. A client that got a new commlib id could not unregister any more, its event client lingered
+# until the ack timeout. The event client library now registers again as soon as it notices a new commlib id.
+# The test client test_qmaster_foreign_requests registers an event client, replaces its commlib handle by a new
+# one and keeps fetching events; the event client has to register again from the new endpoint and its own exit
+# message has to remove it at once.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range "9.2.0"
+
+set check_name           "issue_3372"
+set check_category       "BUG EVENTCLIENT TESTBIN VERIFIED"
+set check_description(0) "an event client whose commlib id changed registers again and can unregister at once\
+                          (CS-3372)"
+
+set check_needs          "init_core_system"
+set check_root_access_needs "no"
+
+set check_setup_function issue_3372_setup
+set check_cleanup_function issue_3372_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3372_reconnect_with_new_commid"
+
+# ---------------------------------------------------------------------------
+
+## @brief Checks that the test client is installed
+#
+# @return 0 on success, 99 if the test client is not installed
+proc issue_3372_setup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER issue_3372_host
+
+   set issue_3372_host $ts_config(master_host)
+   set client [get_test_path "test_qmaster_foreign_requests" $issue_3372_host]
+   if {![is_remote_file $issue_3372_host $CHECK_USER $client]} {
+      ts_log_config "test binary $client is not installed"
+      return 99
+   }
+
+   return 0
+}
+
+## @brief Removes the event clients the check left behind and forgets the global variables of the check
+#
+# @return nothing
+proc issue_3372_cleanup {} {
+   global issue_3372_host issue_3372_ids
+
+   # an event client left behind would stay until its ack timeout and could disturb the following checks
+   if {[info exists issue_3372_ids]} {
+      foreach id $issue_3372_ids {
+         if {[issue_3372_event_client_exists $id]} {
+            start_sge_bin "qconf" "-kec $id" $issue_3372_host
+         }
+      }
+   }
+   unset -nocomplain issue_3372_host issue_3372_ids
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief Checks whether an event client is registered
+#
+# @param id the id of the event client
+# @return 1 if qconf -secl lists the event client, 0 otherwise
+proc issue_3372_event_client_exists {id} {
+   global issue_3372_host
+
+   set output [start_sge_bin "qconf" "-secl" $issue_3372_host]
+   foreach line [split $output "\n"] {
+      if {[lindex $line 0] == $id} {
+         return 1
+      }
+   }
+   return 0
+}
+
+## @brief Waits until an event client is gone
+#
+# @param id      the id of the event client
+# @param seconds how long to wait
+# @return 1 if the event client is gone, 0 if it is still registered after the time
+proc issue_3372_wait_for_removal {id seconds} {
+   set end_time [expr {[timestamp] + $seconds}]
+   while {[issue_3372_event_client_exists $id] && [timestamp] < $end_time} {
+      after 1000
+   }
+   return [expr {![issue_3372_event_client_exists $id]}]
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief The event client registers again after a new commlib id, its exit message removes it at once
+#
+# @return nothing
+proc issue_3372_reconnect_with_new_commid {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER issue_3372_host issue_3372_ids
+
+   set output [start_test_bin "test_qmaster_foreign_requests" "reconnect 5" $issue_3372_host $CHECK_USER \
+                  prg_exit_state 120]
+   ts_log_fine "test_qmaster_foreign_requests reconnect 5:\n$output"
+
+   set ids {}
+   set commids {}
+   foreach line [split $output "\n"] {
+      set line [string trim $line]
+      if {[string match "EVENT_CLIENT_ID *" $line]} {
+         lappend ids [lindex $line 1]
+      } elseif {[string match "COMMID *" $line]} {
+         lappend commids [lindex $line 1]
+      }
+   }
+   if {$prg_exit_state != 0 || ![string match "*reconnect done, rc=0*" $output] ||
+       [llength $ids] != 2 || [llength $commids] != 2} {
+      ts_log_severe "the event client did not register again after its commlib id changed\
+                     (exit state $prg_exit_state):\n$output"
+      return
+   }
+   set old_id [lindex $ids 0]
+   set new_id [lindex $ids 1]
+   # the cleanup removes whatever is left of both
+   set issue_3372_ids $ids
+   if {[lindex $commids 0] == [lindex $commids 1] || $old_id == $new_id} {
+      ts_log_severe "the test client did not get a new commlib id and a new event client id:\n$output"
+      return
+   }
+
+   # the exit message of the new registration comes from the endpoint qmaster knows
+   if {![issue_3372_wait_for_removal $new_id 30]} {
+      ts_log_severe "event client $new_id is still registered 30 seconds after its own exit message"
+   }
+   set messages [start_remote_prog $ts_config(master_host) $CHECK_USER "grep" \
+                    "\"event client $new_id \" [get_qmaster_messages_file]"]
+   set rejected [translate_macro MSG_EVE_WRONGEXITSENDER_USSUSSU $new_id "*" "*" "*" "*" "*" "*"]
+   if {[string match "*$rejected*" $messages]} {
+      ts_log_severe "sge_qmaster rejected the exit message of event client $new_id:\n$messages"
+   }
+
+   # the registration from the old endpoint lingers until its ack timeout (at least 600 seconds), it really was
+   # left behind and replaced; the cleanup removes it instead of waiting
+   if {![issue_3372_event_client_exists $old_id]} {
+      ts_log_severe "event client $old_id of the old commlib id is gone already, the check did not test a\
+                     registration left behind by the old commlib id"
+   }
+}
