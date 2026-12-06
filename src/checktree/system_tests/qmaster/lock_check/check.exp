@@ -1,0 +1,217 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3384: a Debug qmaster stops on a master list read without its lock.
+#
+# In builds with debug checks (every Debug build) the accessors of the master lists check that a
+# named qmaster thread holds the lock of the data store it reads (CS-3011). A read without it logs
+# a critical message naming the thread, the list and the data store, and aborts qmaster.
+#
+# Debug builds have a test hook for it: with the qmaster_params test parameter
+# __TEST_FAULT=reader_unlocked_list_read:<user> a reader thread reads the job list of the reader
+# data store after it has released the reader lock for a request of <user>. This check arms the
+# hook for a user nobody else sends requests as, sends one read request as that user, expects the
+# critical message and the end of qmaster, then starts qmaster again, removes the parameter and
+# makes sure the cluster works.
+#
+# The parameter stays spooled while qmaster is down, so the restarted qmaster is armed again
+# until the check has removed it. The user in the parameter keeps the requests of the restart,
+# of the execds and of the testsuite itself away from the hook meanwhile.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range "9.2.0"
+
+set check_name           "lock_check"
+set check_category       "SYSTEM QMASTER VERIFIED"
+set check_description(0) "a Debug qmaster stops on a master list read without its lock (CS-3384)"
+
+set check_needs          "init_core_system"
+set check_root_access_needs "no"
+
+set check_setup_function lock_check_setup
+set check_cleanup_function lock_check_cleanup
+
+set check_functions {}
+lappend check_functions "lock_check_unlocked_read"
+
+# the test cases of the RBAC specification each function performs (covers)
+# or verifies a precondition of (prepares), see doc/reports/format.md
+global check_test_cases
+set check_test_cases(lock_check_unlocked_read) {{LCK-04 covers}}
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief skip without debug checks or without a second user, save the global configuration
+#
+# The lock check and the test hook exist in binaries built with debug checks only. The hook is
+# armed for a user other than CHECK_USER, and the reader threads have to handle its requests,
+# which the secondary data stores being disabled would prevent.
+#
+# @return 0 if the check can run, 99 if it is not supported here
+proc lock_check_setup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER CHECK_FIRST_FOREIGN_SYSTEM_USER
+   global lock_check_config_backup lock_check_messages_file lock_check_user
+
+   if {![ge_has_feature "debug-checks"]} {
+      ts_log_config "test requires binaries built with debug checks (CMAKE_BUILD_TYPE Debug)"
+      return 99
+   }
+   if {$CHECK_FIRST_FOREIGN_SYSTEM_USER == "" || $CHECK_FIRST_FOREIGN_SYSTEM_USER == $CHECK_USER} {
+      ts_log_config "test requires a first foreign system user other than $CHECK_USER"
+      return 99
+   }
+
+   get_config lock_check_config_backup
+   if {[info exists lock_check_config_backup(qmaster_params)]} {
+      foreach param [split $lock_check_config_backup(qmaster_params) ","] {
+         set name [string toupper [lindex [split [string trim $param] "="] 0]]
+         if {$name == "DISABLE_SECONDARY_DS" || $name == "DISABLE_SECONDARY_DS_READER"} {
+            ts_log_config "qmaster_params contain $name, the reader threads handle no requests"
+            unset lock_check_config_backup
+            return 99
+         }
+      }
+   }
+
+   set lock_check_messages_file [get_qmaster_messages_file]
+   set lock_check_user $CHECK_FIRST_FOREIGN_SYSTEM_USER
+   return 0
+}
+
+## @brief start qmaster if it is down, remove the test parameter and the core file of the abort
+#
+# @return nothing
+proc lock_check_cleanup {} {
+   get_current_cluster_config_array ts_config
+   global lock_check_config_backup lock_check_messages_file lock_check_user
+
+   if {![is_qmaster_alive $ts_config(master_host) [get_qmaster_spool_dir]]} {
+      startup_qmaster
+   }
+   if {[info exists lock_check_config_backup]} {
+      reset_config lock_check_config_backup
+   }
+   check_for_core_files $ts_config(master_host) [get_qmaster_spool_dir] 1
+
+   unset -nocomplain lock_check_config_backup lock_check_messages_file lock_check_user
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief a reader thread reads a master list without the reader lock: qmaster logs it and stops
+#
+# Pass (LCK-04 step 1): a critical message naming the thread, the list and the data store, and
+# the end of qmaster. Afterwards qmaster starts again and answers the requests of the user the
+# hook was armed for.
+#
+# @return nothing, errors are raised
+proc lock_check_unlocked_read {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+   global lock_check_config_backup lock_check_messages_file lock_check_user
+
+   set host $ts_config(master_host)
+
+   # a crash before the one provoked here must still be reported
+   check_daemon_crashes
+
+   # arm the hook for the foreign user
+   get_config old_config
+   add_or_replace_array_param new_config old_config "qmaster_params" "__TEST_FAULT" \
+                              "reader_unlocked_list_read:$lock_check_user"
+   if {[set_config new_config] < 0} {
+      return
+   }
+
+   # one read request as that user; qmaster stops before it answers, so its result does not count
+   init_logfile_wait $host $lock_check_messages_file
+   set output [start_sge_bin "qstat" "-u $lock_check_user" "" $lock_check_user prg_exit_state 60]
+   ts_log_fine "qstat as $lock_check_user (exit state $prg_exit_state):\n$output"
+   set log [logfile_wait "without holding its lock" 60 1 1 wait_error]
+   if {$wait_error != 0} {
+      return
+   }
+
+   # the critical message names the thread, the list and the data store
+   set found 0
+   foreach line [split $log "\n"] {
+      if {[string first "without holding its lock" $line] >= 0} {
+         set found 1
+         ts_log_fine "critical message: $line"
+         if {[string first "|C|" $line] < 0
+             || ![regexp {Thread reader is trying to access list JOB \(\d+\) of data store reader \(\d+\)} $line]} {
+            ts_log_severe "the message does not name the reader thread, the job list and the reader data\
+                           store as a critical message:\n$line"
+         }
+         break
+      }
+   }
+   if {!$found} {
+      ts_log_severe "the critical message is missing from the output of the messages file:\n$log"
+      return
+   }
+
+   # qmaster has stopped
+   if {[wait_till_qmaster_is_down $host] != 1} {
+      ts_log_severe "qmaster did not stop after the read without its lock"
+      return
+   }
+   set accepted [check_daemon_crashes_acknowledge $host $lock_check_messages_file]
+   ts_log_fine "qmaster stopped, $accepted crash banner(s) accepted as provoked by this check"
+
+   # start it again and remove the test parameter; until then the hook is armed again, which
+   # only a request of the foreign user would fire
+   startup_qmaster
+   if {[reset_config lock_check_config_backup] < 0} {
+      return
+   }
+   unset lock_check_config_backup
+
+   # the cluster works: the foreign user's read is answered now, and a job runs
+   set output [start_sge_bin "qstat" "-u $lock_check_user" "" $lock_check_user prg_exit_state 60]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qstat as $lock_check_user failed after the restart (exit state $prg_exit_state):\n$output"
+      return
+   }
+   if {[wait_for_load_from_all_queues 60] != 0} {
+      return
+   }
+   set job_id [submit_job "-b y /bin/sleep 5" 1 60 "" $CHECK_USER]
+   if {$job_id <= 0} {
+      return
+   }
+   if {[wait_for_jobstart $job_id "" 60] != 0} {
+      return
+   }
+   wait_for_jobend $job_id "" 60 0
+}

@@ -343,6 +343,7 @@ proc get_qmaster_spool_dir {} {
 #     "exclusive-host-usage"
 #     "resource-maps"
 #     "thread-sanitizer"
+#     "debug-checks" (the qmaster binary was built with ENABLE_DEBUG_CHECKS, as every Debug build is)
 #     "scope"
 #     "gcs"
 #     "ocs"
@@ -418,6 +419,18 @@ proc ge_has_feature {feature {quiet 0}} {
             set arch [resolve_arch $ts_config(master_host)]
             set binary "$ts_config(product_root)/bin/$arch/sge_qmaster"
             set output [start_remote_prog $ts_config(master_host) $CHECK_USER "nm" "-D $binary | grep __tsan"]
+            if {$prg_exit_state == 0} {
+               set result 1
+            } else {
+               set result 0
+            }
+         }
+         "debug-checks" {
+            # CS-3384: the fault points of qmaster exist in builds with ENABLE_DEBUG_CHECKS only,
+            # and only such a binary contains the message of a fault point that fired
+            set arch [resolve_arch $ts_config(master_host)]
+            set binary "$ts_config(product_root)/bin/$arch/sge_qmaster"
+            start_remote_prog $ts_config(master_host) $CHECK_USER "grep" "-q -a -F \"armed through __TEST_FAULT\" $binary"
             if {$prg_exit_state == 0} {
                set result 1
             } else {
@@ -1028,7 +1041,8 @@ proc check_execd_messages { hostname { show_mode 0 } } {
 #     Only |C| entries carrying that banner are reported. |E| and |W| are
 #     ignored on purpose: tests provoke those themselves - tight_integration
 #     even asserts on them - so reporting them would bury the real thing under
-#     false alarms. No test provokes a crash.
+#     false alarms. A test that provokes a crash on purpose accepts it with
+#     check_daemon_crashes_acknowledge().
 #
 #     The same scan reports one |E| entry: the message a daemon writes when the
 #     file descriptor of its connection to systemd has been closed by code which
@@ -1147,6 +1161,72 @@ proc check_daemon_crashes_of_host {host daemon messages_file} {
    return $nr_problems
 }
 
+## @brief remember a crash as known, so that check_daemon_crashes() does not report it
+#
+# The identity of a crash is the host plus the timestamp of its banner. It is remembered in a
+# file, not in a variable: the parallel full run starts one check.exp process per test unit, so
+# a variable would be empty again for every test and a single crash would fail all of them
+# instead of one.
+#
+# @param host the host the daemon ran on
+# @param timestamp the timestamp of the crash banner in the messages file
+# @return 1 if the crash was not known before and is remembered now, 0 if it was known already
+#         or cannot be remembered (an error was raised)
+proc check_daemon_crashes_remember {host timestamp} {
+   get_current_cluster_config_array ts_config
+
+   set id "$host $timestamp"
+   set crash_dir "$ts_config(results_dir)/crashes"
+   set reported_file "$crash_dir/reported.txt"
+   if {[catch {file mkdir $crash_dir} mkdir_error] != 0} {
+      ts_log_severe "cannot create $crash_dir: $mkdir_error"
+      return 0
+   }
+   if {[file exists $reported_file]} {
+      set fh [open $reported_file r]
+      set already [split [string trim [read $fh]] "\n"]
+      close $fh
+      if {[lsearch -exact $already $id] >= 0} {
+         return 0
+      }
+   }
+   set fh [open $reported_file a]
+   puts $fh $id
+   close $fh
+   return 1
+}
+
+## @brief accept the crashes a test provoked on purpose, so that check_daemon_crashes() does not
+#         report them
+#
+# A test that makes a daemon abort on purpose (e.g. a debug check that has to stop qmaster)
+# calls this once the daemon is down. Every crash banner in the messages file is remembered as
+# known, so call it only for a daemon that crashed in this test and nowhere else since the last
+# check_daemon_crashes(): call check_daemon_crashes() before provoking the crash, so an
+# unexpected crash earlier in the test is still reported.
+#
+# @param host the host the daemon ran on
+# @param messages_file the path of its messages file on that host
+# @return the number of crashes accepted by this call
+proc check_daemon_crashes_acknowledge {host messages_file} {
+   global CHECK_USER
+
+   # raise_error 0: grep exits 1 when it finds nothing
+   set output [start_remote_prog $host $CHECK_USER "grep" "-a -F -e \"|C|*** SIGNAL\" $messages_file" \
+                                 prg_exit_state 60 0 "" "" 0 1 0 0]
+   set accepted 0
+   foreach line [split $output "\n"] {
+      if {[string first "|C|*** SIGNAL" $line] >= 0} {
+         set timestamp [lindex [split [string trim $line] "|"] 0]
+         if {[check_daemon_crashes_remember $host $timestamp]} {
+            ts_log_fine "accepted the crash at $timestamp on host $host as provoked by this test"
+            incr accepted
+         }
+      }
+   }
+   return $accepted
+}
+
 #****** sge_procedures/check_daemon_crashes_report() ***************************
 #  NAME
 #     check_daemon_crashes_report() -- report one crash unless already known
@@ -1167,28 +1247,9 @@ proc check_daemon_crashes_report {host daemon messages_file banner frames} {
    get_current_cluster_config_array ts_config
 
    set timestamp [lindex [split $banner "|"] 0]
-   set id "$host $timestamp"
-
-   # Remembered in a file, not in a variable: the parallel full run starts one
-   # check.exp process per test unit, so a variable would be empty again for
-   # every test and a single crash would fail all of them instead of one.
-   set crash_dir "$ts_config(results_dir)/crashes"
-   set reported_file "$crash_dir/reported.txt"
-   if {[catch {file mkdir $crash_dir} mkdir_error] != 0} {
-      ts_log_severe "cannot create $crash_dir: $mkdir_error"
+   if {![check_daemon_crashes_remember $host $timestamp]} {
       return 0
    }
-   if {[file exists $reported_file]} {
-      set fh [open $reported_file r]
-      set already [split [string trim [read $fh]] "\n"]
-      close $fh
-      if {[lsearch -exact $already $id] >= 0} {
-         return 0
-      }
-   }
-   set fh [open $reported_file a]
-   puts $fh $id
-   close $fh
 
    set signal [string trim [lindex [split $banner "|"] 5]]
 
