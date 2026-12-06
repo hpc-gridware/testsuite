@@ -1,0 +1,188 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3376 / CS-3363: qalter -when now moves the consumables of a running job to the changed request. sge_qmaster
+# re-debited before it knew whether the modification would be written, so a verification (qalter -w v), which
+# writes nothing, still changed the debits of the running job. The re-debit now runs only after the modified job
+# was spooled. The check runs qalter -w v -when now on a running job and verifies that the debits stay; a real
+# qalter -when now afterwards shows that the check sees a re-debit.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range "9.2.0"
+
+set check_name           "issue_3376"
+set check_category       "BUG CENTRY QALTER VERIFIED"
+set check_description(0) "qalter -w v -when now leaves the consumable debits of a running job unchanged (CS-3363)"
+
+set check_needs          "init_core_system"
+set check_root_access_needs "no"
+
+set check_setup_function issue_3376_setup
+set check_cleanup_function issue_3376_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3376_verify_keeps_debits"
+
+# ---------------------------------------------------------------------------
+
+## @brief Creates the consumable test_redebit with a capacity of 10 on one exec host
+#
+# The consumable name has letters and underscores only: qstat_F_plain_parse does not read names with digits.
+#
+# @return 0 on success, 99 without the GCS feature qalter -when now
+proc issue_3376_setup {} {
+   global issue_3376_host issue_3376_complex_backup issue_3376_host_backup
+
+   if {![ge_has_feature "gcs"]} {
+      ts_log_config "qalter -when now requires GCS"
+      return 99
+   }
+
+   set issue_3376_host [resolve_host [host_conf_get_suited_hosts 1] 1]
+
+   get_complex issue_3376_complex_backup
+   set complex(test_redebit) "trd INT <= YES YES 0 0"
+   set_complex complex
+
+   get_exechost issue_3376_host_backup $issue_3376_host
+   set complex_values "test_redebit=10"
+   if {[string compare -nocase "NONE" $issue_3376_host_backup(complex_values)] != 0} {
+      append complex_values ",$issue_3376_host_backup(complex_values)"
+   }
+   replace_attr exechost "complex_values" $complex_values $issue_3376_host
+
+   return 0
+}
+
+## @brief Deletes the job, restores the exec host and the complex
+#
+# @return nothing
+proc issue_3376_cleanup {} {
+   global issue_3376_host issue_3376_complex_backup issue_3376_host_backup
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+
+   # the host goes first: qconf refuses to remove a complex that is still booked on a host
+   if {[info exists issue_3376_host_backup(complex_values)]} {
+      replace_attr exechost "complex_values" $issue_3376_host_backup(complex_values) $issue_3376_host
+   }
+   if {[info exists issue_3376_complex_backup]} {
+      reset_complex issue_3376_complex_backup
+   }
+
+   unset -nocomplain issue_3376_host issue_3376_complex_backup issue_3376_host_backup
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief The remaining capacity of test_redebit on the test host, as qstat -F shows it
+#
+# @return the remaining capacity, empty if qstat does not show it
+proc issue_3376_remaining {} {
+   global issue_3376_host
+
+   set queue "all.q@$issue_3376_host"
+   qstat_F_plain_parse qstat_info "test_redebit" "" "-q $queue" qstat_output
+   if {![info exists qstat_info($queue,hc:test_redebit)]} {
+      ts_log_severe "qstat -F does not show test_redebit on $queue:\n$qstat_output"
+      return ""
+   }
+   return [transform_unit $qstat_info($queue,hc:test_redebit)]
+}
+
+## @brief Checks the remaining capacity of test_redebit on the test host
+#
+# @param expected  the expected remaining capacity
+# @param situation what happened before, for the error message
+# @return 1 if the remaining capacity is the expected one, 0 otherwise
+proc issue_3376_expect_remaining {expected situation} {
+   global issue_3376_host
+
+   set remaining [issue_3376_remaining]
+   if {$remaining != [transform_unit $expected]} {
+      ts_log_severe "$situation: the remaining capacity of test_redebit on $issue_3376_host is \"$remaining\",\
+                     expected $expected"
+      return 0
+   }
+   ts_log_fine "$situation: the remaining capacity of test_redebit on $issue_3376_host is $expected"
+   return 1
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief qalter -w v -when now keeps the debits, qalter -when now moves them
+#
+# @return nothing
+proc issue_3376_verify_keeps_debits {} {
+   global issue_3376_host
+
+   if {![issue_3376_expect_remaining 10 "before the submit"]} {
+      return
+   }
+
+   set job_id [submit_job "-q all.q@$issue_3376_host -b y -l test_redebit=4 sleep 1000"]
+   if {$job_id <= 0} {
+      return
+   }
+   if {[wait_for_jobstart $job_id "" 60] != 0} {
+      return
+   }
+   if {![issue_3376_expect_remaining 6 "job $job_id running with test_redebit=4"]} {
+      return
+   }
+
+   # only verify the change: whatever qalter reports, the running job keeps its debits
+   set output [start_sge_bin "qalter" "-w v -when now -l test_redebit=1 $job_id"]
+   ts_log_fine "qalter -w v -when now -l test_redebit=1 $job_id (exit state $prg_exit_state):\n$output"
+   # the modification has to reach the verification in sge_qmaster, otherwise unchanged debits prove nothing
+   if {![string match "*[translate_macro MSG_JOB_VERIFYRUNNING]*" $output]} {
+      ts_log_severe "qalter -w v -when now -l test_redebit=1 $job_id did not reach the verification of the running\
+                     job (exit state $prg_exit_state):\n$output"
+      return
+   }
+   if {![issue_3376_expect_remaining 6 "qalter -w v -when now -l test_redebit=1"]} {
+      return
+   }
+
+   # the real change moves the debits, so the check above would have seen a re-debit
+   set output [start_sge_bin "qalter" "-when now -l test_redebit=1 $job_id"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qalter -when now -l test_redebit=1 $job_id failed (exit state $prg_exit_state):\n$output"
+      return
+   }
+   issue_3376_expect_remaining 9 "qalter -when now -l test_redebit=1"
+
+   if {[delete_job $job_id 1] != 0} {
+      ts_log_severe "cannot delete job $job_id"
+   }
+}
