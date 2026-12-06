@@ -96,11 +96,36 @@ CRITERION_TEXT = {
     "manual": "manual, verified by the customer",
 }
 
+# a part of a criterion split by the preconditions of its test cases, e.g.
+# M0-AC-09-2 is part 2 of M0-AC-09
+CRITERION_PART = re.compile(r"^(M\d+-AC-\d+)-(\d+)$")
+
 # poll outcomes as the trace states them
 OUTCOME_TEXT = {"met": "met", "timeout": "timed out", "error": "ended with an error"}
 
 # the options a module test gets to write its records (format.md, section 1.5)
 REPORT_OPTIONS = re.compile(r"(^|\s)--report(-run|-attempt|-label)?=\S+")
+
+
+## @brief Sort key of an acceptance criterion ID, numbers compared as numbers
+#
+# A part follows the criterion it was split from and precedes the next one:
+# M3-AC-04, M3-AC-04-1, M3-AC-04-2, ..., M3-AC-05, and M1-AC-10 follows M1-AC-09.
+# @param criterion_id the ID, e.g. M0-AC-09-2
+# @return the key
+def criterion_key(criterion_id):
+    return [(0, int(part), "") if part.isdigit() else (1, 0, part)
+            for part in re.findall(r"\d+|[^\d\W_]+", criterion_id)]
+
+
+## @brief The criterion a split part belongs to
+# @param criterion the catalog criterion
+# @return the ID of the split criterion, or None if the criterion is no part
+def criterion_parent(criterion):
+    if criterion.get("parent"):
+        return criterion["parent"]
+    part = CRITERION_PART.match(criterion.get("id", ""))
+    return part.group(1) if part else None
 
 
 ## @brief Error in the input or the output directory that makes rendering impossible
@@ -750,6 +775,40 @@ class Report:
             return "passed"
         return "open"
 
+    ## @brief The verdict of a criterion split into parts, from the verdicts of its parts
+    #
+    # The criterion is met when all of its parts are: a failed part fails it,
+    # it passes when every part passed, it is manual when every part is, and
+    # it is open otherwise.
+    # @param parts the catalog criteria of the parts
+    # @return a key of CRITERION_TEXT
+    def combined_verdict(self, parts):
+        verdicts = [self.criterion_verdict(c) for c in parts]
+        if "failed" in verdicts:
+            return "failed"
+        for verdict in ("passed", "manual"):
+            if verdicts and all(v == verdict for v in verdicts):
+                return verdict
+        return "open"
+
+    ## @brief The criteria of a milestone in the order of their IDs
+    # @param mid the milestone ID
+    # @return the catalog criteria
+    def milestone_criteria(self, mid):
+        return sorted((c for c in self.catalog.get("criteria", []) if c.get("milestone") == mid),
+                      key=lambda c: criterion_key(c["id"]))
+
+    ## @brief The parts of the split criteria among a list of criteria
+    # @param criteria the catalog criteria
+    # @return dict of split criterion ID -> its parts, in order
+    def split_criteria(self, criteria):
+        parts = {}
+        for criterion in criteria:
+            parent = criterion_parent(criterion)
+            if parent:
+                parts.setdefault(parent, []).append(criterion)
+        return parts
+
     ## @brief The reason a criterion is open
     # @param criterion the catalog criterion
     # @return the explanation, or ""
@@ -983,8 +1042,7 @@ class Report:
             lines += ["## Milestones", ""]
             rows = []
             for milestone in self.catalog.get("milestones", []):
-                criteria = [c for c in self.catalog.get("criteria", [])
-                            if c.get("milestone") == milestone["id"]]
+                criteria = self.milestone_criteria(milestone["id"])
                 verdicts = [self.criterion_verdict(c) for c in criteria]
                 rows.append(["[%s](milestones/%s.md)" % (milestone["id"], milestone["id"]),
                              cell(milestone.get("title")), cell(milestone.get("date")),
@@ -1105,6 +1163,13 @@ class Report:
                 ["Milestone", cell(case.get("milestone_text") or case.get("milestone"))],
                 ["See", cell(case.get("see"))],
                 ["Acceptance criteria", criteria]]
+        preconditions = []
+        for criterion_id in case.get("criteria") or []:
+            text = self.criteria.get(criterion_id, {}).get("preconditions")
+            if text and text not in preconditions:
+                preconditions.append(text)
+        if preconditions:
+            rows.append(["Preconditions", cell("; ".join(preconditions))])
         lines += table(["", ""], rows) + [""]
         source = self.catalog.get("source") or {}
         origin = "From %s, version %s." % (source.get("title", "the specification"),
@@ -1169,27 +1234,56 @@ class Report:
         mid = milestone["id"]
         lines = self.page_head("Milestone %s — %s" % (mid, milestone.get("title", "")))
         lines += ["Run `%s`, due %s." % (self.merged.get("run_id"), milestone.get("date", "?")), ""]
-        criteria = [c for c in self.catalog.get("criteria", []) if c.get("milestone") == mid]
+        criteria = self.milestone_criteria(mid)
+        split = self.split_criteria(criteria)
+        # the preconditions get a column only where the specification names them
+        with_preconditions = any(c.get("preconditions") for c in criteria)
         rows = []
         for criterion in criteria:
+            parent = criterion_parent(criterion)
+            if parent and split[parent][0] is criterion:
+                # the split criterion itself, ahead of its first part
+                row = ["[%s](#%s)" % (parent, parent.lower()),
+                       "split by preconditions into %s" %
+                       ", ".join("[%s](#%s)" % (c["id"], c["id"].lower()) for c in split[parent])]
+                if with_preconditions:
+                    row.append("")
+                rows.append(row + ["", "**%s**" % CRITERION_TEXT[self.combined_verdict(split[parent])]])
             if criterion.get("mapping") == "test_ids":
                 mapped = ", ".join(self.case_link(i) for i in criterion.get("test_ids") or []) \
                     or cell(criterion.get("mapped_by", ""))
             else:
                 mapped = {"run": "the whole run", "manual": "manual"}.get(criterion.get("mapping"), "")
-            rows.append(["[%s](#%s)" % (criterion["id"], criterion["id"].lower()),
-                         cell(criterion.get("criterion")), mapped,
-                         "**%s**" % CRITERION_TEXT[self.criterion_verdict(criterion)]])
+            row = ["[%s](#%s)" % (criterion["id"], criterion["id"].lower()), cell(criterion.get("criterion"))]
+            if with_preconditions:
+                row.append(cell(criterion.get("preconditions", "")))
+            rows.append(row + [mapped, "**%s**" % CRITERION_TEXT[self.criterion_verdict(criterion)]])
         lines += ["## Acceptance criteria", ""]
-        lines += table(["AC", "Criterion", "Test cases", "Verdict"], rows) + [""]
+        header = ["AC", "Criterion"] + (["Preconditions"] if with_preconditions else []) + \
+            ["Test cases", "Verdict"]
+        lines += table(header, rows) + [""]
         lines += ["An acceptance criterion passes when every mapped test case passed; a failed "
                   "or not run case fails it. It is open when a mapped case was not decided by "
                   "this run or its test is not implemented yet.", ""]
+        if split:
+            lines += ["A criterion whose test cases need different preconditions is split into "
+                      "parts with a running number; it is met when all of its parts are.", ""]
         for criterion in criteria:
+            parent = criterion_parent(criterion)
+            if parent and split[parent][0] is criterion:
+                lines += ["## %s" % parent, "",
+                          "Split by the preconditions of its test cases into %s; met when all "
+                          "parts are." % ", ".join("[%s](#%s)" % (c["id"], c["id"].lower())
+                                                   for c in split[parent]), "",
+                          "Verdict: **%s**" % CRITERION_TEXT[self.combined_verdict(split[parent])], ""]
             verdict = self.criterion_verdict(criterion)
             lines += ["## %s" % criterion["id"], "", "**%s**" % criterion.get("criterion", ""), ""]
+            if parent:
+                lines += ["Part of [%s](#%s)." % (parent, parent.lower()), ""]
             if criterion.get("focus"):
                 lines += ["Focus: %s" % criterion["focus"], ""]
+            if criterion.get("preconditions"):
+                lines += ["Preconditions: %s" % criterion["preconditions"], ""]
             lines += ["Verdict: **%s**" % CRITERION_TEXT[verdict], ""]
             reason = self.open_reason(criterion) if verdict == "open" else ""
             if reason:
@@ -1312,6 +1406,15 @@ class Report:
             lines += ["A criterion mapped to *the whole run* passes when no unit of the run "
                       "failed, did not finish or did not run, and stays open while a unit is "
                       "not implemented yet.", ""]
+            vocabulary = self.catalog.get("preconditions") or []
+            if vocabulary:
+                lines += ["Each criterion names the preconditions a test run must provide to "
+                          "decide it; a run without them leaves the criterion open. A criterion "
+                          "whose test cases need different preconditions is split into parts "
+                          "with a running number (`M1-AC-04-1`, `M1-AC-04-2`, ...); it is met "
+                          "when all of its parts are.", ""]
+                lines += table(["Preconditions", "Meaning"],
+                               [[cell(v.get("term")), cell(v.get("meaning"))] for v in vocabulary]) + [""]
         lines += ["## Traces", "",
                   "Each unit page shows the commands in the order they started, split into the "
                   "setup, one section per check function, the cleanup and the cleanup checks. "

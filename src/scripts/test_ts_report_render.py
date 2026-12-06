@@ -405,6 +405,74 @@ class RenderTest(unittest.TestCase):
         self.assertIn("## Internal report", internal["guide.md"])
         self.assertIn("## Test cases", without["index.md"])
 
+    ## @brief A catalog whose criterion M1-AC-05 is split by preconditions into two parts
+    # @return the catalog
+    def split_catalog(self):
+        cat = catalog()
+        cat["preconditions"] = [{"term": "regular run", "meaning": "the regular test run"},
+                                {"term": "exclusive cluster", "meaning": "an idle cluster"}]
+        for criterion in cat["criteria"]:
+            criterion["preconditions"] = "regular run"
+        # listed out of order, and the second part without a parent field: the
+        # renderer sorts by ID and derives the parent from it
+        cat["criteria"] += [{"id": "M1-AC-05-2", "milestone": "M1", "criterion": "split, part two",
+                             "mapping": "test_ids", "test_ids": ["A-02"],
+                             "preconditions": "exclusive cluster"},
+                            {"id": "M1-AC-05-1", "milestone": "M1", "criterion": "split, part one",
+                             "mapping": "test_ids", "test_ids": ["A-01"], "parent": "M1-AC-05",
+                             "preconditions": "regular run"},
+                            {"id": "M1-AC-10", "milestone": "M1", "criterion": "tenth",
+                             "mapping": "manual", "preconditions": "regular run"}]
+        cat["test_cases"][0]["criteria"].append("M1-AC-05-1")
+        cat["test_cases"][1]["criteria"].append("M1-AC-05-2")
+        return cat
+
+    ## @brief Split criteria are sorted, grouped under their ID and show their preconditions
+    def test_split_criteria_and_preconditions(self):
+        data = merged(unit("passed", [("f1", "passed", [("A-01", "covers")])]))
+        report = render.Report(data, self.split_catalog(), False)
+        self.assertEqual([c["id"] for c in report.milestone_criteria("M1")],
+                         ["M1-AC-01", "M1-AC-02", "M1-AC-03", "M1-AC-04", "M1-AC-05-1",
+                          "M1-AC-05-2", "M1-AC-10"])
+        criteria = {c["id"]: c for c in report.catalog["criteria"]}
+        self.assertEqual(render.criterion_parent(criteria["M1-AC-05-2"]), "M1-AC-05")
+        self.assertIsNone(render.criterion_parent(criteria["M1-AC-01"]))
+        self.assertEqual(report.criterion_verdict(criteria["M1-AC-05-1"]), "passed")
+        self.assertEqual(report.criterion_verdict(criteria["M1-AC-05-2"]), "open")
+        parts = [criteria["M1-AC-05-1"], criteria["M1-AC-05-2"]]
+        self.assertEqual(report.combined_verdict(parts), "open")
+        self.assertEqual(report.combined_verdict(parts[:1]), "passed")
+        pages = report.pages()
+        milestone = pages["milestones/M1.md"]
+        self.assertIn("| AC | Criterion | Preconditions | Test cases | Verdict |", milestone)
+        self.assertIn("| [M1-AC-05](#m1-ac-05) | split by preconditions into "
+                      "[M1-AC-05-1](#m1-ac-05-1), [M1-AC-05-2](#m1-ac-05-2) |  |  | **open** |",
+                      milestone)
+        self.assertIn("| [M1-AC-05-1](#m1-ac-05-1) | split, part one | regular run | "
+                      "[A-01](../cases/A-01.md) | **passed** |", milestone)
+        self.assertIn("| [M1-AC-05-2](#m1-ac-05-2) | split, part two | exclusive cluster | "
+                      "[A-02](../cases/A-02.md) | **open** |", milestone)
+        # the split criterion leads its parts, which follow it in order
+        order = [milestone.index("\n## %s\n" % i) for i in
+                 ("M1-AC-04", "M1-AC-05", "M1-AC-05-1", "M1-AC-05-2", "M1-AC-10")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("Part of [M1-AC-05](#m1-ac-05).", milestone)
+        self.assertIn("Preconditions: exclusive cluster", milestone)
+        self.assertIn("Open: not decided by this run: A-02.", milestone)
+        case = pages["cases/A-02.md"]
+        self.assertIn("[M1-AC-05-2](../milestones/M1.md#m1-ac-05-2)", case)
+        self.assertIn("| Preconditions | regular run; exclusive cluster |", case)
+        self.assertIn("| exclusive cluster | an idle cluster |", pages["guide.md"])
+        self.assertIn("| 2 passed, 3 open, 2 manual, verified by the customer |", pages["index.md"])
+
+    ## @brief A catalog without preconditions renders without their column
+    def test_catalog_without_preconditions(self):
+        pages = self.report(merged(unit("passed", [("f1", "passed", [("A-01", "covers")])]))).pages()
+        self.assertIn("| AC | Criterion | Test cases | Verdict |", pages["milestones/M1.md"])
+        self.assertNotIn("Preconditions", pages["milestones/M1.md"])
+        self.assertNotIn("Preconditions", pages["cases/A-01.md"])
+        self.assertNotIn("Preconditions", pages["guide.md"])
+
     def test_examples(self):
         data = render.load(os.path.join(EXAMPLES, "merged.json"), "merged")
         cat = render.load(os.path.join(EXAMPLES, "catalog.json"), "catalog")

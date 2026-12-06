@@ -582,6 +582,17 @@ ID list, or a criterion that maps an unknown ID.
   decide the criterion.
 - Ranges in the specification (`STR-01 to STR-09`) are expanded by the
   parser; `test_ids` always lists single IDs.
+- `preconditions` (optional) names what a test run must provide to decide the
+  criterion, one term of the top-level `preconditions` list, which defines
+  each `term` with its `meaning`. The specification gives them in a fifth
+  column *Preconditions* of its criteria tables and in tables
+  `| Precondition | Meaning |`; a specification with four columns has none,
+  and render then shows no preconditions.
+- A criterion whose test cases need different preconditions is split into
+  parts that keep its ID and add a running number (`M0-AC-09-1`,
+  `M0-AC-09-2`, ...); `parent` names the split criterion, which is met when
+  all of its parts are and has no entry of its own. Render derives `parent`
+  from the ID where it is missing.
 
 ## 4. Render
 
@@ -605,8 +616,8 @@ Pages:
 | `index.md` | run verdict, milestones with their criteria, the units grouped by verdict (failed, cleanup_failed, interrupted, not_run, then for the internal audience the units that passed only on retry, then not_implemented with what is missing, then skipped, unsupported, passed; a group of more than 10 units split by the first directory of the check path; failing groups with the first error, internally also the attempts), outside cases, provenance |
 | `guide.md` | how to read the report: unit, function, case and criterion verdicts, `covers` and `prepares`, the trace notation; every page links to it |
 | `units/<check>-L<level>.md` | one unit: verdict, errors, functions with their test cases, the checks of a module test, trace |
-| `cases/<id>.md` | one catalog case: verdict, the specification text, the functions that execute it with their trace |
-| `milestones/<id>.md` | the criteria of a milestone in a table, then the cases grouped by criterion, then the unmapped cases of the milestone, then apart from them the additional test scenarios of the milestone (source `additional`) that no criterion maps, which enter no verdict; an additional scenario mapped by a criterion of a milestone of our own, such as the preparation M0, is listed with that criterion like any case |
+| `cases/<id>.md` | one catalog case: verdict, the criteria that map it and their preconditions, the specification text, the functions that execute it with their trace |
+| `milestones/<id>.md` | the criteria of a milestone in a table, in the order of their IDs with numbers compared as numbers, with their preconditions where the catalog has them, a split criterion ahead of its parts with the verdict combined from theirs (failed if a part failed, passed if all passed, else open), then the cases grouped by criterion, then the unmapped cases of the milestone, then apart from them the additional test scenarios of the milestone (source `additional`) that no criterion maps, which enter no verdict; an additional scenario mapped by a criterion of a milestone of our own, such as the preparation M0, is listed with that criterion like any case |
 
 Without a catalog only `index.md` (with a table of the recorded test IDs) and
 the unit pages are written. `<check>` is the check path below its
