@@ -273,6 +273,9 @@ seconds, after `ts_scale_timeout`. `parent` links a nested context.
 
 `outcome` is
 
+- `ruled_out` if the helper stopped before its deadline because it found
+  that the condition cannot become true (`wait_for_jobstart` with
+  `verify_after`, when `qalter -w p` finds no suitable queue for the job);
 - `timeout` if a timeout error was raised inside the context, or if the
   deadline was reached without an error (a helper called with its error
   check switched off, e.g. to show that a job does not start);

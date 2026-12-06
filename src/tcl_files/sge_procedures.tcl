@@ -7162,6 +7162,18 @@ proc get_job_state {jobid {not_all_equal 0} {taskid task_id}} {
 # -f -g t and qalter -w p output is logged with the error, run as diagnostic
 # commands. Opens a poll context in the report record stream (CS-2936).
 #
+# With verify_after, a test that expects a job NOT to start need not sit out
+# the whole timeout: once the job has not started within verify_after
+# seconds, the time in which a job normally gets dispatched, qalter -w p asks
+# qmaster whether the job could run at all. If it has no suitable queue, the
+# wait ends at once as on a timeout (the poll context records ruled_out).
+# Otherwise (an assignment is possible, or the job is running already) the
+# wait goes on as without the option. qalter -w p triggers no scheduling run,
+# so it fits checks that schedule on demand. Use it only where the job is
+# kept from running by something qalter -w p sees (access lists, resources,
+# capacities, PEs, RQS, ARs), not by a scheduler policy alone (job order,
+# maxujobs, share tree, reservation).
+#
 # Example:
 #    foreach elem $jobs {
 #       wait_for_jobstart $elem "Sleeper" 300
@@ -7173,12 +7185,19 @@ proc get_job_state {jobid {not_all_equal 0} {taskid task_id}} {
 # @param seconds timeout in seconds
 # @param do_errorcheck if 1, report errors
 # @param do_tsm if 1, trigger a scheduling run (qconf -tsm) before waiting
-# @return 0 when the job is running, -1 on timeout or error
-proc wait_for_jobstart {jobid jobname seconds {do_errorcheck 1} {do_tsm 0}} {
+# @param verify_after seconds after which qalter -w p decides whether the job
+#        can start at all, scaled like the timeout; -1 (default) waits the
+#        whole timeout
+# @return 0 when the job is running, -1 on timeout, if the job cannot start
+#         (verify_after) or on error
+proc wait_for_jobstart {jobid jobname seconds {do_errorcheck 1} {do_tsm 0} {verify_after -1}} {
    get_current_cluster_config_array ts_config
 
    set seconds [ts_scale_timeout $seconds]
    tsrec_poll_begin "job $jobid running" $seconds
+   if {$verify_after >= 0} {
+      set verify_after [ts_scale_timeout $verify_after]
+   }
 
    if {[is_job_id $jobid] != 1} {
       if {$do_errorcheck == 1} {
@@ -7203,6 +7222,21 @@ proc wait_for_jobstart {jobid jobname seconds {do_errorcheck 1} {do_tsm 0}} {
          break
       }
       set runtime [expr [clock seconds] - $time]
+      if {$verify_after >= 0 && $runtime >= $verify_after && $runtime < $seconds} {
+         # once only: whatever the answer, the job is not ruled out again
+         set verify_after -1
+         set wp_output [start_sge_bin "qalter" "-w p $jobid"]
+         if {[string match "*[translate_macro MSG_JOB_NOSUITABLEQ_S "*"]*" $wp_output]} {
+            tsrec_poll_ruled_out
+            if {$do_errorcheck == 1} {
+               ts_log_severe "job $jobid \"$jobname\" cannot start:\n$wp_output"
+            } else {
+               ts_log_fine "job $jobid \"$jobname\" cannot start, qalter -w p:\n$wp_output"
+            }
+            return -1
+         }
+         ts_log_fine "job $jobid \"$jobname\" not running yet, qalter -w p:\n$wp_output"
+      }
       if {$runtime >= $seconds} {
          if {$do_errorcheck == 1} {
             tsrec_diagnostic {

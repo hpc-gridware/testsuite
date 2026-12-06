@@ -101,7 +101,8 @@ CRITERION_TEXT = {
 CRITERION_PART = re.compile(r"^(M\d+-AC-\d+)-(\d+)$")
 
 # poll outcomes as the trace states them
-OUTCOME_TEXT = {"met": "met", "timeout": "timed out", "error": "ended with an error"}
+OUTCOME_TEXT = {"met": "met", "timeout": "timed out", "error": "ended with an error",
+                "ruled_out": "ruled out"}
 
 # the options a module test gets to write its records (format.md, section 1.5)
 REPORT_OPTIONS = re.compile(r"(^|\s)--report(-run|-attempt|-label)?=\S+")

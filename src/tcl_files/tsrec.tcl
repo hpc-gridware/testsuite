@@ -1011,11 +1011,30 @@ proc tsrec_poll_due {id now_ms} {
    return [expr {$now_ms - [dict get $tsrec(poll,$id) start] >= $timeout_ms - $slack}]
 }
 
+## @brief Mark the poll context of the calling wait helper as ruled out
+#
+# For a helper that stops waiting before its deadline because it found out
+# that the condition cannot become true, e.g. wait_for_jobstart when qalter
+# -w p says the job has no suitable queue. The context then closes with the
+# outcome ruled_out instead of timeout.
+# @return nothing
+proc tsrec_poll_ruled_out {} {
+   global tsrec
+   if {![uplevel 1 {info exists tsrec_poll_guard}]} {
+      return
+   }
+   set id [uplevel 1 {set tsrec_poll_guard}]
+   if {[info exists tsrec(poll,$id)]} {
+      dict set tsrec(poll,$id) ruled_out 1
+   }
+}
+
 ## @brief Close a poll context and record it; variable trace installed by tsrec_poll_begin
 #
-# The outcome is timeout if a timeout error was raised inside the context or
-# the deadline was reached silently (a helper called without error check),
-# error if any other error was raised, met otherwise.
+# The outcome is ruled_out if the helper said so (tsrec_poll_ruled_out),
+# timeout if a timeout error was raised inside the context or the deadline
+# was reached silently (a helper called without error check), error if any
+# other error was raised, met otherwise.
 # @param id the poll context id
 # @param args the arguments of the variable trace (name1 name2 op), unused
 # @return nothing
@@ -1027,7 +1046,9 @@ proc tsrec_poll_end {id args} {
    set end_ms [clock milliseconds]
    tsrec_context_pop $id
    set poll $tsrec(poll,$id)
-   if {[dict get $poll timeout_error]} {
+   if {[dict exists $poll ruled_out]} {
+      set outcome "ruled_out"
+   } elseif {[dict get $poll timeout_error]} {
       set outcome "timeout"
    } elseif {[dict get $poll error]} {
       set outcome "error"
