@@ -38,9 +38,13 @@
 # Every accounting record of the job has to name an sge_execd which enforced the limit in
 # deleted_by. When a task is killed first, the record of the job has failed 0 and the exit status
 # of the job script, deleted_by is what shows the limit.
-# One exception: when the job script is killed first, a task on the other host can die with it
-# before the sge_execd there enforces the limit. If its exit reaches sge_qmaster before the one of
-# the job script, its record is written without deleted_by.
+# Exceptions: a task which was not killed by its own sge_execd dies with the job. If its exit
+# reaches sge_qmaster before the one of the killed part, its record is written without deleted_by.
+#    - the job script is killed first: a task on the other host can die with it before the
+#      sge_execd there enforces the limit
+#    - a task is killed first: the other task dies when the job script exits, before its
+#      sge_execd enforces the limit (with -scope slave the task on the host of the job script has
+#      no limit at all); the record of the killed task has to name its sge_execd
 
 # define global variable in this namespace
 global check_name
@@ -224,6 +228,7 @@ proc issue_3087_get_records {job_id amount records_var} {
 # @param hosts the hosts whose sge_execd may have enforced the limit
 # @param what the record, for the error messages
 # @param allow_empty 1 if the record may have no deleted_by, see issue_3087_check_job
+# @return 1 if the record names an sge_execd, 0 if it has no deleted_by or a wrong one
 proc issue_3087_check_record {records pe_task_id hosts what {allow_empty 0}} {
    set record [dict get $records $pe_task_id]
 
@@ -233,8 +238,8 @@ proc issue_3087_check_record {records pe_task_id hosts what {allow_empty 0}} {
    }
    if {$allow_empty && $deleted_by == ""} {
       ts_log_fine "the accounting record of $what has no deleted_by, the task died with the job\
-                   script before its sge_execd enforced the limit"
-      return
+                   before sge_qmaster knew the cause"
+      return 0
    }
    set expected {}
    foreach host $hosts {
@@ -253,6 +258,7 @@ proc issue_3087_check_record {records pe_task_id hosts what {allow_empty 0}} {
       ts_log_severe "the accounting record of $what has deleted_by \"$deleted_by\", expected\
                      [join $expected { or }]"
    }
+   return $ok
 }
 
 ## @brief check all accounting records of a job
@@ -293,23 +299,44 @@ proc issue_3087_check_job {job_id amount scope} {
       }
    }
 
+   set named_tasks 0
    foreach pe_task_id [lsort [dict keys $records]] {
       if {$pe_task_id == "NONE"} {
          set what "job $job_id"
       } else {
          set what "pe task $pe_task_id of job $job_id"
       }
-      # When the job script was killed first, a task on another host can die with it before the
-      # sge_execd there enforces the limit. If its exit is reported before the one of the job
-      # script, sge_qmaster writes its record without knowing about the limit.
+      # A task which was not killed by its own sge_execd can have a record without deleted_by:
+      # it died with the job, and its exit reached sge_qmaster before the one of the killed part.
+      # - the job script was killed first: a task on the other host can die with it before the
+      #   sge_execd there enforces the limit
+      # - a task was killed first, h_rt for the slave tasks only: the task on the host of the job
+      #   script has no limit, it dies when the job script exits
+      # - a task was killed first, h_rt for the job: either task can be the killed one, the other
+      #   one dies when the job script exits; the killed one has to name its sge_execd
       set allow_empty 0
-      if {$exit_status == 137 && $pe_task_id != "NONE"} {
+      if {$pe_task_id != "NONE"} {
          set task_host [dict get [dict get $records $pe_task_id] hostname]
-         if {[resolve_host $task_host 0] != [resolve_host $master_host 0]} {
+         set on_master_host [expr {[resolve_host $task_host 0] == [resolve_host $master_host 0]}]
+         if {$exit_status == 137} {
+            set allow_empty [expr {!$on_master_host}]
+         } elseif {$scope == "slave"} {
+            set allow_empty $on_master_host
+         } else {
             set allow_empty 1
          }
       }
-      issue_3087_check_record $records $pe_task_id $hosts $what $allow_empty
+      if {[issue_3087_check_record $records $pe_task_id $hosts $what $allow_empty]} {
+         if {$pe_task_id != "NONE"} {
+            incr named_tasks
+         }
+      }
+   }
+
+   # with the task records, the killed task names its sge_execd
+   if {$amount > 1 && $exit_status != 137 && $named_tasks == 0} {
+      ts_log_severe "job $job_id: a task was killed first, but no record of its tasks names an\
+                     sge_execd in deleted_by"
    }
 }
 
