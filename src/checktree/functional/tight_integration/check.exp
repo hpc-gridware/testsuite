@@ -360,6 +360,11 @@ proc tight_integration_check_messages {mode1 mode2 scenario {expect_error 0}} {
          if {[string match "*nr of dynamic event clients exceeds max file descriptor limit*" $message]} {
             set skip_message 1
          }
+         # MSG_ORD_USRPRJVERSION_SUU: a ticket order of the scheduler crossed a change of the
+         # user or project (e.g. its usage), timing between sge_qmaster and the scheduler
+         if {[string match "*scheduler sent an order for a changed user/project*" $message]} {
+            set skip_message 1
+         }
 
          #
          # Write out any unexpected warning message and header, if required.
