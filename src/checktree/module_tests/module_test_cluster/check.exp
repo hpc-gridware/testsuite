@@ -123,6 +123,10 @@ lappend cluster_module_tests {test_qmaster_request_structure "9.1.9"}
 # CS-3134: qmaster sets the script file name (JB_exec_file) of a submitted job itself and never keeps one a client
 # sent. GDI submissions with a forged name, read back from qmaster. Needs a RUNNING qmaster. Fixed in 9.1.9 too.
 lappend cluster_module_tests {test_qmaster_job_exec_file "9.1.9"}
+# CS-3387/CS-3388: qmaster refuses a submitted job that carries a job number - one held by an existing job and a
+# free one - so a client cannot pick the number a script is written under, and a job script qmaster wrote can be
+# read back by qresub. GDI submissions, the way a modified client would send them. Needs a RUNNING qmaster.
+lappend cluster_module_tests {test_qmaster_job_number "9.2.0"}
 
 # the levels of binaries which the version of the cluster does not have are left out
 # when the check tree is read, see ocs_module_test_set_version_ranges
@@ -146,6 +150,7 @@ set check_description(5) "test_qmaster_procedure_mod (needs a running qmaster)"
 set check_description(6) "test_spool_duplicates (needs SGE_ROOT)"
 set check_description(7) "test_qmaster_request_structure (needs a running qmaster)"
 set check_description(8) "test_qmaster_job_exec_file (needs a running qmaster)"
+set check_description(9) "test_qmaster_job_number (needs a running qmaster)"
 
 set check_functions {}
 lappend check_functions "cluster_module_tests_run"
