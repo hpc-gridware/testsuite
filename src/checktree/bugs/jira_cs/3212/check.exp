@@ -1,0 +1,201 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3212: sge_execd sent the number of processors of its host only once, after its start. An
+# execution host that was deleted and added again while its sge_execd was running reported
+# 0 processors (qconf -se, qconf -sep) until the sge_execd was restarted.
+#
+# The check deletes an execution host with qconf -de while its sge_execd runs, adds it again with
+# qconf -Ae and requires the host to report its number of processors again.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_version_range
+global check_root_access_needs
+
+set check_version_range {"9.1.9" ""}
+
+set check_root_access_needs "no"
+
+set check_name           "issue_3212"
+set check_category       "BUG EXECD VERIFIED"
+set check_description(0) "a re-added execution host reports its processors without an execd restart"
+
+set check_needs          "init_core_system"
+
+set check_setup_function issue_3212_setup
+set check_cleanup_function issue_3212_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3212_readd_host"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+proc issue_3212_setup {} {
+   global issue_3212_host issue_3212_processors issue_3212_file issue_3212_groups
+   global issue_3212_deleted
+
+   set issue_3212_groups {}
+   set issue_3212_deleted 0
+
+   set issue_3212_host [host_conf_get_suited_hosts]
+   if {[get_exechost eh $issue_3212_host] != 0} {
+      return 99
+   }
+   set issue_3212_processors $eh(processors)
+   if {$issue_3212_processors == 0} {
+      ts_log_config "host $issue_3212_host reports 0 processors already, restart its execd first"
+      return 99
+   }
+
+   # the definition of the host for qconf -Ae, without the values the execd reports
+   set issue_3212_file [get_tmp_file_name]
+   start_sge_bin "qconf" "-se $issue_3212_host | grep -v load_values | grep -v processors\
+                          > $issue_3212_file"
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot write the definition of host $issue_3212_host to $issue_3212_file"
+      return 99
+   }
+
+   return 0
+}
+
+proc issue_3212_cleanup {} {
+   global issue_3212_host issue_3212_processors issue_3212_file issue_3212_groups
+   global issue_3212_deleted
+
+   # restore the host if the check stopped between qconf -de and qconf -Ae
+   if {$issue_3212_deleted} {
+      start_sge_bin "qconf" "-Ae $issue_3212_file"
+   }
+   foreach group $issue_3212_groups {
+      start_sge_bin "qconf" "-aattr hostgroup hostlist $issue_3212_host $group"
+   }
+
+   unset -nocomplain issue_3212_host issue_3212_processors issue_3212_file issue_3212_groups
+   unset -nocomplain issue_3212_deleted
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief the host groups that list a host directly
+#
+# The reserved host groups of newer versions are left out: the qmaster maintains "@admin_hosts",
+# "@submit_hosts" and "@exec_hosts" itself, and "@@<queue>" belongs to its cluster queue.
+#
+# @param host the host
+# @return the names of the host groups
+proc issue_3212_groups_of_host {host} {
+   set groups {}
+   if {[get_hostgroup_list group_list] != 0} {
+      return $groups
+   }
+   set resolved [resolve_host $host 0]
+   foreach group $group_list {
+      if {$group eq "@admin_hosts" || $group eq "@submit_hosts" || $group eq "@exec_hosts" ||
+          [string match "@@*" $group]} {
+         continue
+      }
+      if {[get_hostgroup $group hgrp] != 0} {
+         continue
+      }
+      foreach member $hgrp(hostlist) {
+         if {[string index $member 0] != "@" && [resolve_host $member 0] == $resolved} {
+            lappend groups $group
+            break
+         }
+      }
+   }
+   return $groups
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief delete and add a host while its execd runs, require its processors to come back
+proc issue_3212_readd_host {} {
+   global issue_3212_host issue_3212_processors issue_3212_file issue_3212_groups
+   global issue_3212_deleted
+
+   set host $issue_3212_host
+
+   # a host listed in a host group cannot be deleted
+   foreach group [issue_3212_groups_of_host $host] {
+      set output [start_sge_bin "qconf" "-dattr hostgroup hostlist $host $group"]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "cannot remove host $host from host group $group:\n$output"
+         return
+      }
+      lappend issue_3212_groups $group
+   }
+
+   set output [start_sge_bin "qconf" "-de $host"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot delete execution host $host:\n$output"
+      return
+   }
+   set issue_3212_deleted 1
+
+   set output [start_sge_bin "qconf" "-Ae $issue_3212_file"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot add execution host $host again:\n$output"
+      return
+   }
+   set issue_3212_deleted 0
+
+   foreach group $issue_3212_groups {
+      set output [start_sge_bin "qconf" "-aattr hostgroup hostlist $host $group"]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "cannot add host $host to host group $group again:\n$output"
+         return
+      }
+   }
+   set issue_3212_groups {}
+
+   # the execd's next load report makes qmaster ask for a full report, which has to bring the
+   # processors along
+   set timeout [ts_scale_timeout 120]
+   set end [expr [clock seconds] + $timeout]
+   set processors 0
+   while {[clock seconds] < $end} {
+      if {[get_exechost eh $host] == 0} {
+         set processors $eh(processors)
+         ts_log_fine "host $host reports $processors processors"
+         if {$processors == $issue_3212_processors} {
+            break
+         }
+      }
+      sleep_for_seconds 5
+   }
+
+   if {$processors != $issue_3212_processors} {
+      ts_log_severe "host $host reports $processors processors $timeout s after it was added\
+                     again, expected $issue_3212_processors"
+   }
+}
