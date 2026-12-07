@@ -125,8 +125,9 @@ proc issue_2564_setup {} {
 }
 # -------- local test procedures -----------------------------------------------
 
+## @brief Check job scheduling and job numbering across the job ID wrap-around
 #
-# This is the test plan:
+# The test plan:
 #
 # o first clean up any leftovers from previous (possibly failed tests)
 # o save original job sequence number file and create a copy
@@ -135,9 +136,13 @@ proc issue_2564_setup {} {
 # o create a mix of dummy jobs (array and sequential) using two projects
 #   with fshares attribute. This should execercise the areas in the
 #   scheduler which make assumptions about steadily increasing JobID's.
+# o require the job numbers to be consecutive across the wrap-around
+#   (CS-3388: no number may be lost)
 # o Monitor job processing: test failure scenario is JobID 1 running with
 #   more senior jobs (i.e. higher numbered) pending.
 #
+# @return -1 if a job could not be submitted, nothing otherwise; failures are
+#         reported with ts_log_severe
 proc issue_2564_check {} {
    global CHECK_USER
    global ts_config
@@ -146,6 +151,8 @@ proc issue_2564_check {} {
    global project_3
    global jid_list
    global grace_period
+
+   set jid_list {}
 
    #
    # Create new sequence file and store new sequence number.
@@ -207,6 +214,23 @@ proc issue_2564_check {} {
          return -1
       }
    }
+   #
+   # CS-3388: the job numbers are handed out without a gap, also across the
+   # wrap-around: start_jid+1 ... max_jid, then 1, 2, 3, ...
+   #
+   set expected_jid [expr {$start_jid + 1}]
+   foreach jid $jid_list {
+      if {$jid != $expected_jid} {
+         ts_log_severe "issue_2564_check: got job number $jid, expected $expected_jid (job numbers $jid_list)"
+         return
+      }
+      if {$expected_jid == $max_jid} {
+         set expected_jid 1
+      } else {
+         incr expected_jid
+      }
+   }
+   ts_log_fine "issue_2564_check: job numbers are consecutive across the wrap-around: $jid_list"
    #
    # Start monitoring the system. Wait for Job ID and see if
    # more senior jobs are pending. This is the test failure
