@@ -137,6 +137,8 @@ lappend generic_module_tests {test_common_procfs "9.1.9" 0 ""}
 lappend generic_module_tests {test_procedure_client_net "9.2.0" 0 ""}
 # CS-3368: the phase timing of job submissions
 lappend generic_module_tests {test_qmaster_job_add_timing "9.2.0" 0 ""}
+# CS-3380: a subscription that cannot be made is reported, the mirror data store does not get ready
+lappend generic_module_tests {test_mir_subscribe_error "9.2.0" 0 ""}
 
 # the levels of binaries which the version of the cluster does not have are left out
 # when the check tree is read, see ocs_module_test_set_version_ranges
@@ -171,6 +173,7 @@ set check_description(22) "test_gdi_act_qmaster"
 set check_description(23) "test_common_procfs"
 set check_description(24) "test_procedure_client_net"
 set check_description(25) "test_qmaster_job_add_timing"
+set check_description(26) "test_mir_subscribe_error"
 
 set check_functions {}
 lappend check_functions "generic_module_tests_run"

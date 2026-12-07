@@ -40,7 +40,7 @@ set module_tests_with_report {test_comm_xml_parse test_comm_loopback test_sgeobj
                               test_cull_lazy test_cull_descr test_cull_plugin
                               test_uti_cpp_features test_uti_exception test_sgeobj_AnswerException
                               test_sgeobj_unique_keys test_sgeobj_priority_key
-                              test_sgeobj_priority_data test_mir_priority_events
+                              test_sgeobj_priority_data test_mir_priority_events test_mir_subscribe_error
                               test_sched_ticket_orders test_evm_event_payload
                               test_comm_compare_hosts test_common_procfs test_uti_output_buffer
                               test_comm_host_list test_comm_list_contract
