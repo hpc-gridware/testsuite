@@ -1,0 +1,276 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3393: with a reprioritize interval the scheduler passes the tickets of the running jobs to the execution
+# daemons once per interval. The scheduler thread started a run only when events arrived, and a quiet cluster sends
+# few of them, so the tickets reached the execds only with the next event, up to a load report interval late. The
+# scheduler thread now wakes up when the interval is due and starts a run without events.
+#
+# The check watches qmaster's communication with qping -dump: qmaster sends the tickets to an execd with the
+# message TAG_CHANGE_TICKET, and only in the runs that pass the tickets on. With running jobs on one host and no
+# other activity the messages come once per interval. With the interval 0 none come.
+#
+# The load reports of the execds are events for the scheduler. With the load_report_time of the testsuite
+# (15 seconds) and several execds an event arrives in every schedule interval, so the tickets went out once per
+# interval also without the fix. The check raises the load_report_time to one minute, so that the cluster is
+# quiet between the load reports.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range "9.2.0"
+
+set check_name           "issue_3393"
+set check_category       "BUG SCHEDULER VERIFIED"
+set check_description(0) "the tickets of running jobs reach the execd once per reprioritize interval without events"
+
+set check_needs          "init_core_system"
+set check_root_access_needs "yes"
+
+set check_setup_function issue_3393_setup
+set check_cleanup_function issue_3393_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3393_tickets_once_per_interval"
+lappend check_functions "issue_3393_no_tickets_without_interval"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief save the scheduler and the global configuration, raise the load_report_time to one minute and choose
+#         the execution host of the jobs
+#
+# @return 0
+proc issue_3393_setup {} {
+   global issue_3393_host issue_3393_schedd_backup issue_3393_interval issue_3393_config_backup
+
+   get_schedd_config issue_3393_schedd_backup
+   get_config issue_3393_config_backup
+   set config(load_report_time) "0:1:0"
+   set_config_and_propagate config
+   set issue_3393_host [resolve_host [host_conf_get_suited_hosts 1] 1]
+   set issue_3393_interval 10
+
+   return 0
+}
+
+## @brief stop qping, delete the jobs and restore the scheduler and the global configuration
+#
+# @return none
+proc issue_3393_cleanup {} {
+   global issue_3393_host issue_3393_schedd_backup issue_3393_interval issue_3393_dump issue_3393_config_backup
+
+   if {[info exists issue_3393_dump(spawn_sid)]} {
+      cleanup_qping_dump_output issue_3393_dump
+   }
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   if {[info exists issue_3393_schedd_backup]} {
+      set_schedd_config issue_3393_schedd_backup
+   }
+   if {[info exists issue_3393_config_backup]} {
+      reset_config_and_propagate issue_3393_config_backup
+   }
+
+   unset -nocomplain issue_3393_host issue_3393_schedd_backup issue_3393_interval issue_3393_dump
+   unset -nocomplain issue_3393_config_backup
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief set the reprioritize interval and start two jobs on the test host
+#
+# @param interval the reprioritize interval in seconds, 0 switches it off
+# @return 1 when both jobs run, 0 otherwise (logged as severe)
+proc issue_3393_start_jobs {interval} {
+   global issue_3393_host
+
+   set schedd_conf(reprioritize_interval) [format "0:0:%d" $interval]
+   set_schedd_config schedd_conf
+
+   foreach name {cs3393a cs3393b} {
+      set job_id [submit_job "-l h=$issue_3393_host -N $name -o /dev/null -j y -b y /bin/sleep 3600"]
+      if {$job_id <= 0} {
+         return 0
+      }
+      trigger_scheduling
+      if {[wait_for_jobstart $job_id $name 120] != 0} {
+         return 0
+      }
+   }
+
+   return 1
+}
+
+## @brief take the time of a qping -dump line over if it is a ticket message not seen before
+#
+# @param line the line qping -dump printed
+# @param seen_var name of the list of the remote endpoints and message ids seen so far
+# @param times_var name of the list of the times in seconds since midnight
+# @return none
+proc issue_3393_take_line {line seen_var times_var} {
+   upvar $seen_var seen $times_var times
+
+   if {[string first "TAG_CHANGE_TICKET" $line] < 0} {
+      return
+   }
+   set columns [split $line "|"]
+   set key "[string trim [lindex $columns 3]],[string trim [lindex $columns 7]]"
+   if {[lsearch -exact $seen $key] >= 0} {
+      return
+   }
+   lappend seen $key
+   if {[regexp {(\d\d):(\d\d):(\d\d)(\.\d+)?} [lindex $columns 0] match h m s fraction]} {
+      set time [expr {[scan $h %d] * 3600 + [scan $m %d] * 60 + [scan $s %d]}]
+      if {$fraction ne ""} {
+         set time [expr {$time + double("0$fraction")}]
+      }
+      ts_log_fine "tickets sent: [string trim $line]"
+      lappend times $time
+   }
+}
+
+## @brief the times at which qmaster sent tickets to an execd, read from qping -dump for the given time
+#
+# qping -dump prints one line per message, its columns separated by "|": the time (hh:mm:ss.micro), the local
+# endpoint, the direction, the remote endpoint, the format, the acknowledge type, the message tag and the
+# message id. A message is counted once per remote endpoint and message id.
+#
+# @param seconds how long to read
+# @return the list of the times in seconds since midnight, in the order qping printed them; an empty list also
+#         when qping could not be started (logged as severe)
+proc issue_3393_ticket_messages {seconds} {
+   global issue_3393_dump
+
+   unset -nocomplain issue_3393_dump
+   setup_qping_dump issue_3393_dump
+   if {![info exists issue_3393_dump(spawn_id)]} {
+      ts_log_severe "qping -dump could not be started"
+      return {}
+   }
+   set sp_id $issue_3393_dump(spawn_id)
+
+   set times {}
+   set seen {}
+   set end [expr {[clock seconds] + $seconds}]
+   while {[clock seconds] < $end} {
+      set timeout [expr {max(1, $end - [clock seconds])}]
+      expect {
+         -i $sp_id full_buffer {
+            ts_log_severe "buffer overflow, please increment CHECK_EXPECT_MATCH_MAX_BUFFER"
+            break
+         }
+         -i $sp_id eof {
+            ts_log_severe "qping -dump ended unexpectedly"
+            break
+         }
+         -i $sp_id timeout {
+         }
+         -i $sp_id -re {[^\n]*\n} {
+            issue_3393_take_line $expect_out(0,string) seen times
+         }
+      }
+   }
+   cleanup_qping_dump_output issue_3393_dump
+   unset -nocomplain issue_3393_dump
+
+   return $times
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief with the reprioritize interval 0:0:10 and no other activity the tickets reach the execd once per interval
+#
+# Two jobs run on one host, so one message per run carries the tickets of both. Over 90 seconds qmaster sends at
+# least five messages. The time between two of them is not less than the interval minus 2 seconds. It is not more
+# than the interval plus the schedule interval plus 2 seconds: a run without events does not start earlier than
+# the schedule interval after the last run, and a run for an event that came before the interval was due delays
+# it by up to that much. Without the wake-up of the scheduler thread the messages follow the events, here the load
+# reports of the execds once a minute.
+#
+# @return none
+proc issue_3393_tickets_once_per_interval {} {
+   global issue_3393_interval
+
+   get_schedd_config schedd_conf
+   set schedule_interval 0
+   foreach part [split $schedd_conf(schedule_interval) ":"] {
+      set schedule_interval [expr {$schedule_interval * 60 + [scan $part %d]}]
+   }
+   set max_gap [expr {$issue_3393_interval + $schedule_interval + 2}]
+
+   if {![issue_3393_start_jobs $issue_3393_interval]} {
+      return
+   }
+   # let the events of the job starts pass
+   after [expr {2 * $issue_3393_interval * 1000}]
+
+   set times [issue_3393_ticket_messages 90]
+   ts_log_fine "times of the ticket messages: $times"
+   if {[llength $times] < 5} {
+      ts_log_severe "qmaster sent the tickets [llength $times] times in 90 seconds with the reprioritize interval\
+                     $issue_3393_interval seconds, expected at least 5"
+      return
+   }
+   set gaps {}
+   for {set i 1} {$i < [llength $times]} {incr i} {
+      set gap [expr {[lindex $times $i] - [lindex $times [expr {$i - 1}]]}]
+      if {$gap < 0} {
+         # midnight passed
+         set gap [expr {$gap + 86400}]
+      }
+      lappend gaps [format "%.1f" $gap]
+   }
+   foreach gap $gaps {
+      if {$gap < $issue_3393_interval - 2 || $gap > $max_gap} {
+         ts_log_severe "the tickets did not reach the execd once per reprioritize interval of $issue_3393_interval\
+                        seconds (at most $max_gap seconds apart), the seconds between the messages were: $gaps"
+         return
+      }
+   }
+   ts_log_fine "seconds between the ticket messages: $gaps"
+}
+
+## @brief with the reprioritize interval 0 qmaster sends no tickets to the execd
+#
+# @return none
+proc issue_3393_no_tickets_without_interval {} {
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   if {![issue_3393_start_jobs 0]} {
+      return
+   }
+
+   set times [issue_3393_ticket_messages 30]
+   if {[llength $times] > 0} {
+      ts_log_severe "qmaster sent the tickets [llength $times] times in 30 seconds with the reprioritize interval 0"
+   }
+}
