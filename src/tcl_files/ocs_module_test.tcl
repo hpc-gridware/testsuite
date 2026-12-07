@@ -43,7 +43,9 @@ set module_tests_with_report {test_comm_xml_parse test_comm_loopback test_sgeobj
                               test_sgeobj_priority_data test_mir_priority_events
                               test_sched_ticket_orders test_evm_event_payload
                               test_comm_compare_hosts test_common_procfs test_uti_output_buffer
-                              test_comm_host_list test_comm_list_contract}
+                              test_comm_host_list test_comm_list_contract
+                              test_cl_raw_list test_cl_log_list test_cl_parameter_list test_cl_util
+                              test_cl_thread test_cl_thread_list}
 
 ## @brief Leave out the levels whose binary the version of the cluster does not have
 #

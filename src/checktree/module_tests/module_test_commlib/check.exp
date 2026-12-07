@@ -79,6 +79,14 @@ lappend commlib_module_tests {test_cl_hostname_list "9.2.0" 0 "" "-loops 3 0 loc
 lappend commlib_module_tests {test_cl_endpoint_list "" 0 "" "0 ep_host_a ep_host_b ep_host_c"}
 # CS-3262: payloads of any size, many messages and the payload ownership over a real TCP connection
 lappend commlib_module_tests {test_comm_loopback "9.2.0" 0 ""}
+# CS-3262: the commlib lists pinned before their containers are replaced (step 8a of the commlib redesign):
+# raw and string list, log list, parameter list, cl_util helpers, thread wrapper, thread list
+lappend commlib_module_tests {test_cl_raw_list "9.2.0" 0 ""}
+lappend commlib_module_tests {test_cl_log_list "9.2.0" 0 ""}
+lappend commlib_module_tests {test_cl_parameter_list "9.2.0" 0 ""}
+lappend commlib_module_tests {test_cl_util "9.2.0" 0 ""}
+lappend commlib_module_tests {test_cl_thread "9.2.0" 0 ""}
+lappend commlib_module_tests {test_cl_thread_list "9.2.0" 0 ""}
 
 # the levels of binaries which the version of the cluster does not have are left out
 # when the check tree is read, see ocs_module_test_set_version_ranges
@@ -100,6 +108,12 @@ set check_description(9) "test_cl_hostalias_list"
 set check_description(10) "test_cl_hostname_list"
 set check_description(11) "test_cl_endpoint_list"
 set check_description(12) "test_comm_loopback"
+set check_description(13) "test_cl_raw_list"
+set check_description(14) "test_cl_log_list"
+set check_description(15) "test_cl_parameter_list"
+set check_description(16) "test_cl_util"
+set check_description(17) "test_cl_thread"
+set check_description(18) "test_cl_thread_list"
 
 set check_functions {}
 lappend check_functions "commlib_module_tests_run"
