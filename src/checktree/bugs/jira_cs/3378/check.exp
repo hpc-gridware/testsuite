@@ -1,0 +1,246 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3378: sge_qmaster applied the modify request of an event client (event delivery interval,
+# subscription, busy handling) whoever sent it, so any user could change the event client of
+# another user. A modify is now only accepted from the user who registered the event client or
+# from a manager; other users get STATUS_ENOTOWNER.
+# The test client test_qmaster_foreign_requests registers an event client and sends the modify
+# request as another user, as the owner and as a manager.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range "9.2.0"
+
+set check_name           "issue_3378"
+set check_category       "BUG EVENTCLIENT SECURITY TESTBIN VERIFIED"
+set check_description(0) "sge_qmaster rejects the modify of an event client sent by a user who neither\
+                          registered the event client nor is a manager (CS-3378)"
+
+set check_needs          "init_core_system"
+set check_root_access_needs "no"
+
+set check_setup_function issue_3378_setup
+set check_cleanup_function issue_3378_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3378_modify_by_foreign_user"
+lappend check_functions "issue_3378_modify_by_owner"
+lappend check_functions "issue_3378_modify_by_manager"
+
+# ---------------------------------------------------------------------------
+
+## @brief Checks that the test client is installed
+#
+# @return 0 on success, 99 if the test client is not installed
+proc issue_3378_setup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER issue_3378_host issue_3378_client
+
+   set issue_3378_host $ts_config(master_host)
+   set issue_3378_client [get_test_path "test_qmaster_foreign_requests" $issue_3378_host]
+   if {![is_remote_file $issue_3378_host $CHECK_USER $issue_3378_client]} {
+      ts_log_config "test binary $issue_3378_client is not installed"
+      return 99
+   }
+
+   return 0
+}
+
+## @brief Unsets the globals of the check
+#
+# @return nothing
+proc issue_3378_cleanup {} {
+   global issue_3378_host issue_3378_client
+
+   unset -nocomplain issue_3378_host issue_3378_client
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief Registers an event client as the given user
+#
+# Starts the test client in register mode and waits for the id of its event client.
+#
+# @param user   the user who registers the event client
+# @param id_var name of the variable which receives the id of the event client
+# @return the spawn id list of the test client, empty if the event client was not registered
+proc issue_3378_start_event_client {user id_var} {
+   global issue_3378_host issue_3378_client
+   upvar $id_var id
+
+   set id 0
+   set sid [open_remote_spawn_process $issue_3378_host $user $issue_3378_client "register 120 5"]
+   if {[llength $sid] < 2} {
+      ts_log_severe "cannot start $issue_3378_client on host $issue_3378_host as user $user"
+      return {}
+   }
+
+   set sp_id [lindex $sid 1]
+   set end_time [expr {[timestamp] + 60}]
+   while {$id == 0 && [timestamp] < $end_time} {
+      set timeout 5
+      expect {
+         -i $sp_id full_buffer {
+            ts_log_severe "expect full_buffer error while reading from the test client"
+            break
+         }
+         -i $sp_id timeout {
+         }
+         -i $sp_id eof {
+            break
+         }
+         -i $sp_id -- "*\n" {
+            foreach line [split $expect_out(0,string) "\n"] {
+               set line [string trim $line]
+               if {[string match "EVENT_CLIENT_ID *" $line]} {
+                  set id [lindex $line 1]
+               }
+            }
+         }
+      }
+   }
+   if {$id == 0} {
+      ts_log_severe "the test client did not register an event client as user $user"
+      close_spawn_process $sid
+      return {}
+   }
+   ts_log_fine "event client $id of user $user is registered"
+
+   return $sid
+}
+
+## @brief Sends a modify request for an event client and returns the status of the answer
+#
+# @param user the user who sends the modify request
+# @param id   the id of the event client to modify
+# @return the status of the answer (1 = STATUS_OK, 18 = STATUS_ENOTOWNER), -1 if the request failed
+proc issue_3378_modify {user id} {
+   global issue_3378_host
+
+   set output [start_test_bin "test_qmaster_foreign_requests" "modify $id 1" $issue_3378_host $user]
+   if {$prg_exit_state != 0 || ![string match "*done, rc=0*" $output]} {
+      ts_log_severe "test_qmaster_foreign_requests modify $id failed as user $user\
+                     (exit state $prg_exit_state):\n$output"
+      return -1
+   }
+   foreach line [split $output "\n"] {
+      set line [string trim $line]
+      if {[string match "MODIFY_STATUS *" $line]} {
+         return [lindex $line 1]
+      }
+   }
+   ts_log_severe "test_qmaster_foreign_requests modify $id printed no answer status:\n$output"
+   return -1
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief Another user cannot modify an event client
+#
+# @return nothing
+proc issue_3378_modify_by_foreign_user {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER CHECK_FIRST_FOREIGN_SYSTEM_USER
+
+   set sid [issue_3378_start_event_client $CHECK_USER id]
+   if {$sid == {}} {
+      return
+   }
+
+   init_logfile_wait $ts_config(master_host) [get_qmaster_messages_file]
+   set status [issue_3378_modify $CHECK_FIRST_FOREIGN_SYSTEM_USER $id]
+   if {$status == -1} {
+      close_logfile_wait
+   } elseif {$status != 18} {
+      close_logfile_wait
+      ts_log_severe "user $CHECK_FIRST_FOREIGN_SYSTEM_USER modified event client $id of user $CHECK_USER:\
+                     answer status $status, expected 18 (STATUS_ENOTOWNER)"
+   } else {
+      set pattern [translate_macro MSG_EVE_NOTOWNER_SUU "modify" $id "*"]
+      logfile_wait $pattern 60 1 0
+      if {$logfile_wait_error != 0} {
+         ts_log_severe "sge_qmaster did not log the rejected modify of event client $id sent by user\
+                        $CHECK_FIRST_FOREIGN_SYSTEM_USER"
+      }
+   }
+
+   close_spawn_process $sid
+}
+
+## @brief The user who registered an event client can modify it
+#
+# @return nothing
+proc issue_3378_modify_by_owner {} {
+   global CHECK_USER
+
+   set sid [issue_3378_start_event_client $CHECK_USER id]
+   if {$sid == {}} {
+      return
+   }
+
+   set status [issue_3378_modify $CHECK_USER $id]
+   if {$status != -1 && $status != 1} {
+      ts_log_severe "user $CHECK_USER could not modify its own event client $id: answer status $status,\
+                     expected 1 (STATUS_OK)"
+   }
+
+   close_spawn_process $sid
+}
+
+## @brief A manager can modify the event client of another user
+#
+# @return nothing
+proc issue_3378_modify_by_manager {} {
+   global CHECK_USER CHECK_FIRST_FOREIGN_SYSTEM_USER
+
+   set managers {}
+   foreach line [split [start_sge_bin "qconf" "-sm"] "\n"] {
+      lappend managers [string trim $line]
+   }
+   if {[lsearch -exact $managers $CHECK_USER] < 0} {
+      ts_log_config "user $CHECK_USER is no manager"
+      return
+   }
+
+   set sid [issue_3378_start_event_client $CHECK_FIRST_FOREIGN_SYSTEM_USER id]
+   if {$sid == {}} {
+      return
+   }
+
+   set status [issue_3378_modify $CHECK_USER $id]
+   if {$status != -1 && $status != 1} {
+      ts_log_severe "manager $CHECK_USER could not modify event client $id of user\
+                     $CHECK_FIRST_FOREIGN_SYSTEM_USER: answer status $status, expected 1 (STATUS_OK)"
+   }
+
+   close_spawn_process $sid
+}
