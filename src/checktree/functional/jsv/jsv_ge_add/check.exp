@@ -502,12 +502,12 @@ proc jsv_ge_add_pe_max {} {
 
 ## @brief Set, modify and delete the checkpoint interval of a job with a JSV
 #
-# Since 9.2.0 the JSV sets the interval as a time, like qsub -c takes it and like it is sent to the
+# Since 9.1.9 the JSV sets the interval as a time, like qsub -c takes it and like it is sent to the
 # JSV (CS-3218). Before, c_interval was parsed as a date.
 #
 # @return nothing, errors are reported with ts_log_severe
 proc jsv_ge_add_c_interval {} {
-   if {![is_version_in_range "9.2.0"]} {
+   if {![is_version_in_range "9.1.9"]} {
       jsv_ge_add_c_interval_as_date
       return
    }
@@ -523,7 +523,7 @@ proc jsv_ge_add_c_interval {} {
    jsv_ge_add_param_set "false" "c_interval" "" "0" "JB_checkpoint_interval" "-ckpt jsv_ge_add_ckpt1 -c 00:10:00"
 }
 
-## @brief Set, modify and delete the checkpoint interval of a job with a JSV, as a date (before 9.2.0)
+## @brief Set, modify and delete the checkpoint interval of a job with a JSV, as a date (before 9.1.9)
 #
 # @return nothing, errors are reported with ts_log_severe
 proc jsv_ge_add_c_interval_as_date {} {
@@ -548,11 +548,11 @@ proc jsv_ge_add_c_interval_as_date {} {
 #
 # Covers CR 6814059.
 # Number values which appear in the xml output come from sge_parse_checkpoint_attr(). Before CS-3136
-# the occasion set by a JSV ended up in the checkpoint interval, since 9.2.0 it is the occasion.
+# the occasion set by a JSV ended up in the checkpoint interval, since 9.1.9 it is the occasion.
 #
 # @return nothing, errors are reported with ts_log_severe
 proc jsv_ge_add_c_occasion {} {
-   if {[is_version_in_range "9.2.0"]} {
+   if {[is_version_in_range "9.1.9"]} {
       set node "JB_checkpoint_attr"
    } else {
       set node "JB_checkpoint_interval"
@@ -565,7 +565,7 @@ proc jsv_ge_add_c_occasion {} {
    jsv_ge_add_param_set "false" "c_occasion" "x" "4" $node "-ckpt jsv_ge_add_ckpt1 -c s"
 
    # replace the occasion which was initially set by "no checkpoint"
-   if {[is_version_in_range "9.2.0"]} {
+   if {[is_version_in_range "9.1.9"]} {
       # the JSV really sets the occasion now, and qmaster rejects "no checkpoint"
       # together with a checkpointing environment, just like "qsub -ckpt <ckpt> -c n"
       jsv_ge_add_c_occasion_rejected "n" "-ckpt jsv_ge_add_ckpt1 -c s"
