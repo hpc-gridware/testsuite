@@ -354,6 +354,54 @@ proc get_project_member {prj1 prj2 prj3 job_id} {
 }
 
 
+## @brief Record in which poll each job of the test left the pending state.
+#
+# Runs one plain qstat and looks up every given job in it. A job that is listed in a state other than
+# pending, or that is no longer listed at all, gets the current poll number in start_poll_var unless it
+# already has one. Every job still listed is entered into in_qstat_var.
+#
+# @param job_list     ids of the jobs to look at
+# @param poll         number of the current poll
+# @param start_poll_var name of the caller's array: job id -> poll in which the job was first seen started
+# @param in_qstat_var name of the caller's array that receives the ids of the jobs still listed by qstat
+# @return 1 if qstat answered, 0 if it failed (nothing is recorded then)
+proc share_tree_poll_jobs {job_list poll start_poll_var in_qstat_var} {
+   upvar $start_poll_var start_poll
+   upvar $in_qstat_var in_qstat
+
+   set output [start_sge_bin "qstat" ""]
+   if {$prg_exit_state != 0} {
+      ts_log_fine "qstat failed (exit state $prg_exit_state), poll $poll not evaluated:\n$output"
+      return 0
+   }
+   array set state {}
+   foreach line [split $output "\n"] {
+      set fields [split [string trim [regsub -all {\s+} $line " "]] " "]
+      if {[llength $fields] >= 5 && [string is integer -strict [lindex $fields 0]]} {
+         set state([lindex $fields 0]) [lindex $fields 4]
+      }
+   }
+   foreach job $job_list {
+      if {[info exists state($job)]} {
+         set in_qstat($job) 1
+         if {[string match "*qw*" $state($job)]} {
+            continue
+         }
+      }
+      if {![info exists start_poll($job)]} {
+         set start_poll($job) $poll
+      }
+   }
+   return 1
+}
+
+## @brief Check the share tree: ticket distribution of pending jobs and order of execution.
+#
+# Submits share_tree_job_counter jobs per project, checks the tickets the scheduler assigns, then runs
+# them through a single slot and checks the share of each project among the jobs that started no later
+# than the last job of project2.
+#
+# @return nothing
 proc share_tree_test {} {
    global ts_config
    global CHECK_PRODUCT_TYPE
@@ -452,20 +500,31 @@ proc share_tree_test {} {
 
    enable_queue "$test_queue"
 
+   # A job counts as started in the poll in which it is first seen out of the pending state. The test ends
+   # when no job of project2 is left in qstat. The protocol files the jobs write are not used for this: they
+   # are looked up on NFS from the testsuite host, and a cached negative lookup hid a finished project2 job
+   # for up to 60 s, while the queue kept starting jobs of project1 and project3.
+   set all_jobs [concat $prj1_id_list $prj2_id_list $prj3_id_list]
+   array set start_poll {}
+   set poll 0
    set done 0
    set my_timeout [timestamp]
    incr my_timeout 2500
    set nr_of_jobs 0
-   set last_job_count 0
    set show_full_job_list 0
    while {$done == 0 && [timestamp] < $my_timeout} {
+      incr poll
+      if {![share_tree_poll_jobs $all_jobs $poll start_poll job_in_qstat]} {
+         after 2000
+         continue
+      }
       set done 1
       foreach job $prj2_id_list {
-         set file_here [file isfile $CHECK_PROTOCOL_DIR/$job]
-         if {$file_here == 0} {
+         if {[info exists job_in_qstat($job)]} {
             set done 0
          }
       }
+      unset -nocomplain job_in_qstat
 
       if {$done == 1} {
          continue
@@ -511,24 +570,20 @@ proc share_tree_test {} {
       ts_log_severe "timeout while waiting for start of jobs"
    }
 
-   set prj3_count 0
-   foreach job $prj3_id_list {
-      if {[file isfile $CHECK_PROTOCOL_DIR/$job] == 1} {
-         incr prj3_count 1
-      }
-   }
-
-   set prj1_count 0
-   foreach job $prj1_id_list {
-      if {[file isfile $CHECK_PROTOCOL_DIR/$job] == 1} {
-         incr prj1_count 1
-      }
-   }
-
-   set prj2_count 0
+   # count the jobs that started no later than the last job of project2
+   set last_prj2_poll 0
    foreach job $prj2_id_list {
-      if {[file isfile $CHECK_PROTOCOL_DIR/$job] == 1} {
-         incr prj2_count 1
+      if {[info exists start_poll($job)] && $start_poll($job) > $last_prj2_poll} {
+         set last_prj2_poll $start_poll($job)
+      }
+   }
+   ts_log_fine "last job of project2 started in poll $last_prj2_poll"
+   foreach prj {1 2 3} {
+      set prj${prj}_count 0
+      foreach job [set prj${prj}_id_list] {
+         if {[info exists start_poll($job)] && $start_poll($job) <= $last_prj2_poll} {
+            incr prj${prj}_count 1
+         }
       }
    }
    ts_log_newline
