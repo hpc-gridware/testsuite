@@ -80,6 +80,7 @@ lappend check_functions "jsv_issues_python_no_log"
 lappend check_functions "jsv_issues_forge_out"
 lappend check_functions "jsv_issues_show_envs"
 lappend check_functions "jsv_issues_env_roundtrip"
+lappend check_functions "jsv_issues_env_empty_value"
 lappend check_functions "jsv_issues_server_jsv_credentials"
 lappend check_functions "jsv_issues_server_jsv_signals"
 
@@ -1060,6 +1061,110 @@ proc jsv_issues_env_roundtrip {} {
       ts_log_severe "JSV_NL did not reach the job with its line break:\n$output"
    } else {
       ts_log_fine "the values with backslashes and a line break passed the JSV unchanged"
+   }
+}
+
+## @brief Check the environment variables a JSV set to the empty value, in qstat -j and in the job (CS-3421)
+#
+# The job was submitted held with -v JSV_MODIFIED=old -v JSV_DELETED=gone, its JSV added JSV_EMPTY with the
+# empty value, modified JSV_MODIFIED to the empty value, deleted JSV_DELETED and added JSV_NONEMPTY=value.
+# The job is checked in qstat -j, released, and the variables it saw are read from its output file.
+#
+# @param job_id   the id of the held job
+# @param out_file the output file of the job, written by jsv_env_empty_job.sh
+# @param what     the JSV language and context, for the messages
+# @return 1 if every variable was as expected, else 0 (reported as severe)
+proc jsv_issues_check_env_empty_job {job_id out_file what} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   set ok 1
+   get_qstat_j_info $job_id qstat_info
+   set env_list ""
+   if {[info exists qstat_info(env_list)]} {
+      # the output comes through a terminal, the line ends with a carriage return
+      set env_list [string trim [string map {"\r" ""} $qstat_info(env_list)]]
+   }
+   foreach entry [split $env_list ","] {
+      set pos [string first "=" $entry]
+      if {$pos > 0} {
+         set env([string range $entry 0 [expr {$pos - 1}]]) [string range $entry [expr {$pos + 1}] end]
+      }
+   }
+   foreach {name expected} {JSV_EMPTY "" JSV_MODIFIED "" JSV_NONEMPTY "value"} {
+      if {![info exists env($name)]} {
+         ts_log_severe "$what: qstat -j shows no $name, env_list: $env_list"
+         set ok 0
+      } elseif {$env($name) ne $expected} {
+         ts_log_severe "$what: qstat -j shows $name=$env($name) instead of \"$expected\""
+         set ok 0
+      }
+   }
+   if {[info exists env(JSV_DELETED)]} {
+      ts_log_severe "$what: qstat -j still shows JSV_DELETED after ENV DEL, env_list: $env_list"
+      set ok 0
+   }
+
+   release_job $job_id
+   if {[wait_for_jobend $job_id "" 60 0 1] != 0} {
+      return 0
+   }
+   wait_for_remote_file $ts_config(master_host) $CHECK_USER $out_file
+   set output [string map {"\r" ""} [start_remote_prog $ts_config(master_host) $CHECK_USER "cat" $out_file]]
+   foreach expected {"JSV_EMPTY=\[set:\]" "JSV_MODIFIED=\[set:\]" "JSV_DELETED=\[:\]" "JSV_NONEMPTY=\[set:value\]"} {
+      if {[string first $expected $output] < 0} {
+         ts_log_severe "$what: the job did not see $expected:\n$output"
+         set ok 0
+      }
+   }
+   return $ok
+}
+
+## @brief A JSV can set a job environment variable to the empty value (CS-3421)
+#
+# ENV ADD and ENV MOD with an empty value, which the JSV libraries send as "ENV ADD NAME " with a trailing
+# blank, were taken for a line without a value and the job was rejected. Each JSV library and a JSV speaking
+# the protocol without a library sets variables to the empty value, deletes one and sets one to a nonempty
+# value, once as client JSV (qsub -jsv) and once as server JSV. The job must be accepted, qstat -j must show
+# the empty values, and the job must see the variables set and empty.
+proc jsv_issues_env_empty_value {} {
+   get_current_cluster_config_array ts_config
+   global jsv_base_path
+
+   if {![is_version_in_range "9.1.9 9.2.0"]} {
+      ts_log_fine "a JSV cannot set an empty environment value up to 9.1.8, skipping"
+      return
+   }
+
+   set tmp_dir [get_tmp_directory_name]
+   file mkdir $tmp_dir
+   set job_script $jsv_base_path/jsv_env_empty_job.sh
+   set jsvs {sh jsv_env_empty sh perl jsv_env_empty pl tclsh jsv_env_empty tcl python3 jsv_env_empty py
+             sh jsv_env_empty_raw sh}
+   foreach {interpreter basename extension} $jsvs {
+      foreach context {client server} {
+         set what "$basename.$extension ($interpreter) as $context JSV"
+         # a new copy for each call: a server JSV process keeps running while the url names its script
+         set script [jsv_issues_get_script_file $interpreter $basename $extension]
+         set out_file "$tmp_dir/${basename}_${extension}_${context}.out"
+         set job_args "-h -o $out_file -j y -S /bin/sh -v JSV_MODIFIED=old -v JSV_DELETED=gone"
+         if {$context eq "client"} {
+            append job_args " -jsv $script"
+         } else {
+            jsv_issues_set_server_jsv "script:$script"
+         }
+         set job_id [submit_job "$job_args $job_script" 0]
+         if {$context eq "server"} {
+            jsv_issues_set_server_jsv "NONE"
+         }
+         if {$job_id <= 0} {
+            ts_log_severe "$what: the job setting empty environment values was rejected:\n$qsub_output"
+            continue
+         }
+         if {[jsv_issues_check_env_empty_job $job_id $out_file $what]} {
+            ts_log_fine "$what: the empty values reached the job"
+         }
+      }
    }
 }
 
