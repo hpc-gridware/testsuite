@@ -1643,14 +1643,22 @@ proc mysql_init_arco_db {} {
    return 0
 }
 
-proc arco_dbwriter_install {} {
+## @brief install the dbwriter
+#
+# @param url_params additional JDBC URL parameters (name=value pairs separated by '&'),
+#                   supported since 9.1.9. "" keeps an existing dbwriter.conf in the
+#                   interactive installation. Any other value sets up the database
+#                   connection again with these parameters, "none" without parameters.
+# @return 0 on success, != 0 on error
+#
+proc arco_dbwriter_install {{url_params ""}} {
    global CHECK_TESTSUITE_INSTALL_MODE
 
    # If we are doing automatic installation, use it if available (since 9.1.3)
    if {$CHECK_TESTSUITE_INSTALL_MODE == "automatic" && [is_version_in_range "9.1.3"]} {
-      return [arco_dbwriter_install_auto]
+      return [arco_dbwriter_install_auto $url_params]
    }
-   return [arco_dbwriter_install_manual]
+   return [arco_dbwriter_install_manual $url_params]
 }
 
 # Steps shared by manual and automatic dbwriter installation: stop any
@@ -1689,7 +1697,7 @@ proc arco_dbwriter_install_prepare {} {
    return 0
 }
 
-proc arco_dbwriter_install_manual {} {
+proc arco_dbwriter_install_manual {{url_params ""}} {
    global CHECK_USER CHECK_DEBUG_LEVEL CHECK_INSTALL_RC
    global ts_config arco_config ts_host_config
 
@@ -1820,6 +1828,18 @@ proc arco_dbwriter_install_manual {} {
              send_to_spawn_id $sp_id [get_database_name]
              continue
           }
+          -i $sp_id "*nter the additional JDBC URL parameters * >> " {
+             if {$url_params == ""} {
+                send_to_spawn_id $sp_id "none"
+             } else {
+                send_to_spawn_id $sp_id $url_params
+             }
+             continue
+          }
+          -i $sp_id "*nter the protocol of the Oracle connection, tcp or tcps * >> " {
+             send_to_spawn_id $sp_id "tcp"
+             continue
+          }
           -i $sp_id "*nter the name of the database user * >> " {
              send_to_spawn_id $sp_id [get_arco_write_user]
              continue
@@ -1837,8 +1857,13 @@ proc arco_dbwriter_install_manual {} {
              continue
           }
           -i $sp_id "Do you want to use the existing dbwriter configuration file? (y/n) * >> " {
-             # Test CS-2323: Repeat the dbwriter installation (menu item 60, arco_database_install, arco_dbwriter_install_manual
-             send_to_spawn_id $sp_id "y"
+             if {$url_params == ""} {
+                # Test CS-2323: Repeat the dbwriter installation (menu item 60, arco_database_install, arco_dbwriter_install_manual
+                send_to_spawn_id $sp_id "y"
+             } else {
+                # new JDBC URL parameters need a new database connection setup
+                send_to_spawn_id $sp_id "n"
+             }
              continue
           }
           -i $sp_id "Do you want to repeat database connection setup*>> " {
@@ -1939,8 +1964,9 @@ proc arco_dbwriter_install_manual {} {
 # Build the inst_dbwriter auto-install template content as a Tcl array in
 # the format expected by write_remote_file (index 0 = line count, indices
 # 1..N = lines). Values mirror the choices made by the manual install in
-# arco_dbwriter_install_manual.
-proc arco_dbwriter_build_autoinst_config {array_name} {
+# arco_dbwriter_install_manual. url_params are the additional JDBC URL parameters
+# (DB_URL_PARAMS, since 9.1.9), "" or "none" for none.
+proc arco_dbwriter_build_autoinst_config {array_name {url_params ""}} {
    upvar $array_name data
    global CHECK_INSTALL_RC
    global ts_config arco_config
@@ -1981,6 +2007,9 @@ proc arco_dbwriter_build_autoinst_config {array_name} {
    lappend lines "DB_HOST=\"[get_database_host]\""
    lappend lines "DB_PORT=\"[get_database_port]\""
    lappend lines "DB_NAME=\"[get_database_name]\""
+   if {$url_params != "" && $url_params != "none"} {
+      lappend lines "DB_URL_PARAMS=\"$url_params\""
+   }
    lappend lines "DB_USER=\"[get_arco_write_user]\""
    lappend lines "DB_PW=\"[get_arco_user_pwd]\""
    lappend lines "READ_USER=\"[get_arco_read_user]\""
@@ -2009,7 +2038,7 @@ proc arco_dbwriter_build_autoinst_config {array_name} {
    return 0
 }
 
-proc arco_dbwriter_install_auto {} {
+proc arco_dbwriter_install_auto {{url_params ""}} {
    global CHECK_USER
    global ts_config arco_config
 
@@ -2020,7 +2049,7 @@ proc arco_dbwriter_install_auto {} {
 
    set conf_file "$ts_config(product_root)/dbwriter/autoinst_dbwriter_$ts_config(cell).conf"
 
-   if {[arco_dbwriter_build_autoinst_config conf_array] != 0} {
+   if {[arco_dbwriter_build_autoinst_config conf_array $url_params] != 0} {
       return -1
    }
 

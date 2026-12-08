@@ -1,0 +1,265 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# Installs the dbwriter with additional JDBC URL parameters (CS-3402):
+# - the parameters end up in DBWRITER_URL of dbwriter.conf, the connection test of the
+#   installation passes and the dbwriter connects with them (PostgreSQL: the
+#   ApplicationName parameter shows up in pg_stat_activity)
+# - a reinstallation that reuses dbwriter.conf keeps them
+# - a wrong parameter makes the connection test of the installation fail with the message
+#   of the JDBC driver
+# The cleanup installs the dbwriter without parameters again.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "yes"
+set check_version_range     "9.1.9"
+
+# define test's name and run level descriptions
+set check_name            "arco_dbwriter_jdbc_url_params"
+set check_category        "DBWRITER INSTALL VERIFIED"
+set check_description(0)  "install the dbwriter with additional JDBC URL parameters"
+
+# define test's dependencies
+set check_needs           "init_core_system arco_database_install arco_dbwriter_install"
+
+# setup and cleanup functions
+set check_setup_function   arco_jdbc_url_params_setup
+set check_cleanup_function arco_jdbc_url_params_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "arco_jdbc_url_params_install"
+lappend check_functions "arco_jdbc_url_params_reuse"
+lappend check_functions "arco_jdbc_url_params_wrong"
+
+# -------- local test procedures: initialization------------------------------
+
+proc arco_jdbc_url_params_setup {} {
+   global arco_jdbc_url_params
+
+   # The application name is the parameter the PostgreSQL check looks for. It comes
+   # after '&', so it only arrives if the separator survives the installation.
+   set arco_jdbc_url_params(app_name) "ts_jdbc_url_params"
+   switch -- [get_database_type] {
+      "oracle" {
+         # EZConnect Plus parameters of the Oracle thin driver
+         set arco_jdbc_url_params(good) "connect_timeout=60&retry_count=1"
+         set arco_jdbc_url_params(bad) ""
+         set arco_jdbc_url_params(bad_message) ""
+      }
+      "mysql" {
+         set arco_jdbc_url_params(good) "tcpKeepAlive=true&connectTimeout=60000"
+         set arco_jdbc_url_params(bad) "sslMode=NO_SUCH_MODE"
+         set arco_jdbc_url_params(bad_message) "sslMode"
+      }
+      default {
+         set arco_jdbc_url_params(good) \
+            "tcpKeepAlive=true&ApplicationName=$arco_jdbc_url_params(app_name)"
+         set arco_jdbc_url_params(bad) "sslmode=no_such_mode"
+         set arco_jdbc_url_params(bad_message) "Invalid sslmode value"
+      }
+   }
+}
+
+proc arco_jdbc_url_params_cleanup {} {
+   global arco_jdbc_url_params
+
+   # install the dbwriter without parameters, as the other checks expect it
+   if {[arco_dbwriter_install "none"] != 0} {
+      ts_log_severe "reinstalling the dbwriter without JDBC URL parameters failed"
+   }
+   unset -nocomplain arco_jdbc_url_params
+}
+
+# -------- helpers -----------------------------------------------------------
+
+## @brief read DBWRITER_URL from dbwriter.conf
+#
+# @return the URL, "" if dbwriter.conf has none or cannot be read
+#
+proc arco_jdbc_url_params_get_conf_url {} {
+   get_current_cluster_config_array ts_config
+   global arco_config CHECK_USER
+
+   set conf "$ts_config(product_root)/$ts_config(cell)/common/dbwriter.conf"
+   set output [start_remote_prog $arco_config(dbwriter_host) $CHECK_USER "sed" \
+               "-n s/^DBWRITER_URL=//p $conf"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot read $conf:\n$output"
+      return ""
+   }
+   return [string trim $output]
+}
+
+## @brief verify that dbwriter.conf holds the parameters and the dbwriter uses them
+#
+# @param params the expected parameters
+# @return 0 if the verification passed, -1 otherwise
+#
+proc arco_jdbc_url_params_verify {params} {
+   global arco_jdbc_url_params
+
+   set url [arco_jdbc_url_params_get_conf_url]
+   set expected_suffix "/[get_database_name]?$params"
+   set suffix_start [expr {[string length $url] - [string length $expected_suffix]}]
+   if {[string range $url $suffix_start end] ne $expected_suffix} {
+      ts_log_severe "DBWRITER_URL in dbwriter.conf is \"$url\", expected it to end with\
+                     \"$expected_suffix\""
+      return -1
+   }
+   ts_log_fine "DBWRITER_URL in dbwriter.conf: $url"
+
+   if {[get_dbwriter_status 0] != 0} {
+      ts_log_severe "the dbwriter does not run after the installation with \"$params\""
+      return -1
+   }
+
+   if {[get_database_type] != "postgres"} {
+      ts_log_fine "the connection parameters of the dbwriter session are verified for\
+                   PostgreSQL only"
+      return 0
+   }
+
+   # the dbwriter session carries the application name given in the URL
+   set id [sqlutil_create]
+   if {$id == "-1"} {
+      ts_log_severe "Can not create sqlutil"
+      return -1
+   }
+   set sp_id [lindex $id 1]
+   if {[sqlutil_connect $sp_id] != 0} {
+      ts_log_severe "Can not connect to database"
+      close_spawn_process $id
+      return -1
+   }
+   set sql "SELECT count(*) FROM pg_stat_activity WHERE application_name = "
+   append sql "'$arco_jdbc_url_params(app_name)'"
+   set sessions 0
+   for {set i 0} {$i < 12} {incr i} {
+      if {[sqlutil_query $sp_id $sql result_array column_names] < 0} {
+         ts_log_severe "can not execute query $sql"
+         close_spawn_process $id
+         return -1
+      }
+      set sessions $result_array(0,0)
+      if {$sessions > 0} {
+         break
+      }
+      ts_log_progress
+      sleep_for_seconds 5
+   }
+   close_spawn_process $id
+
+   if {$sessions == 0} {
+      ts_log_severe "no database session with application name\
+                     $arco_jdbc_url_params(app_name), the dbwriter did not connect with\
+                     \"$params\""
+      return -1
+   }
+   ts_log_fine "$sessions database session(s) with application name\
+                $arco_jdbc_url_params(app_name)"
+   return 0
+}
+
+# -------- test functions ----------------------------------------------------
+
+## @brief install the dbwriter with additional JDBC URL parameters
+#
+# Uses the installation mode of the testsuite (interactive or automatic).
+#
+proc arco_jdbc_url_params_install {} {
+   global arco_jdbc_url_params
+
+   if {[arco_dbwriter_install $arco_jdbc_url_params(good)] != 0} {
+      ts_log_severe "the dbwriter installation with \"$arco_jdbc_url_params(good)\" failed"
+      return
+   }
+   arco_jdbc_url_params_verify $arco_jdbc_url_params(good)
+}
+
+## @brief reinstall the dbwriter with the existing dbwriter.conf
+#
+# The interactive installation offers the existing dbwriter.conf, and the testsuite accepts
+# it. The parameters must survive the reinstallation.
+#
+proc arco_jdbc_url_params_reuse {} {
+   global arco_jdbc_url_params
+
+   if {[arco_dbwriter_install_manual] != 0} {
+      ts_log_severe "the dbwriter reinstallation with the existing dbwriter.conf failed"
+      return
+   }
+   arco_jdbc_url_params_verify $arco_jdbc_url_params(good)
+}
+
+## @brief a wrong parameter makes the connection test of the installation fail
+#
+# Runs the automatic installation, which ends at a failed connection test.
+#
+proc arco_jdbc_url_params_wrong {} {
+   get_current_cluster_config_array ts_config
+   global arco_jdbc_url_params arco_config CHECK_USER
+
+   if {$arco_jdbc_url_params(bad) == ""} {
+      ts_log_fine "no known wrong parameter for [get_database_type], skipped"
+      return
+   }
+
+   if {[arco_dbwriter_install_prepare] != 0} {
+      return
+   }
+   set conf_file "$ts_config(product_root)/dbwriter/autoinst_dbwriter_wrong_$ts_config(cell).conf"
+   if {[arco_dbwriter_build_autoinst_config conf_array $arco_jdbc_url_params(bad)] != 0} {
+      return
+   }
+   if {[write_remote_file $arco_config(dbwriter_host) $CHECK_USER $conf_file conf_array \
+        "644"] != 0} {
+      ts_log_severe "could not write $conf_file on $arco_config(dbwriter_host)"
+      return
+   }
+   set output [start_remote_prog $arco_config(dbwriter_host) "root" "./inst_dbwriter" \
+               "-auto $conf_file" exit_val 600 0 "$ts_config(product_root)/dbwriter"]
+   delete_remote_file $arco_config(dbwriter_host) $CHECK_USER $conf_file
+
+   if {$exit_val == 0} {
+      ts_log_severe "the dbwriter installation with \"$arco_jdbc_url_params(bad)\" succeeded:\
+                     \n$output"
+      return
+   }
+   if {[string first "Database connection test failed" $output] < 0} {
+      ts_log_severe "the dbwriter installation with \"$arco_jdbc_url_params(bad)\" did not\
+                     fail in the connection test:\n$output"
+      return
+   }
+   if {[string first $arco_jdbc_url_params(bad_message) $output] < 0} {
+      ts_log_severe "the failed connection test does not show the message of the JDBC driver\
+                     (\"$arco_jdbc_url_params(bad_message)\"):\n$output"
+      return
+   }
+   ts_log_fine "the connection test failed as expected with \"$arco_jdbc_url_params(bad)\""
+}
