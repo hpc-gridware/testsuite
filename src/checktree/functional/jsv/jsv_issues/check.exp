@@ -84,6 +84,8 @@ lappend check_functions "jsv_issues_env_empty_value"
 lappend check_functions "jsv_issues_server_jsv_credentials"
 lappend check_functions "jsv_issues_server_jsv_signals"
 lappend check_functions "jsv_issues_client_jsv_stop_time"
+lappend check_functions "jsv_issues_stale_answer"
+lappend check_functions "jsv_issues_job_state"
 
 proc file_touch {name} {
    global ts_config CHECK_USER
@@ -1364,5 +1366,185 @@ proc jsv_issues_client_jsv_stop_time {} {
       ts_log_severe "a qsub with a client JSV takes $delta ms longer than without (average of $count: $with ms against $without ms), the limit is $limit ms"
    } else {
       ts_log_fine "a qsub with a client JSV takes $delta ms longer than without ($with ms against $without ms)"
+   }
+}
+
+## @brief Submit a job on hold and return its job name, or "" if it was not accepted
+#
+# @param name the name of the job
+# @param job_ids_var name of the list in the caller that collects the job ids
+# @return the job name qmaster stored, "" if the job was not accepted
+proc jsv_issues_submit_named {name job_ids_var} {
+   upvar $job_ids_var job_ids
+
+   set output [start_sge_bin "qsub" "-terse -h -N $name -b y -o /dev/null -j y /bin/true"]
+   if {$prg_exit_state != 0} {
+      return ""
+   }
+   set job_id [string trim $output]
+   lappend job_ids $job_id
+   set qstat_output [start_sge_bin "qstat" "-j $job_id"]
+   if {![regexp -line {^job_name:\s*(\S+)} $qstat_output match job_name]} {
+      return ""
+   }
+   return $job_name
+}
+
+## @brief Read which JSV process verified which job, from the file the JSV writes
+#
+# @param file the file, one line "<pid> <job name>" per verified job
+# @return a flat list of pid and job name pairs
+proc jsv_issues_read_jsv_jobs {file} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   set pairs {}
+   set content [start_remote_prog $ts_config(master_host) $CHECK_USER "cat" $file]
+   foreach line [split [string map {"\r" ""} $content] "\n"] {
+      if {[regexp {^(\d+) (\S+)$} [string trim $line] match pid name]} {
+         lappend pairs $pid $name
+      }
+   }
+   return $pairs
+}
+
+## @brief Submit jobs until the JSV process that verified a given job has verified another one
+#
+# Every job must keep the name the JSV gave it, from_<name>. The JSV processes are not
+# restarted: the process that verified the job "special" must also verify a later job.
+#
+# @param special the name of the job whose JSV process is watched
+# @param prefix the prefix of the names of the following jobs
+# @param jobs_file the file the JSV writes its jobs to
+# @param job_ids_var name of the list in the caller that collects the job ids
+# @return none, failures are reported as severe
+proc jsv_issues_follow_jsv_process {special prefix jobs_file job_ids_var} {
+   upvar $job_ids_var job_ids
+
+   set special_pid ""
+   foreach {pid name} [jsv_issues_read_jsv_jobs $jobs_file] {
+      if {$name eq $special} {
+         set special_pid $pid
+      }
+   }
+   if {$special_pid eq ""} {
+      ts_log_severe "the JSV did not write down that it verified the job $special"
+      return
+   }
+   for {set i 1} {$i <= 40} {incr i} {
+      set name [jsv_issues_submit_named "$prefix$i" job_ids]
+      if {$name ne "from_$prefix$i"} {
+         set reason "an answer of an earlier job reached it"
+         ts_log_severe "the job $prefix$i got the name \"$name\" instead of from_$prefix$i: $reason"
+         return
+      }
+      foreach {pid jsv_name} [jsv_issues_read_jsv_jobs $jobs_file] {
+         if {$pid == $special_pid && $jsv_name eq "$prefix$i"} {
+            ts_log_fine "the JSV process $pid verified $special and later $prefix$i, which kept its own name"
+            return
+         }
+      }
+   }
+   ts_log_severe "the JSV process $special_pid that verified $special verified none of 40 later jobs: it was restarted"
+}
+
+## @brief A server JSV line that qmaster rejects does not leave its answer to the next job (CS-3415)
+#
+# jsv_stale_answer.sh renames every job to from_<name>. For the job "trigger" it first sends
+# "PARAM b maybe", which qmaster rejects; it then writes the PARAM and RESULT lines of the
+# trigger job. Before CS-3415 qmaster stopped reading there, and the next job of that process
+# got these lines as its answer and the name from_trigger. qmaster now reads the rejected answer
+# up to its RESULT line and keeps the process. For the job "extra" the JSV writes two lines after
+# its RESULT line; qmaster discards them before it verifies the next job. For the job "badstate"
+# the RESULT line has an unknown state; the job is rejected, the process is kept. Every worker thread has
+# a JSV process of its own, so jobs are submitted until the process in question verified one.
+proc jsv_issues_stale_answer {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER jsv_base_path
+
+   if {![is_version_in_range "9.2.0"]} {
+      ts_log_fine "a rejected line of a server JSV leaves its answer to the next job up to 9.1.8, skipping"
+      return
+   }
+
+   # a copy with a name of its own: a JSV process of a previous function is not reused
+   set script [get_tmp_file_name "" "jsv_stale_answer" "sh"]
+   file copy -force $jsv_base_path/jsv_stale_answer.sh $script
+   file attributes $script -permissions 0755
+   wait_for_remote_file $ts_config(master_host) $CHECK_USER $script
+   set jobs_file "$script.jobs"
+   jsv_issues_set_server_jsv $script
+
+   set job_ids {}
+   set output [start_sge_bin "qsub" "-h -N trigger -b y -o /dev/null -j y /bin/true"]
+   if {$prg_exit_state == 0} {
+      ts_log_severe "the job trigger was accepted although qmaster rejects its line \"PARAM b maybe\":\n$output"
+   }
+   jsv_issues_follow_jsv_process "trigger" "j" $jobs_file job_ids
+
+   set output [start_sge_bin "qsub" "-h -N badstate -b y -o /dev/null -j y /bin/true"]
+   if {$prg_exit_state == 0} {
+      ts_log_severe "the job badstate was accepted although its RESULT line has an unknown state:\n$output"
+   }
+   jsv_issues_follow_jsv_process "badstate" "m" $jobs_file job_ids
+
+   set name [jsv_issues_submit_named "extra" job_ids]
+   if {$name ne "from_extra"} {
+      ts_log_severe "the job extra got the name \"$name\" instead of from_extra"
+   } else {
+      jsv_issues_follow_jsv_process "extra" "k" $jobs_file job_ids
+   }
+
+   jsv_issues_set_server_jsv "NONE"
+   if {[llength $job_ids] > 0} {
+      start_sge_bin "qdel" [join $job_ids ","]
+   }
+   start_remote_prog $ts_config(master_host) $CHECK_USER "rm" "-f $jobs_file"
+}
+
+## @brief The JSV libraries forget the values of a job before they verify the next one (CS-3415)
+#
+# A JSV process verifies many jobs. jsv_job_state.<ext> adds an environment variable and a
+# parameter outside the fixed parameter list of the library to the job "first" and rejects every
+# later job in which it still sees one of them, or the arguments, binding or environment of the
+# job "first". Each library is fed the protocol of two jobs directly on its stdin.
+proc jsv_issues_job_state {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   if {![is_version_in_range "9.2.0"]} {
+      ts_log_fine "the JSV libraries keep values of an earlier job up to 9.1.8, skipping"
+      return
+   }
+
+   set feed_file [get_tmp_file_name $ts_config(master_host) "jsv_job_state" "in"]
+   set feed(0) 13
+   set i 0
+   foreach line {"START" "PARAM N first" "PARAM CMDARGS 2" "PARAM CMDARG0 a" "PARAM CMDARG1 b"
+                 "PARAM bamount 2" "ENV ADD JSV_LEAK_IN 1" "BEGIN"
+                 "START" "PARAM N second" "PARAM CMDARGS 0" "BEGIN" "QUIT"} {
+      set feed([incr i]) $line
+   }
+   save_file $feed_file feed
+   wait_for_remote_file $ts_config(master_host) $CHECK_USER $feed_file
+
+   foreach {interpreter extension} {sh sh perl pl python3 py tclsh tcl} {
+      set script [jsv_issues_get_script_file $interpreter "jsv_job_state" $extension]
+      set runner [get_tmp_file_name $ts_config(master_host) "jsv_job_state" "sh"]
+      set run(0) 4
+      set run(1) "#!/bin/sh"
+      set run(2) "SGE_ROOT=$ts_config(product_root); export SGE_ROOT"
+      set run(3) "exec $script < $feed_file"
+      set run(4) ""
+      save_file $runner run
+      wait_for_remote_file $ts_config(master_host) $CHECK_USER $runner
+      set output [string map {"\r" ""} [start_remote_prog $ts_config(master_host) $CHECK_USER "/bin/sh" $runner]]
+      if {[string first "RESULT STATE CORRECT first" $output] < 0} {
+         ts_log_severe "the $interpreter JSV did not correct the job first:\n$output"
+      } elseif {[string first "RESULT STATE ACCEPT clean" $output] < 0} {
+         ts_log_severe "the $interpreter JSV still sees values of the job first in the next job:\n$output"
+      } else {
+         ts_log_fine "the $interpreter JSV library forgot the values of the job first"
+      }
    }
 }
