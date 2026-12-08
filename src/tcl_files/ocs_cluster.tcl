@@ -42,7 +42,7 @@ proc cluster_bulk_timeout {count} {
 # others have always taken a list. Verified against the 9.1.4 parser
 # (clients/qconf/ocs_qconf_parse.cc): those five call lSetString() on the single
 # argument or hand it to cqueue_create()/hgroup_create(), while the rest use
-# lString2List(), parse_name_list_to_cull() or sge_strtok().
+# lString2List(), parse_name_list_to_cull() or a tokenizer.
 #
 # The result is taken from the exit status, not from the output, because the
 # message based check of handle_sge_errors() cannot judge a list deletion: for
