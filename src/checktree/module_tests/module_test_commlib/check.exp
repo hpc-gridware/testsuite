@@ -87,6 +87,8 @@ lappend commlib_module_tests {test_cl_parameter_list "9.2.0" 0 ""}
 lappend commlib_module_tests {test_cl_util "9.2.0" 0 ""}
 lappend commlib_module_tests {test_cl_thread "9.2.0" 0 ""}
 lappend commlib_module_tests {test_cl_thread_list "9.2.0" 0 ""}
+# CS-3425: closing a connection while another thread receives on the same handle must not deadlock
+lappend commlib_module_tests {test_comm_close_receive "9.2.0" 0 ""}
 
 # the levels of binaries which the version of the cluster does not have are left out
 # when the check tree is read, see ocs_module_test_set_version_ranges
@@ -114,6 +116,7 @@ set check_description(15) "test_cl_parameter_list"
 set check_description(16) "test_cl_util"
 set check_description(17) "test_cl_thread"
 set check_description(18) "test_cl_thread_list"
+set check_description(19) "test_comm_close_receive"
 
 set check_functions {}
 lappend check_functions "commlib_module_tests_run"
