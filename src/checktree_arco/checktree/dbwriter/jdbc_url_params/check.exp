@@ -20,8 +20,9 @@
 
 # Installs the dbwriter with additional JDBC URL parameters (CS-3402):
 # - the parameters end up in DBWRITER_URL of dbwriter.conf, the connection test of the
-#   installation passes and the dbwriter connects with them (PostgreSQL: the
-#   ApplicationName parameter shows up in pg_stat_activity)
+#   installation passes and the dbwriter connects with them (PostgreSQL: the ApplicationName
+#   shows up in pg_stat_activity, MySQL: the program_name connection attribute shows up in
+#   performance_schema.session_connect_attrs)
 # - a reinstallation that reuses dbwriter.conf keeps them
 # - a wrong parameter makes the connection test of the installation fail with the message
 #   of the JDBC driver
@@ -62,8 +63,8 @@ lappend check_functions "arco_jdbc_url_params_wrong"
 proc arco_jdbc_url_params_setup {} {
    global arco_jdbc_url_params
 
-   # The application name is the parameter the PostgreSQL check looks for. It comes
-   # after '&', so it only arrives if the separator survives the installation.
+   # The application name is the parameter the PostgreSQL and MySQL checks look for. It
+   # comes after '&', so it only arrives if the separator survives the installation.
    set arco_jdbc_url_params(app_name) "ts_jdbc_url_params"
    switch -- [get_database_type] {
       "oracle" {
@@ -74,8 +75,11 @@ proc arco_jdbc_url_params_setup {} {
       }
       "mysql" {
          set arco_jdbc_url_params(good) "tcpKeepAlive=true&connectTimeout=60000"
+         append arco_jdbc_url_params(good) \
+            "&connectionAttributes=program_name:$arco_jdbc_url_params(app_name)"
          set arco_jdbc_url_params(bad) "sslMode=NO_SUCH_MODE"
-         set arco_jdbc_url_params(bad_message) "sslMode"
+         # not the parameter name, the installer prints the URL as well
+         set arco_jdbc_url_params(bad_message) "acceptable values are"
       }
       default {
          set arco_jdbc_url_params(good) \
@@ -139,26 +143,37 @@ proc arco_jdbc_url_params_verify {params} {
       return -1
    }
 
-   if {[get_database_type] != "postgres"} {
-      ts_log_fine "the connection parameters of the dbwriter session are verified for\
-                   PostgreSQL only"
-      return 0
+   # the dbwriter session carries the application name given in the URL
+   set app_name $arco_jdbc_url_params(app_name)
+   switch -- [get_database_type] {
+      "postgres" {
+         set use_admin_db 0
+         set sql "SELECT count(*) FROM pg_stat_activity WHERE application_name = '$app_name'"
+      }
+      "mysql" {
+         # the write user may not read performance_schema
+         set use_admin_db 1
+         set sql "SELECT count(*) FROM performance_schema.session_connect_attrs"
+         append sql " WHERE attr_name = 'program_name' AND attr_value = '$app_name'"
+      }
+      default {
+         ts_log_fine "the connection parameters of the dbwriter session are not verified for\
+                      [get_database_type]"
+         return 0
+      }
    }
 
-   # the dbwriter session carries the application name given in the URL
    set id [sqlutil_create]
    if {$id == "-1"} {
       ts_log_severe "Can not create sqlutil"
       return -1
    }
    set sp_id [lindex $id 1]
-   if {[sqlutil_connect $sp_id] != 0} {
+   if {[sqlutil_connect $sp_id $use_admin_db] != 0} {
       ts_log_severe "Can not connect to database"
       close_spawn_process $id
       return -1
    }
-   set sql "SELECT count(*) FROM pg_stat_activity WHERE application_name = "
-   append sql "'$arco_jdbc_url_params(app_name)'"
    set sessions 0
    for {set i 0} {$i < 12} {incr i} {
       if {[sqlutil_query $sp_id $sql result_array column_names] < 0} {
@@ -176,13 +191,11 @@ proc arco_jdbc_url_params_verify {params} {
    close_spawn_process $id
 
    if {$sessions == 0} {
-      ts_log_severe "no database session with application name\
-                     $arco_jdbc_url_params(app_name), the dbwriter did not connect with\
-                     \"$params\""
+      ts_log_severe "no database session with application name $app_name, the dbwriter did\
+                     not connect with \"$params\""
       return -1
    }
-   ts_log_fine "$sessions database session(s) with application name\
-                $arco_jdbc_url_params(app_name)"
+   ts_log_fine "$sessions database session(s) with application name $app_name"
    return 0
 }
 
