@@ -1,0 +1,282 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_need_running_system
+global check_version_range
+
+# the schema was rewritten in 9.1.9
+set check_version_range "9.1.9"
+
+# define test's name and run level descriptions
+set check_name            "qstat_xml"
+set check_category        "QSTAT VERIFIED"
+set check_description(0)  "validate the output of qstat -j -xml against detailed_job_info.xsd"
+set check_root_access_needs "no"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function qstat_xml_setup
+set check_cleanup_function qstat_xml_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "qstat_xml_check_validation"
+lappend check_functions "qstat_xml_qsub"
+lappend check_functions "qstat_xml_running"
+lappend check_functions "qstat_xml_qalter"
+lappend check_functions "qstat_xml_jsv"
+
+# -------- local test procedures: initialization------------------------------
+
+proc qstat_xml_setup {} {
+   get_current_cluster_config_array ts_config
+   global qstat_xml_pe qstat_xml_schema
+
+   if {![ts_xml_xmllint_available]} {
+      ts_log_config "xmllint is not installed on [gethostname]"
+      return 99
+   }
+
+   set qstat_xml_schema "qstat/detailed_job_info.xsd"
+
+   set qstat_xml_pe "xml.pe"
+   set pe(slots) 10
+   add_pe $qstat_xml_pe pe
+   assign_queues_with_pe_object "all.q" "" $qstat_xml_pe
+}
+
+proc qstat_xml_cleanup {} {
+   get_current_cluster_config_array ts_config
+   global qstat_xml_pe qstat_xml_schema
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+
+   unassign_queues_with_pe_object $qstat_xml_pe
+   del_pe $qstat_xml_pe
+
+   unset -nocomplain qstat_xml_pe qstat_xml_schema
+}
+
+# -------- helpers ------------------------------------------------------------
+
+## @brief get the output of qstat -j -xml
+#
+# @param[in] job_list - job list as passed to qstat -j
+# @param[in] options  - additional qstat options, e.g. -ncb
+# @return the XML output, "" on error (logged)
+#
+proc qstat_xml_get_output {job_list {options ""}} {
+   global prg_exit_state
+
+   set output [start_sge_bin "qstat" "$options -j $job_list -xml"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qstat $options -j $job_list -xml failed:\n$output"
+      return ""
+   }
+   return $output
+}
+
+## @brief validate the output of qstat -j -xml for a job list against the schema
+#
+# @param[in] job_list    - job list as passed to qstat -j
+# @param[in] description - what the jobs are, for the error message
+# @param[in] options     - additional qstat options, e.g. -ncb
+# @return 1 if the output is valid, 0 otherwise (logged)
+#
+proc qstat_xml_validate_jobs {job_list description {options ""}} {
+   global qstat_xml_schema
+
+   set output [qstat_xml_get_output $job_list $options]
+   if {$output == ""} {
+      return 0
+   }
+   set cmd [string trim "qstat $options"]
+   if {![ts_xml_validate $output $qstat_xml_schema error_text]} {
+      set msg "$cmd -j $job_list -xml for $description does not validate:\n"
+      append msg "$error_text\n$output"
+      ts_log_severe $msg
+      return 0
+   }
+   ts_log_fine "$cmd -j $job_list -xml for $description validates"
+   return 1
+}
+
+## @brief delete the jobs a check function submitted
+#
+proc qstat_xml_delete_jobs {} {
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+}
+
+# -------- checks -------------------------------------------------------------
+
+## @brief the check finds invalid output
+#
+# Validates the output for a job, then the same output with a wrong element name and with a
+# wrong value, which must not validate. Otherwise the other checks would pass without testing.
+#
+proc qstat_xml_check_validation {} {
+   global qstat_xml_schema
+
+   set job_id [submit_job "-h -o /dev/null -j y -b y sleep 600"]
+   if {$job_id <= 0} {
+      return
+   }
+
+   set output [qstat_xml_get_output $job_id]
+   if {$output != ""} {
+      if {![ts_xml_validate $output $qstat_xml_schema error_text]} {
+         ts_log_severe "qstat -j $job_id -xml does not validate:\n$error_text\n$output"
+      } else {
+         set wrong_name [string map {"<JB_job_name>" "<JB_jobname>" \
+                                     "</JB_job_name>" "</JB_jobname>"} $output]
+         if {[ts_xml_validate $wrong_name $qstat_xml_schema]} {
+            ts_log_severe "output with the wrong element JB_jobname validates"
+         }
+         set wrong_value [regsub {<JB_uid>[0-9]+</JB_uid>} $output {<JB_uid>abc</JB_uid>}]
+         if {[ts_xml_validate $wrong_value $qstat_xml_schema]} {
+            ts_log_severe "output with the wrong value abc for JB_uid validates"
+         }
+      }
+   }
+
+   qstat_xml_delete_jobs
+}
+
+## @brief jobs submitted with qsub, with all list attributes set
+#
+proc qstat_xml_qsub {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER qstat_xml_pe
+
+   set script "$ts_config(product_root)/examples/jobs/sleeper.sh"
+
+   # every option that creates a list
+   set args "-h -o /dev/null -e /dev/null -i /dev/null -S /bin/sh -v XML_A=1,XML_B=2"
+   append args " -ac xml_c=1,xml_d=2 -M $CHECK_USER@localhost -m be -l h_rt=600"
+   append args " -soft -q all.q -hard -q all.q -t 1-4:2 -tc 1 -N xml_full $script 600"
+   set full_id [submit_job $args]
+   if {$full_id <= 0} {
+      return
+   }
+
+   # dependencies, the job writes predecessor lists, the other one successor lists
+   set args "-h -hold_jid $full_id -hold_jid_ad $full_id -t 1-4:2 -o /dev/null -j y"
+   append args " -N xml_dep $script 10"
+   set dep_id [submit_job $args]
+
+   # parallel job
+   set pe_id [submit_job "-h -pe $qstat_xml_pe 1-2 -o /dev/null -j y -b y sleep 600"]
+
+   if {$dep_id > 0 && $pe_id > 0} {
+      qstat_xml_validate_jobs $full_id "a job with all list attributes"
+      qstat_xml_validate_jobs $dep_id "a job with dependencies"
+      qstat_xml_validate_jobs $pe_id "a parallel job"
+      qstat_xml_validate_jobs "$full_id,$dep_id,$pe_id" "several jobs"
+      # -ncb was removed in 9.2.0
+      if {[is_version_in_range "" "9.2.0"]} {
+         qstat_xml_validate_jobs $full_id "a job, with -ncb" "-ncb"
+      }
+   }
+
+   qstat_xml_delete_jobs
+}
+
+## @brief running jobs: granted resources, usage and array tasks
+#
+proc qstat_xml_running {} {
+   global qstat_xml_pe
+
+   set seq_id [submit_job "-o /dev/null -j y -b y sleep 600"]
+   if {$seq_id <= 0} {
+      return
+   }
+   set pe_id [submit_job "-pe $qstat_xml_pe 2 -o /dev/null -j y -b y sleep 600"]
+   set array_id [submit_job "-t 1-2 -o /dev/null -j y -b y sleep 600"]
+   if {$pe_id <= 0 || $array_id <= 0} {
+      qstat_xml_delete_jobs
+      return
+   }
+
+   if {[wait_for_jobstart $seq_id "" 60] == 0 && [wait_for_jobstart $pe_id "" 60] == 0 &&
+       [wait_for_jobstart $array_id "" 60] == 0} {
+      qstat_xml_validate_jobs $seq_id "a running job"
+      qstat_xml_validate_jobs $pe_id "a running parallel job"
+      qstat_xml_validate_jobs $array_id "a running array job"
+      if {[is_version_in_range "" "9.2.0"]} {
+         qstat_xml_validate_jobs $seq_id "a running job, with -ncb" "-ncb"
+      }
+   }
+
+   qstat_xml_delete_jobs
+}
+
+## @brief a job whose lists were modified with qalter
+#
+proc qstat_xml_qalter {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER prg_exit_state qstat_xml_pe
+
+   set pred_id [submit_job "-h -o /dev/null -j y -b y sleep 600"]
+   if {$pred_id <= 0} {
+      return
+   }
+   set job_id [submit_job "-h -o /dev/null -j y -b y sleep 600"]
+   if {$job_id <= 0} {
+      qstat_xml_delete_jobs
+      return
+   }
+
+   set args "-o /dev/null -e /dev/null -i /dev/null -S /bin/bash -v XML_X=1 -ac xml_x=1"
+   append args " -M $CHECK_USER@localhost -l h_rt=60 -q all.q -hold_jid $pred_id"
+   append args " -pe $qstat_xml_pe 1 $job_id"
+   set output [start_sge_bin "qalter" $args]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qalter $args failed:\n$output"
+   } else {
+      qstat_xml_validate_jobs $job_id "a job modified with qalter"
+   }
+
+   qstat_xml_delete_jobs
+}
+
+## @brief a job whose lists were modified by a JSV
+#
+proc qstat_xml_jsv {} {
+   global CHECK_ACTUAL_TEST_PATH
+
+   set jsv "$CHECK_ACTUAL_TEST_PATH/jsv.sh"
+   set job_id [submit_job "-jsv $jsv -h -o /tmp -j y -v XML_Y=2 -b y sleep 600"]
+   if {$job_id > 0} {
+      qstat_xml_validate_jobs $job_id "a job modified by a JSV"
+   }
+
+   qstat_xml_delete_jobs
+}
