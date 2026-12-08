@@ -127,8 +127,10 @@ while IFS= read -r file1; do
       # load_config does not change them, exclude them.
       # communication_params arrived with 9.1.5 (CS-2578), the reference backups
       # before 9.1.7 do not have it.
+      # reader_threads: a new 9.2 installation writes auto (CS-3009), an upgrade
+      # keeps the number of the backup.
       exclude="^(binary_path|qmaster_spool_dir|security_mode|spooling_method|spooling_lib"
-      exclude="$exclude|spooling_params|communication_params|#)"
+      exclude="$exclude|spooling_params|communication_params|reader_threads|#)"
       filter1="grep -Ev $exclude $file1"
       filter2="grep -Ev $exclude $file2"
    elif [ "$object_type" = "configurations" ] && [ "$object_name" = "global" ]; then
