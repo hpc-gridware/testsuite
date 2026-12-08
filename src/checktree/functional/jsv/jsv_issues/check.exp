@@ -83,6 +83,7 @@ lappend check_functions "jsv_issues_env_roundtrip"
 lappend check_functions "jsv_issues_env_empty_value"
 lappend check_functions "jsv_issues_server_jsv_credentials"
 lappend check_functions "jsv_issues_server_jsv_signals"
+lappend check_functions "jsv_issues_client_jsv_stop_time"
 
 proc file_touch {name} {
    global ts_config CHECK_USER
@@ -1303,5 +1304,65 @@ proc jsv_issues_server_jsv_signals {} {
       ts_log_severe "the server JSV runs with blocked signals: SigBlk [expr {[info exists identity(SigBlk)] ? $identity(SigBlk) : "missing"}]"
    } else {
       ts_log_fine "the server JSV runs with no blocked signals"
+   }
+}
+
+## @brief Submit jobs on hold with qsub and return the average time of one submit in ms
+#
+# The time is taken around start_sge_bin, so it contains the cost of starting qsub on the
+# master host. Callers compare two averages taken the same way, which cancels that cost.
+#
+# @param count   number of jobs to submit
+# @param jsv_arg further qsub arguments, e.g. "-jsv <script>", or ""
+# @return the average time of one submit in ms, or -1 if a submit failed (reported as severe)
+proc jsv_issues_average_submit_ms {count jsv_arg} {
+   set total 0
+   set job_ids {}
+   for {set i 0} {$i < $count} {incr i} {
+      set start [clock milliseconds]
+      set output [start_sge_bin "qsub" "-terse -h -o /dev/null -j y $jsv_arg -b y /bin/true"]
+      incr total [expr {[clock milliseconds] - $start}]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "qsub $jsv_arg failed with exit $prg_exit_state:\n$output"
+         return -1
+      }
+      lappend job_ids [string trim $output]
+   }
+   start_sge_bin "qdel" [join $job_ids ","]
+   return [expr {$total / $count}]
+}
+
+## @brief Stopping a client JSV does not cost a second per submit (CS-3417)
+#
+# qsub sends QUIT to the JSV and reaps it with a timeout. sge_peclose() looked once at the
+# process before the JSV could read QUIT and then slept a full second, so every qsub with a
+# client JSV took one second longer. The average of a submit with a JSV that ends at once on
+# QUIT must stay well below that second above the average of a submit without JSV.
+proc jsv_issues_client_jsv_stop_time {} {
+   global CHECK_TIMEOUT_FACTOR
+
+   if {![is_version_in_range "9.2.0"]} {
+      ts_log_fine "stopping a client JSV costs one second up to 9.1.8, skipping"
+      return
+   }
+
+   set count 5
+   set jsv [jsv_issues_get_script_file "sh" "jsv_accept_all" "sh"]
+   # the first submit of each kind is not counted, it warms up the caches of the host
+   jsv_issues_average_submit_ms 1 ""
+   jsv_issues_average_submit_ms 1 "-jsv $jsv"
+   set without [jsv_issues_average_submit_ms $count ""]
+   set with [jsv_issues_average_submit_ms $count "-jsv $jsv"]
+   if {$without < 0 || $with < 0} {
+      return
+   }
+
+   set factor [expr {$CHECK_TIMEOUT_FACTOR > 1 ? $CHECK_TIMEOUT_FACTOR : 1}]
+   set limit [expr {round(500 * $factor)}]
+   set delta [expr {$with - $without}]
+   if {$delta >= $limit} {
+      ts_log_severe "a qsub with a client JSV takes $delta ms longer than without (average of $count: $with ms against $without ms), the limit is $limit ms"
+   } else {
+      ts_log_fine "a qsub with a client JSV takes $delta ms longer than without ($with ms against $without ms)"
    }
 }
