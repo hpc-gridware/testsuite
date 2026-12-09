@@ -323,3 +323,738 @@ proc perf_parse_prof_summary {text} {
    }
    return $result
 }
+
+# ===========================================================================
+# Profiling a daemon with Linux perf, and the CPU of its threads from /proc
+#
+# The gperf harness above needs the profiler linked into the product. The
+# procedures below need nothing from the product: perf is attached from
+# outside, and the CPU per thread is read from /proc/<pid>/task/*/stat. Both
+# work for every release, which is what a comparison across releases needs.
+#
+# The daemons run with the real uid root and the effective uid of the admin
+# user and are therefore not dumpable: perf and /proc of another thread are
+# only accessible to root. Every procedure here runs its remote part as root,
+# so the calling check needs check_root_access_needs "yes".
+#
+# Measuring and profiling are kept apart: perf record costs CPU, and not the
+# same share in every thread, so CPU times taken while perf runs are not
+# comparable with times taken without it.
+# ===========================================================================
+
+global perf_thread_filters
+# the thread classes the reports are made for: "all" is the whole process,
+# every other entry is an OS thread name; a pool (worker, reader, listener,
+# mirror) is one name for all of its threads
+set perf_thread_filters {all scheduler worker timer event-master reader listener mirror \
+                         qmaster_service qmaster_read qmaster_write}
+
+global perf_report_tools
+# what perf_reports() needs besides perf, per output format
+set perf_report_tools(txt) {}
+set perf_report_tools(pdf) {gprof2dot dot}
+set perf_report_tools(svg) {stackcollapse-perf.pl flamegraph.pl}
+
+## @brief Run a bash script on a host and return its output
+#
+# Complex remote commands are written to a script file instead of being passed
+# through several quoting layers. The file lies in the results directory, which
+# every host of the cluster sees; it is world readable, so that root can read
+# it on a file system that squashes root.
+#
+# @param host      the host to run the script on
+# @param user      the user to run it as, e.g. root or $CHECK_USER
+# @param name      a name for the script file
+# @param body      the bash script, without the #! line
+# @param arguments the arguments of the script
+# @param timeout   seconds the script may run
+# @param exit_var  name of a variable in the caller that receives the exit status
+#
+# @return the output of the script
+proc perf_remote_script {host user name body {arguments ""} {timeout 60} {exit_var ""}} {
+   global CHECK_USER
+   if {$exit_var != ""} {
+      upvar $exit_var exit_state
+   }
+
+   set file [get_tmp_file_name "" "perf_$name" "sh"]
+   set fh [open $file "w"]
+   puts $fh "#!/bin/bash"
+   puts $fh $body
+   close $fh
+   file attributes $file -permissions 0755
+   wait_for_remote_file $host $CHECK_USER $file
+
+   set output [start_remote_prog $host $user "/bin/bash" "$file $arguments" prg_exit_state $timeout]
+   set exit_state $prg_exit_state
+   return $output
+}
+
+## @brief Describe the build under test
+#
+# The source revision comes from the source tree, the build type, LTO and the
+# statistics of the list library from the CMake cache of the testsuite build of
+# the master host's architecture. A value that cannot be determined is "unknown".
+#
+# @return "src=<revision>[+dirty] build=<type> lto=<on|off> stats=<on|off>"
+proc perf_build_identity {} {
+   global CHECK_USER
+   get_current_cluster_config_array ts_config
+
+   set src "unknown"
+   set source_root [file dirname $ts_config(source_dir)]
+   if {![catch {exec git -C $source_root rev-parse --short HEAD} revision]} {
+      set src [string trim $revision]
+      if {![catch {exec git -C $source_root status --porcelain --untracked-files=no} changes] &&
+          [string trim $changes] != ""} {
+         append src "+dirty"
+      }
+   }
+
+   set build "unknown"
+   set lto "unknown"
+   set stats "unknown"
+   set arch [resolve_arch $ts_config(master_host)]
+   set compile_host [compile_search_compile_host $arch]
+   if {$compile_host != "none" && $compile_host != ""} {
+      set cache "[compile_source_cmake_get_build_dir $compile_host]/CMakeCache.txt"
+      # 9.1 has no statistics switch; 9.2 named it ENABLE_CULL_STATS until CS-3197 renamed it ENABLE_TOM_STATS
+      set output [start_remote_prog $compile_host $CHECK_USER "grep" \
+                     "-E '^(CMAKE_BUILD_TYPE|ENABLE_LTO|ENABLE_CULL_STATS|ENABLE_TOM_STATS):' $cache" prg_exit_state 60 0 "" "" 1 0 0 0]
+      foreach line [split $output "\n"] {
+         if {[regexp {^([A-Z_]+):[A-Z]+=(.*)$} [string trim $line] match key value]} {
+            switch -- $key {
+               CMAKE_BUILD_TYPE  { set build $value }
+               ENABLE_LTO        { set lto [expr {[string is true -strict $value] ? "on" : "off"}] }
+               ENABLE_CULL_STATS - ENABLE_TOM_STATS { set stats [expr {[string is true -strict $value] ? "on" : "off"}] }
+            }
+         }
+      }
+      # LTO is only applied to Release builds
+      if {$build != "Release" && $lto == "on"} {
+         set lto "off"
+      }
+      # a cache from before the option existed
+      if {$stats == "unknown" && $build != "unknown"} {
+         set stats "off"
+      }
+   }
+
+   return "src=$src build=$build lto=$lto stats=$stats"
+}
+
+## @brief Describe the machine a measurement ran on
+#
+# Numbers from two hosts, two CPU models or two frequency governors are not
+# comparable. This goes into the params of every CSV row next to the build
+# identity, so that a comparison can tell. Blanks and commas in a value become "_", the
+# params are "key=value" pairs separated by blanks.
+#
+# @param host the host, usually the master host
+#
+# @return "host=<host> cpu=<model> cpus=<n> governor=<governor> kernel=<release>",
+#         a value that cannot be read is "unknown"
+proc perf_environment {host} {
+   global CHECK_USER
+
+   set body {
+      model=$(awk -F': *' '/^model name/ {print $2; exit}' /proc/cpuinfo 2>/dev/null)
+      gov=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)
+      echo "RESULT cpu ${model:-unknown}"
+      echo "RESULT cpus $(getconf _NPROCESSORS_ONLN 2>/dev/null || echo unknown)"
+      echo "RESULT governor ${gov:-unknown}"
+      echo "RESULT kernel $(uname -r)"
+   }
+   set output [perf_remote_script $host $CHECK_USER "environment" $body "" 60]
+   array set env {cpu unknown cpus unknown governor unknown kernel unknown}
+   foreach line [split $output "\n"] {
+      if {[regexp {^RESULT (\S+) (.*)$} [string trim $line] match key value]} {
+         set env($key) [string map {" " "_" "," "_"} [string trim $value]]
+      }
+   }
+   return "host=$host cpu=$env(cpu) cpus=$env(cpus) governor=$env(governor) kernel=$env(kernel)"
+}
+
+## @brief Take a snapshot of the CPU time of a daemon per thread class, its memory and the host's steal time
+#
+# Thread classes are the OS thread names without a trailing number. The main
+# thread is "main"; threads that still carry the process name, such as those of
+# the communication library, are "unnamed". Before 9.1.9 no thread has a name
+# of its own and everything is booked on "unnamed".
+#
+# @param host         the host the daemon runs on
+# @param pid          the process id of the daemon
+# @param snapshot_var name of an array in the caller that receives
+#                     cpu,<class> (seconds), thread,<class>,<tid> (seconds),
+#                     vmhwm and vmrss (kB) and steal (seconds of the whole host)
+#
+# @return 1 on success, 0 if the daemon could not be read
+proc perf_daemon_snapshot {host pid snapshot_var} {
+   upvar $snapshot_var snapshot
+
+   unset -nocomplain snapshot
+   if {$pid == "" || ![string is integer -strict $pid] || $pid <= 0} {
+      ts_log_severe "no valid process id \"$pid\" - nothing can be measured"
+      return 0
+   }
+   set script "getconf CLK_TCK; cat /proc/$pid/comm; grep -E '^(VmHWM|VmRSS):' /proc/$pid/status;\
+               grep '^cpu ' /proc/stat; cat /proc/$pid/task/*/stat"
+   set output [start_remote_prog $host "root" "sh" "-c \"$script\""]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot read /proc/$pid on $host: $output"
+      return 0
+   }
+
+   set lines [split [string trim $output] "\n"]
+   set hz [string trim [lindex $lines 0]]
+   set process [string trim [lindex $lines 1]]
+   if {![string is integer -strict $hz] || $hz <= 0} {
+      ts_log_severe "cannot read the clock tick of $host: $output"
+      return 0
+   }
+   foreach line [lrange $lines 2 end] {
+      set line [string trim $line]
+      if {[regexp {^(VmHWM|VmRSS):\s+([0-9]+)} $line match key kb]} {
+         set snapshot([string tolower $key]) $kb
+         continue
+      }
+      # "cpu user nice system idle iowait irq softirq steal ..."
+      if {[regexp {^cpu\s+(.*)$} $line match counters]} {
+         set steal [lindex $counters 7]
+         if {[string is integer -strict $steal]} {
+            set snapshot(steal) [expr {double($steal) / $hz}]
+         }
+         continue
+      }
+      # "<tid> (<comm>) <state> ... utime stime ..." - the name may contain blanks
+      if {![regexp {^([0-9]+) \((.*)\) (.*)$} $line match tid comm rest]} {
+         continue
+      }
+      set fields [split $rest " "]
+      set seconds [expr {double([lindex $fields 11] + [lindex $fields 12]) / $hz}]
+      if {$tid == $pid} {
+         set class "main"
+      } elseif {$comm == $process} {
+         set class "unnamed"
+      } else {
+         set class [string trimright $comm "0123456789"]
+      }
+      if {![info exists snapshot(cpu,$class)]} {
+         set snapshot(cpu,$class) 0.0
+      }
+      set snapshot(cpu,$class) [expr {$snapshot(cpu,$class) + $seconds}]
+      set snapshot(thread,$class,$tid) $seconds
+   }
+   return 1
+}
+
+## @brief Reset the peak resident size of a daemon
+#
+# VmHWM is the peak over the life of the process. Writing 5 to clear_refs
+# resets it to the current resident size (Linux 4.0 and later).
+#
+# @param host the host the daemon runs on
+# @param pid  the process id of the daemon
+#
+# @return 1 if it was reset, 0 if not (the reason is logged)
+proc perf_reset_peak_memory {host pid} {
+   set output [start_remote_prog $host "root" "sh" "-c \"echo 5 > /proc/$pid/clear_refs\""]
+   if {$prg_exit_state != 0} {
+      ts_log_fine "cannot reset the peak resident size of process $pid on $host, VmHWM covers its whole life: $output"
+      return 0
+   }
+   return 1
+}
+
+## @brief Record the CPU time per thread class between two snapshots
+#
+# Writes one row per class, "<phase>_cpu_s_<class>", and the sum,
+# "<phase>_cpu_s_total". With extended set it also writes one row per thread,
+# "<phase>_cpu_s_<class>#<n>" with the threads of a class numbered in the order
+# of their thread ids, and the steal time of the host, "<phase>_steal_s". A
+# thread that was not there in the first snapshot counts from 0; one that
+# ended before the second is missing.
+#
+# @param check      the check name, the CSV file name
+# @param scenario   the scenario label
+# @param phase      name of the phase, part of the metric name
+# @param before_var name of the snapshot array taken before
+# @param after_var  name of the snapshot array taken after
+# @param params     the params of the rows
+# @param extended   1 to add the rows per thread and the steal time
+#
+# @return the total CPU seconds of the phase
+proc perf_record_cpu_delta {check scenario phase before_var after_var params {extended 0}} {
+   upvar $before_var before
+   upvar $after_var after
+
+   set total 0.0
+   foreach key [lsort [array names after "cpu,*"]] {
+      set class [string range $key 4 end]
+      set start 0.0
+      if {[info exists before($key)]} {
+         set start $before($key)
+      }
+      set seconds [format "%.2f" [expr {$after($key) - $start}]]
+      set total [expr {$total + $seconds}]
+      perf_record_sample $check $scenario "${phase}_cpu_s_$class" $seconds 1 $params
+      if {$extended} {
+         set tids {}
+         foreach tkey [array names after "thread,$class,*"] {
+            lappend tids [lindex [split $tkey ","] 2]
+         }
+         set n 0
+         foreach tid [lsort -integer $tids] {
+            incr n
+            set start 0.0
+            if {[info exists before(thread,$class,$tid)]} {
+               set start $before(thread,$class,$tid)
+            }
+            set seconds [format "%.2f" [expr {$after(thread,$class,$tid) - $start}]]
+            perf_record_sample $check $scenario "${phase}_cpu_s_$class#$n" $seconds 1 $params
+         }
+      }
+   }
+   set total [format "%.2f" $total]
+   perf_record_sample $check $scenario "${phase}_cpu_s_total" $total 1 $params
+   if {$extended && [info exists before(steal)] && [info exists after(steal)]} {
+      perf_record_sample $check $scenario "${phase}_steal_s" \
+         [format "%.2f" [expr {$after(steal) - $before(steal)}]] 1 $params
+   }
+   ts_log_fine "$check $scenario $phase: CPU $total s"
+   return $total
+}
+
+## @brief The thread ids of the threads of one class
+#
+# @param host the host the daemon runs on
+# @param pid  the process id of the daemon
+# @param name the thread class, the start of the OS thread name, e.g. scheduler or worker
+#
+# @return the thread ids joined with ",", "" if no thread name starts with the name
+proc perf_thread_tids {host pid name} {
+   set output [start_remote_prog $host "root" "sh" "-c \"grep -l '^$name' /proc/$pid/task/*/comm\""]
+   set tids {}
+   foreach {match tid} [regexp -all -inline {/task/([0-9]+)/comm} $output] {
+      lappend tids $tid
+   }
+   return [join $tids ","]
+}
+
+## @brief The thread classes of a list that a daemon does not have
+#
+# perf attached to a process sees the threads that exist then and those
+# created later, but a class a release does not have at all simply stays
+# empty. A check that relies on a class asks here first.
+#
+# @param host  the host the daemon runs on
+# @param pid   the process id of the daemon
+# @param names the thread classes, the starts of OS thread names; "all" is ignored
+#
+# @return the names without a thread, an empty list if all exist
+proc perf_missing_threads {host pid names} {
+   set output [start_remote_prog $host "root" "sh" "-c \"cat /proc/$pid/task/*/comm\""]
+   set comms [split [string trim $output] "\n"]
+   set missing {}
+   foreach name $names {
+      if {$name == "all"} {
+         continue
+      }
+      set found 0
+      foreach comm $comms {
+         if {[string first $name [string trim $comm]] == 0} {
+            set found 1
+            break
+         }
+      }
+      if {!$found} {
+         lappend missing $name
+      }
+   }
+   return $missing
+}
+
+## @brief Check that perf and the report tools are usable on a host
+#
+# A check that cannot profile without them reports a configuration error
+# instead of failing: the host lacks a tool, the product is not at fault.
+#
+# @param host    the host, usually the master host
+# @param formats the report formats that will be made, see perf_reports()
+# @param report  1 to report a missing tool with ts_log_config, 0 to only log it
+#
+# @return 1 if everything is there, 0 if not
+proc perf_events_available {host {formats {txt}} {report 1}} {
+   global perf_report_tools
+
+   set tools {perf}
+   foreach format $formats {
+      if {[info exists perf_report_tools($format)]} {
+         lappend tools {*}$perf_report_tools($format)
+      }
+   }
+   set body {
+      for t in "$@"; do command -v "$t" >/dev/null 2>&1 || echo "MISSING $t"; done
+      # perf has to be able to record at all, as root
+      if command -v perf >/dev/null 2>&1; then
+         perf record -q -o /dev/null -- true >/dev/null 2>&1 || echo "MISSING perf-record"
+      fi
+      exit 0
+   }
+   set output [perf_remote_script $host "root" "events_available" $body [join [lsort -unique $tools] " "] 120 exit_state]
+   if {$exit_state != 0} {
+      set message "cannot run a script as root on $host, perf needs root: $output"
+   } else {
+      set missing {}
+      foreach {match tool} [regexp -all -inline {MISSING (\S+)} $output] {
+         lappend missing $tool
+      }
+      if {[llength $missing] == 0} {
+         return 1
+      }
+      set message "perf profiling is not possible on $host, missing: [join $missing ", "]"
+   }
+   if {$report} {
+      ts_log_config $message
+   } else {
+      ts_log_fine $message
+   }
+   return 0
+}
+
+## @brief The file perf writes its data to, on a local file system of the host
+#
+# perf.data does not belong on NFS: it is written at the sampling rate and
+# read back several times for the reports.
+#
+# @param name a name for the recording, unique within the check
+#
+# @return the path, below /var/tmp
+proc perf_data_file {name} {
+   global CHECK_USER
+   return "/var/tmp/ts_perf_${CHECK_USER}/$name.data"
+}
+
+## @brief Attach perf record to a process
+#
+# perf runs detached until perf_record_stop(). Its pid is kept in <data>.pid.
+#
+# @param host    the host the process runs on
+# @param pid     the process id
+# @param data    the perf data file, see perf_data_file()
+# @param options the options of perf record; call graphs with frame pointers
+#                are enough for a Debug build, a Release build needs frame
+#                pointers compiled in or dwarf
+#
+# @return 1 if perf was started, 0 if not (the reason is logged)
+proc perf_record_start {host pid data {options "-F 999 --call-graph fp"}} {
+   set body {
+      pid=$1; data=$2; shift 2
+      command -v perf >/dev/null || exit 3
+      mkdir -p "$(dirname "$data")" || exit 4
+      rm -f -- "${data:?}" "${data:?}.pid"
+      nohup perf record -q "$@" -p "$pid" -o "$data" > "$data.log" 2>&1 < /dev/null &
+      echo $! > "$data.pid"
+      sleep 1
+      if ! kill -0 "$(cat "$data.pid")" 2>/dev/null; then
+         cat "$data.log"; rm -f -- "${data:?}.pid"; exit 5
+      fi
+      exit 0
+   }
+   set output [perf_remote_script $host "root" "record_start" $body "$pid $data $options" 60 exit_state]
+   switch -- $exit_state {
+      0 {
+         return 1
+      }
+      3 {
+         ts_log_fine "perf is not installed on $host, no profile"
+      }
+      default {
+         ts_log_fine "perf could not be started on $host (exit $exit_state): $output"
+      }
+   }
+   return 0
+}
+
+## @brief Stop perf record and wait until it has written its data
+#
+# perf writes the data file after SIGINT, which takes longer the more samples
+# it has. Waiting for its pid to go away, instead of a fixed time, makes the
+# data complete without wasting time on small recordings. The limit grows with
+# the size of the data file: 30 s plus 1 s per 20 MB.
+#
+# @param host the host perf runs on
+# @param data the perf data file given to perf_record_start()
+#
+# @return 1 if perf ended and the data is complete, 0 if not (the reason is logged)
+proc perf_record_stop {host data} {
+   set body {
+      data=$1
+      [ -f "$data.pid" ] || { echo "no $data.pid"; exit 3; }
+      p=$(cat "$data.pid")
+      kill -INT "$p" 2>/dev/null
+      mb=$(( $(stat -c %s "$data" 2>/dev/null || echo 0) / 1048576 ))
+      limit=$(( (30 + mb / 20) * 5 ))
+      i=0
+      while kill -0 "$p" 2>/dev/null; do
+         i=$((i + 1))
+         if [ $i -gt $limit ]; then
+            kill -KILL "$p" 2>/dev/null; rm -f -- "${data:?}.pid"
+            echo "perf $p did not end within $((limit / 5)) s"; exit 4
+         fi
+         sleep 0.2
+      done
+      rm -f -- "${data:?}.pid"
+      echo "RESULT seconds $((i / 5))"
+      exit 0
+   }
+   set output [perf_remote_script $host "root" "record_stop" $body $data 600 exit_state]
+   if {$exit_state != 0} {
+      ts_log_severe "perf record could not be stopped cleanly on $host: $output"
+      return 0
+   }
+   if {[regexp {RESULT seconds (\d+)} $output match seconds]} {
+      ts_log_fine "perf record on $host ended after $seconds s"
+   }
+   return 1
+}
+
+## @brief Remove a perf data file and what perf_record_start() left next to it
+#
+# @param host the host the data is on
+# @param data the perf data file
+#
+# @return nothing
+proc perf_data_remove {host data} {
+   start_remote_prog $host "root" "rm" "-f -- $data $data.log $data.pid"
+}
+
+## @brief Attach perf to a restarted process
+#
+# perf record follows a pid; when the daemon is restarted (to load a spool
+# that was written while it was down, for example) the recording ends with the
+# old process. This stops the old recording, waits until the new process has
+# the expected thread classes and attaches a new recording to it.
+#
+# @param host     the host the process runs on
+# @param old_data the data file of the old recording, "" if there was none
+# @param pid      the process id of the new process
+# @param data     the data file for the new recording
+# @param expected thread classes the new process must have before perf is
+#                 attached, empty for none
+# @param options  the options of perf record
+#
+# @return 1 if the new recording runs, 0 if not (the reason is logged)
+proc perf_record_reattach {host old_data pid data {expected ""} {options "-F 999 --call-graph fp"}} {
+   if {$old_data != ""} {
+      perf_record_stop $host $old_data
+   }
+   set missing $expected
+   for {set i 0} {$i < 60} {incr i} {
+      set missing [perf_missing_threads $host $pid $expected]
+      if {[llength $missing] == 0} {
+         break
+      }
+      after 500
+   }
+   if {[llength $missing] > 0} {
+      ts_log_severe "process $pid on $host has no thread named [join $missing ", "] - perf not attached"
+      return 0
+   }
+   return [perf_record_start $host $pid $data $options]
+}
+
+## @brief Make the reports of a perf recording, one per thread filter
+#
+# Per filter, depending on the formats:
+#   txt  perf report, flat, sorted by thread name and symbol;
+#   pdf  call graph, perf script | gprof2dot | dot;
+#   svg  flame graph, perf script | stackcollapse-perf.pl | flamegraph.pl.
+# A filter without samples gets no report. The reports are made on the host,
+# where the data is, and copied to
+# $ts_config(results_dir)/protocols/sperf/<check>/<scenario>/<filter>.<format>.
+# The data file is removed afterwards.
+#
+# @param host     the host the data is on
+# @param data     the perf data file
+# @param check    the check name
+# @param scenario the scenario label, a directory name
+# @param filters  the thread filters, see perf_thread_filters; empty for all of them
+# @param formats  the report formats: txt, pdf, svg
+#
+# @return the list of report files written, empty on failure
+proc perf_reports {host data check scenario {filters ""} {formats {txt pdf svg}}} {
+   global perf_thread_filters CHECK_USER
+   get_current_cluster_config_array ts_config
+
+   if {$filters == ""} {
+      set filters $perf_thread_filters
+   }
+   set scenario_dir [string map {" " "_" "/" "_"} $scenario]
+   set dest "$ts_config(results_dir)/protocols/sperf/$check/$scenario_dir"
+
+   # made as root next to the data and made readable, then copied by the admin
+   # user - root cannot write into a results directory on NFS
+   set body {
+      data=$1; title=$2; formats=$3; shift 3
+      out="${data:?}.reports"
+      rm -rf -- "${out:?}"; mkdir -p "$out" || exit 3
+      for f in "$@"; do
+         if [ "$f" = all ]; then comms=""; else comms="--comms=$f"; fi
+         script="${out:?}/${f:?}.script"
+         perf script -i "$data" $comms 2>/dev/null > "$script"
+         if [ ! -s "$script" ]; then rm -f -- "$script"; continue; fi
+         case ",$formats," in *,txt,*)
+            perf report -i "$data" --stdio --no-children --sort comm,sym $comms > "$out/$f.txt" 2>/dev/null ;;
+         esac
+         case ",$formats," in *,pdf,*)
+            gprof2dot -f perf < "$script" 2>/dev/null | dot -Tpdf -o "$out/$f.pdf" 2>/dev/null ;;
+         esac
+         case ",$formats," in *,svg,*)
+            stackcollapse-perf.pl < "$script" 2>/dev/null \
+               | flamegraph.pl --title "$title $f" > "$out/$f.svg" 2>/dev/null ;;
+         esac
+         rm -f -- "$script"
+         echo "FILTER $f"
+      done
+      chmod -R a+rX "$out"
+      exit 0
+   }
+   set output [perf_remote_script $host "root" "reports" $body \
+                  "$data '$check $scenario' [join $formats ,] [join $filters " "]" 1800 exit_state]
+   if {$exit_state != 0} {
+      ts_log_severe "perf reports could not be made on $host: $output"
+      return {}
+   }
+
+   set copy [start_remote_prog $host $CHECK_USER "sh" "-c \"mkdir -p $dest && cp $data.reports/* $dest/\"" prg_exit_state 300]
+   set copied $prg_exit_state
+   start_remote_prog $host "root" "rm" "-rf -- $data.reports $data $data.log"
+   if {$copied != 0} {
+      ts_log_severe "perf reports could not be copied to $dest: $copy"
+      return {}
+   }
+
+   set files {}
+   foreach {match filter} [regexp -all -inline {FILTER (\S+)} $output] {
+      foreach format $formats {
+         lappend files "$dest/$filter.$format"
+      }
+   }
+   ts_log_fine "perf reports of $check/$scenario in $dest: [llength $files] file(s)"
+   return $files
+}
+
+# ===========================================================================
+# Statistics of repeated measurements
+#
+# Pure Tcl, without testsuite procedures, so that a comparison script running
+# outside the testsuite (qmaster_perf_compare.tcl) can use them too.
+# ===========================================================================
+
+## @brief A quantile of a sorted list, by linear interpolation between the closest ranks
+#
+# @param sorted the values, sorted ascending, at least one
+# @param q      the quantile, 0.0 to 1.0
+#
+# @return the quantile
+proc perf_quantile {sorted q} {
+   set n [llength $sorted]
+   if {$n == 1} {
+      return [lindex $sorted 0]
+   }
+   set h [expr {($n - 1) * double($q)}]
+   set lo [expr {int(floor($h))}]
+   set hi [expr {min($lo + 1, $n - 1)}]
+   set a [lindex $sorted $lo]
+   set b [lindex $sorted $hi]
+   return [expr {$a + ($h - $lo) * ($b - $a)}]
+}
+
+## @brief The summary statistics of repeated measurements
+#
+# The median and the interquartile range rather than mean and standard
+# deviation: a single disturbed run moves the mean, not the median. The
+# coefficient of variation is there to compare with the noise threshold of a
+# check.
+#
+# @param values the measured values, at least one
+#
+# @return a dict with n, median, min, max, q1, q3, iqr, mean and cv (the
+#         standard deviation in percent of the mean, 0 for a single value)
+proc perf_stats {values} {
+   set sorted [lsort -real $values]
+   set n [llength $sorted]
+   if {$n == 0} {
+      error "perf_stats: no values"
+   }
+   set sum 0.0
+   foreach v $sorted {
+      set sum [expr {$sum + $v}]
+   }
+   set mean [expr {$sum / $n}]
+   set cv 0.0
+   if {$n > 1 && $mean != 0} {
+      set ss 0.0
+      foreach v $sorted {
+         set ss [expr {$ss + ($v - $mean) * ($v - $mean)}]
+      }
+      set cv [expr {100.0 * sqrt($ss / ($n - 1)) / abs($mean)}]
+   }
+   set q1 [perf_quantile $sorted 0.25]
+   set q3 [perf_quantile $sorted 0.75]
+   return [dict create n $n median [perf_quantile $sorted 0.5] min [lindex $sorted 0] \
+              max [lindex $sorted end] q1 $q1 q3 $q3 iqr [expr {$q3 - $q1}] mean $mean cv $cv]
+}
+
+## @brief Bootstrap confidence interval of the ratio of two medians
+#
+# Answers "is build B faster than build A, or is the difference noise": the
+# samples of both builds are resampled with replacement, the ratio of the
+# medians median(B)/median(A) is computed each time, and the interval holds the
+# central part of these ratios. An interval that contains 1.0 means the data
+# cannot tell the builds apart. A practical threshold (e.g. 10 %) is still
+# needed on top: a real difference can be too small to matter.
+#
+# The random numbers come from an own linear congruential generator with a
+# fixed seed, so that the same samples always give the same interval and the
+# generator of the interpreter is left alone.
+#
+# @param a          the samples of the first build, at least one
+# @param b          the samples of the second build, at least one
+# @param iterations the number of resamplings
+# @param confidence the confidence level, e.g. 0.95
+# @param seed       the seed of the generator
+#
+# @return a dict with ratio (of the medians of the samples), lo and hi
+proc perf_bootstrap_median_ratio {a b {iterations 2000} {confidence 0.95} {seed 1}} {
+   if {[llength $a] == 0 || [llength $b] == 0} {
+      error "perf_bootstrap_median_ratio: no samples"
+   }
+   set ma [dict get [perf_stats $a] median]
+   if {$ma == 0} {
+      error "perf_bootstrap_median_ratio: the median of the first build is 0"
+   }
+   set ratio [expr {double([dict get [perf_stats $b] median]) / $ma}]
+
+   set x [expr {$seed % 2147483648}]
+   set ratios {}
+   for {set i 0} {$i < $iterations} {incr i} {
+      foreach src [list $a $b] which {a b} {
+         set n [llength $src]
+         set sample {}
+         for {set k 0} {$k < $n} {incr k} {
+            set x [expr {(1103515245 * $x + 12345) % 2147483648}]
+            # the high bits of an LCG are the better ones
+            lappend sample [lindex $src [expr {($x >> 16) % $n}]]
+         }
+         set med($which) [perf_quantile [lsort -real $sample] 0.5]
+      }
+      if {$med(a) != 0} {
+         lappend ratios [expr {double($med(b)) / $med(a)}]
+      }
+   }
+   set ratios [lsort -real $ratios]
+   set tail [expr {(1.0 - $confidence) / 2.0}]
+   return [dict create ratio $ratio lo [perf_quantile $ratios $tail] hi [perf_quantile $ratios [expr {1.0 - $tail}]]]
+}
