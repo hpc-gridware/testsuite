@@ -23,6 +23,15 @@
 # writes nothing, still changed the debits of the running job. The re-debit now runs only after the modified job
 # was spooled. The check runs qalter -w v -when now on a running job and verifies that the debits stay; a real
 # qalter -when now afterwards shows that the check sees a re-debit.
+#
+# CS-3376 / CS-3362: when the delivery of a job to its execution host keeps failing, the job resend handler of
+# sge_qmaster gives the task up: its granted destination list is invalid, its master queue instance or its execution
+# host is gone. The task is now removed through sge_commit_job, which releases its consumable debits and removes
+# only the task, not the whole job. These paths are reached only with the test hook SGE_TEST_JOB_RESEND_GIVE_UP of
+# sge_qmaster (CS-3379): with it, a delivery is not sent, the resend comes after 5 s and the handler takes the named
+# path. For each path the check restarts sge_qmaster with the hook, starts task 1 of an array job whose task 2 is
+# held, and verifies that task 1 is given up with the path's message, that its debits are released and that task 2
+# stays. After the restart without the hook, task 1 must not come back from the spool.
 
 # define global variable in this namespace
 global check_name
@@ -37,7 +46,8 @@ set check_version_range "9.2.0"
 
 set check_name           "issue_3376"
 set check_category       "BUG CENTRY QALTER VERIFIED"
-set check_description(0) "qalter -w v -when now leaves the consumable debits of a running job unchanged (CS-3363)"
+set check_description(0) "qalter -w v -when now leaves the consumable debits of a running job unchanged (CS-3363);\
+                          the resend give-up paths release the debits and remove only the task (CS-3362, CS-3379)"
 
 set check_needs          "init_core_system"
 set check_root_access_needs "no"
@@ -47,6 +57,7 @@ set check_cleanup_function issue_3376_cleanup
 
 set check_functions {}
 lappend check_functions "issue_3376_verify_keeps_debits"
+lappend check_functions "issue_3376_resend_give_up"
 
 # ---------------------------------------------------------------------------
 
@@ -83,7 +94,12 @@ proc issue_3376_setup {} {
 #
 # @return nothing
 proc issue_3376_cleanup {} {
-   global issue_3376_host issue_3376_complex_backup issue_3376_host_backup
+   global issue_3376_host issue_3376_complex_backup issue_3376_host_backup issue_3376_hooked
+
+   # a sge_qmaster still running with the test hook would not deliver any job
+   if {[info exists issue_3376_hooked] && $issue_3376_hooked} {
+      issue_3376_restart_qmaster ""
+   }
 
    delete_all_jobs
    wait_for_end_of_all_jobs
@@ -96,7 +112,7 @@ proc issue_3376_cleanup {} {
       reset_complex issue_3376_complex_backup
    }
 
-   unset -nocomplain issue_3376_host issue_3376_complex_backup issue_3376_host_backup
+   unset -nocomplain issue_3376_host issue_3376_complex_backup issue_3376_host_backup issue_3376_hooked
 }
 
 # ---------------------------------------------------------------------------
@@ -134,6 +150,146 @@ proc issue_3376_expect_remaining {expected situation} {
    }
    ts_log_fine "$situation: the remaining capacity of test_redebit on $issue_3376_host is $expected"
    return 1
+}
+
+## @brief Restarts sge_qmaster, with or without the test hook SGE_TEST_JOB_RESEND_GIVE_UP
+#
+# @param path the give-up path for the hook (gdil, queue or host), "" for a sge_qmaster without the hook
+# @return 1 when all queues report load again, 0 otherwise
+proc issue_3376_restart_qmaster {path} {
+   global issue_3376_hooked
+
+   shutdown_qmaster
+   # the socket can not always be reused at once
+   sleep_for_seconds 2
+   if {$path ne ""} {
+      set myenv(SGE_TEST_JOB_RESEND_GIVE_UP) $path
+      startup_qmaster 1 myenv
+      set issue_3376_hooked 1
+   } else {
+      startup_qmaster 1
+      set issue_3376_hooked 0
+   }
+   return [expr {[wait_for_load_from_all_queues 120] == 0}]
+}
+
+## @brief The tasks of a job that qstat shows
+#
+# @param job_id the job
+# @return the task ids, in the order of qstat -g d
+proc issue_3376_tasks {job_id} {
+   global CHECK_USER
+
+   set tasks {}
+   set output [start_sge_bin "qstat" "-g d -u $CHECK_USER"]
+   foreach line [split $output "\n"] {
+      set fields [regexp -all -inline {\S+} $line]
+      if {[lindex $fields 0] eq $job_id} {
+         lappend tasks [lindex $fields end]
+      }
+   }
+   return $tasks
+}
+
+## @brief The give-up message of a path for task 1 of a job, as a string match pattern
+#
+# @param path   the give-up path: gdil, queue or host
+# @param job_id the job
+# @return the pattern
+proc issue_3376_give_up_pattern {path job_id} {
+   switch -- $path {
+      "gdil"  { return "*[translate_macro MSG_JOB_UNKNOWNGDIL4TJ_UU $job_id 1]*" }
+      "queue" { return "*[translate_macro MSG_JOB_NOQUEUE4TJ_SUU "*" $job_id 1]*" }
+      "host"  { return "*[translate_macro MSG_JOB_NOHOST4TJ_SUU "*" $job_id 1]*" }
+   }
+}
+
+## @brief Waits until sge_qmaster logged the give-up of task 1 of a job
+#
+# While waiting, the remaining capacity of test_redebit is sampled: the debit of the transferring task has to
+# be seen, otherwise a released debit proves nothing.
+#
+# @param path      the give-up path: gdil, queue or host
+# @param job_id    the job
+# @param timeout   seconds to wait
+# @param min_var   name of the caller's variable that receives the lowest remaining capacity seen
+# @return 1 when the message was logged, 0 on timeout
+proc issue_3376_wait_for_give_up {path job_id timeout min_var} {
+   global ts_config CHECK_USER
+   upvar $min_var min_remaining
+
+   set pattern [issue_3376_give_up_pattern $path $job_id]
+   set messages "[get_qmaster_spool_dir]/messages"
+   set min_remaining ""
+   set end [expr {[clock seconds] + $timeout}]
+   while {[clock seconds] < $end} {
+      set remaining [issue_3376_remaining]
+      if {$remaining ne "" && ($min_remaining eq "" || $remaining < $min_remaining)} {
+         set min_remaining $remaining
+      }
+      set output [start_remote_prog $ts_config(master_host) $CHECK_USER "tail" "-n 200 $messages"]
+      foreach line [split $output "\n"] {
+         if {[string match $pattern $line]} {
+            ts_log_fine "give-up of job $job_id.1 logged: $line"
+            return 1
+         }
+      }
+      after 1000
+   }
+   return 0
+}
+
+## @brief One give-up path: task 1 is given up, its debits are released, task 2 stays
+#
+# @param path the give-up path: gdil, queue or host
+# @return the job id when the job is left with task 2, 0 otherwise (the job is then deleted)
+proc issue_3376_give_up_path {path} {
+   global issue_3376_host
+
+   if {![issue_3376_restart_qmaster $path]} {
+      ts_log_severe "$path: not all queues report load after the restart with SGE_TEST_JOB_RESEND_GIVE_UP=$path"
+      return 0
+   }
+   if {![issue_3376_expect_remaining 10 "$path: before the submit"]} {
+      return 0
+   }
+
+   # task 2 is held, so it stays pending while task 1 goes the give-up path
+   set job_id [submit_job "-t 1-2 -h -q all.q@$issue_3376_host -b y -l test_redebit=4 sleep 1000"]
+   if {$job_id <= 0} {
+      return 0
+   }
+   start_sge_bin "qrls" "-h u $job_id.1"
+   if {$prg_exit_state != 0} {
+      ts_log_severe "$path: qrls -h u $job_id.1 failed (exit state $prg_exit_state)"
+      delete_job $job_id 1
+      return 0
+   }
+   trigger_scheduling
+
+   if {![issue_3376_wait_for_give_up $path $job_id 90 min_remaining]} {
+      ts_log_severe "$path: sge_qmaster did not give job $job_id.1 up within 90 s (lowest remaining capacity                     of test_redebit seen: \"$min_remaining\")"
+      delete_job $job_id 1
+      return 0
+   }
+   set ok 1
+   if {$min_remaining ne "6"} {
+      ts_log_severe "$path: the debit of task $job_id.1 was not seen while it was transferring (lowest remaining                     capacity of test_redebit: \"$min_remaining\", expected 6)"
+      set ok 0
+   }
+   if {![issue_3376_expect_remaining 10 "$path: job $job_id.1 given up"]} {
+      set ok 0
+   }
+   set tasks [issue_3376_tasks $job_id]
+   if {$tasks ne "2"} {
+      ts_log_severe "$path: after the give-up of task 1 job $job_id has the tasks \"$tasks\", expected only 2"
+      set ok 0
+   }
+   if {!$ok} {
+      delete_job $job_id 1
+      return 0
+   }
+   return $job_id
 }
 
 # ---------------------------------------------------------------------------
@@ -185,4 +341,39 @@ proc issue_3376_verify_keeps_debits {} {
    if {[delete_job $job_id 1] != 0} {
       ts_log_severe "cannot delete job $job_id"
    }
+}
+
+## @brief Each give-up path of the job resend handler releases the debits and removes only the task
+#
+# The job of the last path is kept over the restart without the hook: task 1 must not come back from the spool.
+#
+# @return nothing
+proc issue_3376_resend_give_up {} {
+   set kept_job 0
+   foreach path {gdil queue host} {
+      set job_id [issue_3376_give_up_path $path]
+      if {$job_id == 0} {
+         continue
+      }
+      if {$path eq "host"} {
+         set kept_job $job_id
+      } elseif {[delete_job $job_id 1] != 0} {
+         ts_log_severe "$path: cannot delete job $job_id"
+      }
+   }
+
+   if {![issue_3376_restart_qmaster ""]} {
+      ts_log_severe "not all queues report load after the restart without the test hook"
+   }
+   if {$kept_job != 0} {
+      set tasks [issue_3376_tasks $kept_job]
+      if {$tasks ne "2"} {
+         ts_log_severe "after the restart without the test hook job $kept_job has the tasks \"$tasks\",\
+                        expected only 2: the given-up task came back from the spool"
+      }
+      if {[delete_job $kept_job 1] != 0} {
+         ts_log_severe "cannot delete job $kept_job"
+      }
+   }
+   issue_3376_expect_remaining 10 "after the restart without the test hook"
 }
