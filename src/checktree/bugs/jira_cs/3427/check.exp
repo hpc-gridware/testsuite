@@ -1,0 +1,362 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3427: with classic spooling, qalter -pe of a pending job is rejected when it changes the spool
+# layout of the job.
+# CS-3428: sge_qmaster aborts on qalter or qdel of a job after a modification of the job could not
+# be spooled.
+#
+# Classic spooling writes a job into one file jobs/<d1>/<d2>/<d3>, or, if the job might be a
+# tightly integrated parallel job (its PE has control_slaves TRUE), into a directory of that name
+# with the file .common. When qalter -pe or a change of the PE moves a job from one layout to the
+# other, the old file or directory is still there, the write fails and qalter is rejected.
+#
+# When the write of a modified job fails, sge_gdi_mod_job() has already moved the job into its new
+# category. The rollback leaves the job with the id of its old category, which may have been
+# removed, and the next qalter or qdel of the job aborts sge_qmaster.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range {"9.0.15 9.1.9" ""}
+
+set check_name           "issue_3427"
+set check_category       "BUG SPOOLING VERIFIED"
+set check_description(0) "qalter -pe of a pending job works with classic spooling, a failed qalter\
+                          does not abort sge_qmaster"
+
+set check_needs          "init_core_system"
+
+# sge_qmaster is started again when it aborted
+set check_root_access_needs "yes"
+
+set check_setup_function issue_3427_setup
+set check_cleanup_function issue_3427_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3427_qalter_pe_tight"
+lappend check_functions "issue_3427_qalter_pe_loose"
+lappend check_functions "issue_3427_pe_modified"
+lappend check_functions "issue_3427_write_failure"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief Creates a parallel environment with and one without control_slaves
+#
+# @return 0 on success, 99 without classic spooling or if a parallel environment cannot be added
+proc issue_3427_setup {} {
+   get_current_cluster_config_array ts_config
+   global issue_3427_tight_pe issue_3427_loose_pe
+
+   if {$ts_config(spooling_method) != "classic"} {
+      ts_log_config "the spool layout of jobs only exists with classic spooling"
+      return 99
+   }
+
+   set issue_3427_tight_pe "issue_3427_tight.pe"
+   set issue_3427_loose_pe "issue_3427_loose.pe"
+
+   set pe(slots) 10
+   set pe(control_slaves) "TRUE"
+   if {[add_pe $issue_3427_tight_pe pe] < 0} {
+      ts_log_config "cannot add the parallel environment $issue_3427_tight_pe"
+      return 99
+   }
+   set pe(control_slaves) "FALSE"
+   if {[add_pe $issue_3427_loose_pe pe] < 0} {
+      ts_log_config "cannot add the parallel environment $issue_3427_loose_pe"
+      return 99
+   }
+   assign_queues_with_pe_object "all.q" "" $issue_3427_tight_pe
+   assign_queues_with_pe_object "all.q" "" $issue_3427_loose_pe
+
+   return 0
+}
+
+## @brief Makes the spool directory writable again, starts sge_qmaster if a check function left it
+#         aborted, deletes the jobs and the parallel environments
+proc issue_3427_cleanup {} {
+   get_current_cluster_config_array ts_config
+   global issue_3427_tight_pe issue_3427_loose_pe issue_3427_readonly_dir
+
+   if {[info exists issue_3427_readonly_dir]} {
+      issue_3427_chmod 755 $issue_3427_readonly_dir
+   }
+   if {![is_qmaster_alive $ts_config(master_host) [get_qmaster_spool_dir]]} {
+      startup_qmaster
+   }
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+
+   foreach var {issue_3427_tight_pe issue_3427_loose_pe} {
+      if {[info exists $var]} {
+         set pe_name [set $var]
+         unassign_queues_with_pe_object $pe_name
+         del_pe $pe_name
+      }
+   }
+
+   unset -nocomplain issue_3427_tight_pe issue_3427_loose_pe issue_3427_readonly_dir
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief Checks that sge_qmaster is still running, starts it again if not
+#
+# @param context what was done before, for the error message
+# @return 1 if sge_qmaster is running, 0 if it had to be started again
+proc issue_3427_qmaster_survived {context} {
+   get_current_cluster_config_array ts_config
+
+   if {[is_qmaster_alive $ts_config(master_host) [get_qmaster_spool_dir]]} {
+      return 1
+   }
+
+   ts_log_severe "sge_qmaster is no longer running after $context"
+   startup_qmaster
+   return 0
+}
+
+## @brief Deletes a job, checks that sge_qmaster survives it and that the spool file is removed
+#
+# @param job_id  the job id
+# @param context what was done with the job, for the error message
+proc issue_3427_delete {job_id context} {
+   delete_job $job_id 0 0 0
+   if {![issue_3427_qmaster_survived "qdel $job_id after $context"]} {
+      return
+   }
+   wait_for_end_of_all_jobs
+   if {[issue_3427_spool_path_exists $job_id]} {
+      ts_log_severe "the spool file of job $job_id is still there after $context and qdel"
+   }
+}
+
+## @brief Submits a held job
+#
+# @param options additional qsub options
+# @return the job id, 0 or less on error (logged)
+proc issue_3427_submit {{options ""}} {
+   return [submit_job "-h $options -o /dev/null -j y -b y /bin/sleep 600"]
+}
+
+## @brief Runs qalter for a job
+#
+# @param options    the qalter options without the job id
+# @param job_id     the job id
+# @param must_work  1: raise an error if qalter fails, 0: raise an error if it works
+# @return 1 if qalter worked, 0 otherwise
+proc issue_3427_qalter {options job_id {must_work 1}} {
+   global prg_exit_state
+
+   set output [start_sge_bin "qalter" "$options $job_id"]
+   set worked [expr {$prg_exit_state == 0}]
+   if {$must_work && !$worked} {
+      ts_log_severe "qalter $options $job_id failed:\n$output"
+   } elseif {!$must_work && $worked} {
+      ts_log_severe "qalter $options $job_id worked although the job could not be spooled:\n$output"
+   } else {
+      ts_log_fine "qalter $options $job_id:\n$output"
+   }
+   return $worked
+}
+
+## @brief The parallel environment of a job as qstat -j shows it
+#
+# @param job_id the job id
+# @return the name of the parallel environment, "" for none
+proc issue_3427_job_pe {job_id} {
+   get_qstat_j_info $job_id info
+   set key "parallel_environment"
+   if {[info exists info($key)]} {
+      return [lindex [string trim $info($key)] 0]
+   }
+   return ""
+}
+
+## @brief Checks the parallel environment of a job
+#
+# @param job_id   the job id
+# @param expected the expected parallel environment, "" for none
+# @param context  when the check is done, for the error message
+proc issue_3427_check_pe {job_id expected context} {
+   set pe_name [issue_3427_job_pe $job_id]
+   if {$pe_name != $expected} {
+      ts_log_severe "job $job_id has the parallel environment \"$pe_name\" $context,\
+                     expected \"$expected\""
+   }
+}
+
+## @brief The classic spool directory which contains the spool file or directory of a job
+#
+# @param job_id the job id
+# @return the directory jobs/<d1>/<d2> in the qmaster spool directory
+proc issue_3427_job_spool_dir {job_id} {
+   set id [format "%010d" $job_id]
+   return "[get_qmaster_spool_dir]/jobs/[string range $id 0 1]/[string range $id 2 5]"
+}
+
+## @brief The spool file or directory of a job
+#
+# @param job_id the job id
+# @return the path of jobs/<d1>/<d2>/<d3> in the qmaster spool directory
+proc issue_3427_job_spool_path {job_id} {
+   set id [format "%010d" $job_id]
+   return "[issue_3427_job_spool_dir $job_id]/[string range $id 6 9]"
+}
+
+## @brief Changes the mode of a directory on the master host
+#
+# @param mode the mode for chmod
+# @param dir  the directory
+# @return 1 on success, 0 otherwise (logged)
+proc issue_3427_chmod {mode dir} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER prg_exit_state
+
+   set output [start_remote_prog $ts_config(master_host) $CHECK_USER "chmod" "$mode $dir"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "chmod $mode $dir failed:\n$output"
+      return 0
+   }
+   return 1
+}
+
+## @brief Checks whether the spool file or directory of a job exists on the master host
+#
+# @param job_id the job id
+# @return 1 if it exists, 0 otherwise
+proc issue_3427_spool_path_exists {job_id} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER prg_exit_state
+
+   set path [issue_3427_job_spool_path $job_id]
+   start_remote_prog $ts_config(master_host) $CHECK_USER "test" "-e $path"
+   return [expr {$prg_exit_state == 0}]
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief qalter -pe moves a job from the file to the directory layout
+#
+# The job is spooled into one file. qalter -pe with a parallel environment with control_slaves
+# needs the directory layout. After a restart of sge_qmaster the job still has the parallel
+# environment.
+proc issue_3427_qalter_pe_tight {} {
+   global issue_3427_tight_pe
+
+   set job_id [issue_3427_submit]
+   if {$job_id <= 0} {
+      return
+   }
+
+   if {[issue_3427_qalter "-pe $issue_3427_tight_pe 2" $job_id]} {
+      issue_3427_check_pe $job_id $issue_3427_tight_pe "after qalter -pe"
+   }
+   # changes the category of the job
+   issue_3427_qalter "-l h_rt=100" $job_id
+   if {![issue_3427_qmaster_survived "qalter -pe $issue_3427_tight_pe 2 $job_id and qalter -l"]} {
+      return
+   }
+
+   shutdown_and_restart_qmaster
+   issue_3427_check_pe $job_id $issue_3427_tight_pe "after the restart of sge_qmaster"
+
+   issue_3427_delete $job_id "qalter -pe $issue_3427_tight_pe"
+}
+
+## @brief qalter -pe moves a job from the directory to the file layout
+proc issue_3427_qalter_pe_loose {} {
+   global issue_3427_tight_pe issue_3427_loose_pe
+
+   set job_id [issue_3427_submit "-pe $issue_3427_tight_pe 2"]
+   if {$job_id <= 0} {
+      return
+   }
+
+   if {[issue_3427_qalter "-pe $issue_3427_loose_pe 2" $job_id]} {
+      issue_3427_check_pe $job_id $issue_3427_loose_pe "after qalter -pe"
+   }
+   issue_3427_qalter "-l h_rt=100" $job_id
+   if {[issue_3427_qmaster_survived "qalter -pe $issue_3427_loose_pe 2 $job_id and qalter -l"]} {
+      issue_3427_delete $job_id "qalter -pe $issue_3427_loose_pe"
+   }
+}
+
+## @brief control_slaves of the parallel environment of a pending job is switched on
+#
+# The job was spooled into one file, its next write needs the directory layout.
+proc issue_3427_pe_modified {} {
+   global issue_3427_loose_pe
+
+   set job_id [issue_3427_submit "-pe $issue_3427_loose_pe 2"]
+   if {$job_id <= 0} {
+      return
+   }
+
+   set pe(control_slaves) "TRUE"
+   mod_pe $issue_3427_loose_pe pe
+   issue_3427_qalter "-l h_rt=100" $job_id
+   if {[issue_3427_qmaster_survived "qalter -l $job_id after control_slaves was switched on"]} {
+      issue_3427_delete $job_id "switching on control_slaves of its PE"
+   }
+
+   set pe(control_slaves) "FALSE"
+   mod_pe $issue_3427_loose_pe pe
+}
+
+## @brief A qalter that changes the category of a job and cannot be spooled is rolled back
+#
+# The spool directory of the job is made read-only, so qalter -l must fail. The next qalter of
+# the job must not abort sge_qmaster and must work.
+proc issue_3427_write_failure {} {
+   global issue_3427_readonly_dir
+
+   set job_id [issue_3427_submit]
+   if {$job_id <= 0} {
+      return
+   }
+
+   set dir [issue_3427_job_spool_dir $job_id]
+   if {![issue_3427_chmod 555 $dir]} {
+      return
+   }
+   set issue_3427_readonly_dir $dir
+   issue_3427_qalter "-l h_rt=100" $job_id 0
+   issue_3427_chmod 755 $dir
+   unset issue_3427_readonly_dir
+
+   issue_3427_qalter "-l h_rt=200" $job_id
+   if {[issue_3427_qmaster_survived "qalter -l h_rt=200 $job_id after a failed qalter"]} {
+      issue_3427_delete $job_id "a qalter that failed to spool"
+   }
+}

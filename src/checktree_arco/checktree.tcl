@@ -1649,16 +1649,19 @@ proc mysql_init_arco_db {} {
 #                   supported since 9.1.9. "" keeps an existing dbwriter.conf in the
 #                   interactive installation. Any other value sets up the database
 #                   connection again with these parameters, "none" without parameters.
+# @param db_protocol Oracle only: the protocol of the connection, tcp or tcps (since 9.1.9),
+#                    "" for tcp
+# @param db_port    the port of the database, "" for the port of the database configuration
 # @return 0 on success, != 0 on error
 #
-proc arco_dbwriter_install {{url_params ""}} {
+proc arco_dbwriter_install {{url_params ""} {db_protocol ""} {db_port ""}} {
    global CHECK_TESTSUITE_INSTALL_MODE
 
    # If we are doing automatic installation, use it if available (since 9.1.3)
    if {$CHECK_TESTSUITE_INSTALL_MODE == "automatic" && [is_version_in_range "9.1.3"]} {
-      return [arco_dbwriter_install_auto $url_params]
+      return [arco_dbwriter_install_auto $url_params $db_protocol $db_port]
    }
-   return [arco_dbwriter_install_manual $url_params]
+   return [arco_dbwriter_install_manual $url_params $db_protocol $db_port]
 }
 
 # Steps shared by manual and automatic dbwriter installation: stop any
@@ -1697,7 +1700,7 @@ proc arco_dbwriter_install_prepare {} {
    return 0
 }
 
-proc arco_dbwriter_install_manual {{url_params ""}} {
+proc arco_dbwriter_install_manual {{url_params ""} {db_protocol ""} {db_port ""}} {
    global CHECK_USER CHECK_DEBUG_LEVEL CHECK_INSTALL_RC
    global ts_config arco_config ts_host_config
 
@@ -1821,7 +1824,11 @@ proc arco_dbwriter_install_manual {{url_params ""}} {
              continue
           }
           -i $sp_id "*nter the port of your * >> " {
-             send_to_spawn_id $sp_id [get_database_port]
+             if {$db_port == ""} {
+                send_to_spawn_id $sp_id [get_database_port]
+             } else {
+                send_to_spawn_id $sp_id $db_port
+             }
              continue
           }
           -i $sp_id "*nter the name of your * database * >> " {
@@ -1837,7 +1844,11 @@ proc arco_dbwriter_install_manual {{url_params ""}} {
              continue
           }
           -i $sp_id "*nter the protocol of the Oracle connection, tcp or tcps * >> " {
-             send_to_spawn_id $sp_id "tcp"
+             if {$db_protocol == ""} {
+                send_to_spawn_id $sp_id "tcp"
+             } else {
+                send_to_spawn_id $sp_id $db_protocol
+             }
              continue
           }
           -i $sp_id "*nter the name of the database user * >> " {
@@ -1933,12 +1944,14 @@ proc arco_dbwriter_install_manual {{url_params ""}} {
              incr error_count 1
              break
           }
-          -i $sp_id "Error:" {
+          -i $sp_id "Error:*\n" {
              ts_log_severe "install_dbwriter - $expect_out(0,string)"
+             incr error_count 1
              break
           }
           -i $sp_id "ommand failed*\n" {
              ts_log_severe "install_dbwriter - $expect_out(0,string)"
+             incr error_count 1
              break
           }
           -i $sp_id "_exit_status_:(*)" {
@@ -1965,8 +1978,11 @@ proc arco_dbwriter_install_manual {{url_params ""}} {
 # the format expected by write_remote_file (index 0 = line count, indices
 # 1..N = lines). Values mirror the choices made by the manual install in
 # arco_dbwriter_install_manual. url_params are the additional JDBC URL parameters
-# (DB_URL_PARAMS, since 9.1.9), "" or "none" for none.
-proc arco_dbwriter_build_autoinst_config {array_name {url_params ""}} {
+# (DB_URL_PARAMS, since 9.1.9), "" or "none" for none. db_protocol is the protocol of an
+# Oracle connection (DB_PROTOCOL, since 9.1.9), "" for the default tcp. db_port is the port
+# of the database, "" for the port of the database configuration.
+proc arco_dbwriter_build_autoinst_config {array_name {url_params ""} {db_protocol ""}
+                                          {db_port ""}} {
    upvar $array_name data
    global CHECK_INSTALL_RC
    global ts_config arco_config
@@ -2005,7 +2021,13 @@ proc arco_dbwriter_build_autoinst_config {array_name {url_params ""}} {
    lappend lines "JAVA_HOME=\"$java_home\""
    lappend lines "DB_TYPE=\"$db_type\""
    lappend lines "DB_HOST=\"[get_database_host]\""
-   lappend lines "DB_PORT=\"[get_database_port]\""
+   if {$db_port == ""} {
+      set db_port [get_database_port]
+   }
+   lappend lines "DB_PORT=\"$db_port\""
+   if {$db_protocol != ""} {
+      lappend lines "DB_PROTOCOL=\"$db_protocol\""
+   }
    lappend lines "DB_NAME=\"[get_database_name]\""
    if {$url_params != "" && $url_params != "none"} {
       lappend lines "DB_URL_PARAMS=\"$url_params\""
@@ -2038,7 +2060,7 @@ proc arco_dbwriter_build_autoinst_config {array_name {url_params ""}} {
    return 0
 }
 
-proc arco_dbwriter_install_auto {{url_params ""}} {
+proc arco_dbwriter_install_auto {{url_params ""} {db_protocol ""} {db_port ""}} {
    global CHECK_USER
    global ts_config arco_config
 
@@ -2049,7 +2071,8 @@ proc arco_dbwriter_install_auto {{url_params ""}} {
 
    set conf_file "$ts_config(product_root)/dbwriter/autoinst_dbwriter_$ts_config(cell).conf"
 
-   if {[arco_dbwriter_build_autoinst_config conf_array $url_params] != 0} {
+   if {[arco_dbwriter_build_autoinst_config conf_array $url_params $db_protocol \
+        $db_port] != 0} {
       return -1
    }
 

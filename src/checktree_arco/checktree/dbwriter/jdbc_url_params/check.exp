@@ -28,6 +28,12 @@
 #   of the JDBC driver
 # - the installer output and dbwriter.log show the value of a parameter whose name contains
 #   "password" masked (PostgreSQL, MySQL: the drivers ignore the unknown parameter)
+# - Oracle: the dbwriter connects with the protocol tcps to the TLS port 2484 and verifies
+#   the server certificate with the auto-login wallet /etc/ocs/dbwriter/wallet on the dbwriter
+#   host; without the wallet the connection test fails. The step needs a TCPS listener on port
+#   2484 and the wallet, it is skipped without the wallet. The Oracle PKI jars (oraclepki.jar,
+#   and osdt_core.jar and osdt_cert.jar for drivers older than 23) that are next to the JDBC
+#   driver are copied to the dbwriter lib directory.
 # The cleanup installs the dbwriter without parameters again.
 
 # define global variable in this namespace
@@ -44,7 +50,7 @@ set check_version_range     "9.1.9"
 
 # define test's name and run level descriptions
 set check_name            "arco_dbwriter_jdbc_url_params"
-set check_category        "DBWRITER INSTALL VERIFIED"
+set check_category        "DBWRITER VERIFIED"
 set check_description(0)  "install the dbwriter with additional JDBC URL parameters"
 
 # define test's dependencies
@@ -59,6 +65,7 @@ set check_functions {}
 lappend check_functions "arco_jdbc_url_params_install"
 lappend check_functions "arco_jdbc_url_params_reuse"
 lappend check_functions "arco_jdbc_url_params_wrong"
+lappend check_functions "arco_jdbc_url_params_tcps"
 
 # -------- local test procedures: initialization------------------------------
 
@@ -68,6 +75,10 @@ proc arco_jdbc_url_params_setup {} {
    # The application name is the parameter the PostgreSQL and MySQL checks look for. It
    # comes after '&', so it only arrives if the separator survives the installation.
    set arco_jdbc_url_params(app_name) "ts_jdbc_url_params"
+   # Oracle TCPS: the usual TCPS port and the wallet location of the installation guide
+   set arco_jdbc_url_params(tcps_port) 2484
+   set arco_jdbc_url_params(wallet) "/etc/ocs/dbwriter/wallet"
+   set arco_jdbc_url_params(copied_pki_jars) {}
    # The installer and the dbwriter must not show the value of a password parameter. The
    # PostgreSQL and MySQL drivers ignore a parameter they do not know.
    set arco_jdbc_url_params(pw_param) "ts_password"
@@ -104,11 +115,14 @@ proc arco_jdbc_url_params_setup {} {
 }
 
 proc arco_jdbc_url_params_cleanup {} {
-   global arco_jdbc_url_params
+   global arco_jdbc_url_params arco_config CHECK_USER
 
    # install the dbwriter without parameters, as the other checks expect it
    if {[arco_dbwriter_install "none"] != 0} {
       ts_log_severe "reinstalling the dbwriter without JDBC URL parameters failed"
+   }
+   foreach jar $arco_jdbc_url_params(copied_pki_jars) {
+      delete_remote_file $arco_config(dbwriter_host) $CHECK_USER $jar
    }
    unset -nocomplain arco_jdbc_url_params
 }
@@ -246,6 +260,48 @@ proc arco_jdbc_url_params_verify {params} {
    return [arco_jdbc_url_params_check_masked $line "the dbwriter log"]
 }
 
+## @brief run an automatic installation that must fail in the connection test
+#
+# @param params      the additional JDBC URL parameters
+# @param output_var  name of the variable that receives the output of the installer
+# @param db_protocol Oracle only: tcp or tcps, "" for tcp
+# @param db_port     the port of the database, "" for the configured one
+# @return 0 if the installation failed in the connection test, -1 otherwise
+#
+proc arco_jdbc_url_params_install_failing {params output_var {db_protocol ""} {db_port ""}} {
+   get_current_cluster_config_array ts_config
+   global arco_config CHECK_USER
+   upvar $output_var output
+
+   set output ""
+   if {[arco_dbwriter_install_prepare] != 0} {
+      return -1
+   }
+   set conf_file "$ts_config(product_root)/dbwriter/autoinst_dbwriter_wrong_$ts_config(cell).conf"
+   if {[arco_dbwriter_build_autoinst_config conf_array $params $db_protocol $db_port] != 0} {
+      return -1
+   }
+   if {[write_remote_file $arco_config(dbwriter_host) $CHECK_USER $conf_file conf_array \
+        "644"] != 0} {
+      ts_log_severe "could not write $conf_file on $arco_config(dbwriter_host)"
+      return -1
+   }
+   set output [start_remote_prog $arco_config(dbwriter_host) "root" "./inst_dbwriter" \
+               "-auto $conf_file" exit_val 600 0 "$ts_config(product_root)/dbwriter"]
+   delete_remote_file $arco_config(dbwriter_host) $CHECK_USER $conf_file
+
+   if {$exit_val == 0} {
+      ts_log_severe "the dbwriter installation with \"$params\" succeeded:\n$output"
+      return -1
+   }
+   if {[string first "Database connection test failed" $output] < 0} {
+      ts_log_severe "the dbwriter installation with \"$params\" did not fail in the\
+                     connection test:\n$output"
+      return -1
+   }
+   return 0
+}
+
 # -------- test functions ----------------------------------------------------
 
 ## @brief install the dbwriter with additional JDBC URL parameters
@@ -282,38 +338,14 @@ proc arco_jdbc_url_params_reuse {} {
 # Runs the automatic installation, which ends at a failed connection test.
 #
 proc arco_jdbc_url_params_wrong {} {
-   get_current_cluster_config_array ts_config
-   global arco_jdbc_url_params arco_config CHECK_USER
+   global arco_jdbc_url_params
 
    if {$arco_jdbc_url_params(bad) == ""} {
       ts_log_fine "no known wrong parameter for [get_database_type], skipped"
       return
    }
 
-   if {[arco_dbwriter_install_prepare] != 0} {
-      return
-   }
-   set conf_file "$ts_config(product_root)/dbwriter/autoinst_dbwriter_wrong_$ts_config(cell).conf"
-   if {[arco_dbwriter_build_autoinst_config conf_array $arco_jdbc_url_params(bad)] != 0} {
-      return
-   }
-   if {[write_remote_file $arco_config(dbwriter_host) $CHECK_USER $conf_file conf_array \
-        "644"] != 0} {
-      ts_log_severe "could not write $conf_file on $arco_config(dbwriter_host)"
-      return
-   }
-   set output [start_remote_prog $arco_config(dbwriter_host) "root" "./inst_dbwriter" \
-               "-auto $conf_file" exit_val 600 0 "$ts_config(product_root)/dbwriter"]
-   delete_remote_file $arco_config(dbwriter_host) $CHECK_USER $conf_file
-
-   if {$exit_val == 0} {
-      ts_log_severe "the dbwriter installation with \"$arco_jdbc_url_params(bad)\" succeeded:\
-                     \n$output"
-      return
-   }
-   if {[string first "Database connection test failed" $output] < 0} {
-      ts_log_severe "the dbwriter installation with \"$arco_jdbc_url_params(bad)\" did not\
-                     fail in the connection test:\n$output"
+   if {[arco_jdbc_url_params_install_failing $arco_jdbc_url_params(bad) output] != 0} {
       return
    }
    if {[string first $arco_jdbc_url_params(bad_message) $output] < 0} {
@@ -323,4 +355,95 @@ proc arco_jdbc_url_params_wrong {} {
    }
    ts_log_fine "the connection test failed as expected with \"$arco_jdbc_url_params(bad)\""
    arco_jdbc_url_params_check_masked $output "the installer output"
+}
+
+## @brief Oracle: connect with the protocol tcps and verify the server certificate
+#
+# Installs the dbwriter with tcps, the TCPS port and the wallet, and checks dbwriter.conf and
+# the running dbwriter. The TCPS port accepts TLS connections only. Then an installation
+# without the wallet must fail in the connection test, as the server certificate cannot be
+# verified.
+#
+proc arco_jdbc_url_params_tcps {} {
+   get_current_cluster_config_array ts_config
+   global arco_jdbc_url_params arco_config CHECK_USER DBWRITER_LOG_FNAME
+
+   if {[get_database_type] != "oracle"} {
+      ts_log_fine "tcps is an Oracle protocol, skipped for [get_database_type]"
+      return
+   }
+   set wallet $arco_jdbc_url_params(wallet)
+   set port $arco_jdbc_url_params(tcps_port)
+   start_remote_prog $arco_config(dbwriter_host) $CHECK_USER "test" "-r $wallet/cwallet.sso"
+   if {$prg_exit_state != 0} {
+      ts_log_config "no auto-login wallet $wallet/cwallet.sso readable by $CHECK_USER on host\
+                     $arco_config(dbwriter_host), the Oracle TCPS connection is not tested"
+      return
+   }
+
+   # reading the wallet needs the Oracle PKI jars, drivers older than 23 also the osdt jars
+   set driver_dir [file dirname [get_jdbc_driver_path]]
+   foreach name {oraclepki.jar osdt_core.jar osdt_cert.jar} {
+      set pki_jar "$driver_dir/$name"
+      set lib_jar "$ts_config(product_root)/dbwriter/lib/$name"
+      if {[file isfile $pki_jar] && ![file isfile $lib_jar]} {
+         start_remote_prog $arco_config(dbwriter_host) $CHECK_USER "cp" "$pki_jar $lib_jar"
+         if {$prg_exit_state != 0} {
+            ts_log_severe "copying $pki_jar to $lib_jar failed"
+            return
+         }
+         lappend arco_jdbc_url_params(copied_pki_jars) $lib_jar
+         # the installer runs as root, which may read only world-readable files on NFS
+         start_remote_prog $arco_config(dbwriter_host) $CHECK_USER "chmod" "644 $lib_jar"
+         if {$prg_exit_state != 0} {
+            ts_log_severe "chmod 644 $lib_jar failed"
+            return
+         }
+      }
+   }
+
+   set params "wallet_location=$wallet&ssl_server_dn_match=true"
+   if {[arco_dbwriter_install $params "tcps" $port] != 0} {
+      ts_log_severe "the dbwriter installation with tcps, port $port and \"$params\" failed"
+      return
+   }
+   set url [arco_jdbc_url_params_get_conf_url]
+   set expected_prefix "jdbc:oracle:thin:@tcps://[get_database_host]:$port/"
+   if {[string first $expected_prefix $url] != 0} {
+      ts_log_severe "DBWRITER_URL in dbwriter.conf is \"$url\", expected it to start with\
+                     \"$expected_prefix\""
+      return
+   }
+   if {[arco_jdbc_url_params_verify $params] != 0} {
+      return
+   }
+
+   # The dbwriter logs the model version after its connection test passed. The last
+   # connection line must be the tcps one, followed by the model version.
+   set connected 0
+   for {set i 0} {$i < 12} {incr i} {
+      set output [start_remote_prog $arco_config(dbwriter_host) $CHECK_USER "grep" \
+                  "-e Connection.to.db -e Found.database.model.version $DBWRITER_LOG_FNAME"]
+      set lines [lrange [split [string trim $output] "\n"] end-1 end]
+      if {[string first "@tcps://" [lindex $lines 0]] >= 0 &&
+          [string first "Found database model version" [lindex $lines 1]] >= 0} {
+         set connected 1
+         break
+      }
+      ts_log_progress
+      sleep_for_seconds 5
+   }
+   if {!$connected} {
+      ts_log_severe "the dbwriter did not connect with tcps, last lines of\
+                     $DBWRITER_LOG_FNAME:\n[join $lines "\n"]"
+      return
+   }
+   ts_log_fine "the dbwriter connects with tcps"
+
+   # without the wallet the driver cannot verify the server certificate
+   if {[arco_jdbc_url_params_install_failing "ssl_server_dn_match=true" output "tcps" \
+        $port] != 0} {
+      return
+   }
+   ts_log_fine "the connection test without the wallet failed as expected"
 }
