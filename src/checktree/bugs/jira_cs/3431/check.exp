@@ -1,0 +1,205 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3431: qalter -ar accepts an advance reservation which does not exist.
+#
+# qsub -ar checks that the advance reservation exists, is not deleted or ended, and that the
+# h_rt limit of the job fits into it. qalter -ar set the reservation of a job without these
+# checks. A job with a reservation that does not exist stays pending for good, the scheduler
+# logs a critical error for it in every scheduling run, and sge_qmaster deletes the job when it
+# starts again.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range {"9.0.15 9.1.9" ""}
+
+set check_name           "issue_3431"
+set check_category       "BUG AR VERIFIED"
+set check_description(0) "qalter -ar checks the advance reservation like qsub -ar"
+
+set check_needs          "init_core_system"
+set check_root_access_needs "no"
+
+set check_cleanup_function issue_3431_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3431_unknown_ar"
+lappend check_functions "issue_3431_h_rt_too_long"
+lappend check_functions "issue_3431_h_rt_changed"
+lappend check_functions "issue_3431_existing_ar"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief Deletes the jobs and the advance reservations
+proc issue_3431_cleanup {} {
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   delete_all_ars
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief Submits a held job
+#
+# @param options additional qsub options
+# @return the job id, 0 or less on error (logged)
+proc issue_3431_submit {{options ""}} {
+   return [submit_job "-h $options -o /dev/null -j y -b y /bin/sleep 60"]
+}
+
+## @brief The advance reservation of a job as qstat -j shows it
+#
+# @param job_id the job id
+# @return the advance reservation id, 0 for none
+proc issue_3431_job_ar {job_id} {
+   if {![get_qstat_j_info $job_id info]} {
+      ts_log_severe "qstat -j $job_id failed:\n$info(output)"
+      return 0
+   }
+   if {[info exists info(ar_id)]} {
+      return [string trim $info(ar_id)]
+   }
+   return 0
+}
+
+## @brief qalter -ar must be rejected, the job keeps its advance reservation
+#
+# @param job_id  the job id
+# @param ar_id   the advance reservation id for qalter -ar
+# @param reason  why qalter must be rejected, for the error message
+# @param message the message qalter must print (string match pattern), "" for any
+proc issue_3431_qalter_rejected {job_id ar_id reason {message ""}} {
+   global prg_exit_state
+
+   set before [issue_3431_job_ar $job_id]
+   set output [start_sge_bin "qalter" "-ar $ar_id $job_id"]
+   set changed "*[translate_macro MSG_JOB_JOBARSET_SSUU * * $job_id $ar_id]*"
+   if {$prg_exit_state == 0} {
+      ts_log_severe "qalter -ar $ar_id $job_id was accepted although $reason:\n$output"
+   } elseif {[string match $changed $output]} {
+      ts_log_severe "qalter -ar $ar_id $job_id was rejected, but reports the change:\n$output"
+   } elseif {$message != "" && ![string match $message $output]} {
+      ts_log_severe "qalter -ar $ar_id $job_id was rejected with the wrong message:\n$output\n\
+                     expected: $message"
+   } else {
+      ts_log_fine "qalter -ar $ar_id $job_id was rejected:\n$output"
+   }
+   set after [issue_3431_job_ar $job_id]
+   if {$after != $before} {
+      ts_log_severe "job $job_id has the advance reservation $after after the rejected qalter -ar\
+                     $ar_id, expected $before"
+   }
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief qalter -ar with the id of an advance reservation which does not exist is rejected
+proc issue_3431_unknown_ar {} {
+   set job_id [issue_3431_submit]
+   if {$job_id <= 0} {
+      return
+   }
+
+   foreach ar_id {99999 4294967295} {
+      set message "*[translate_macro MSG_JOB_NOAREXISTS_U $ar_id]*"
+      issue_3431_qalter_rejected $job_id $ar_id "the advance reservation does not exist" $message
+   }
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+}
+
+## @brief qalter -ar is rejected when the h_rt limit of the job does not fit into the reservation
+proc issue_3431_h_rt_too_long {} {
+   set ar_id [submit_ar "-d 600"]
+   if {$ar_id <= 0} {
+      return
+   }
+   set job_id [issue_3431_submit "-l h_rt=3600"]
+   if {$job_id > 0} {
+      set message "*[translate_macro MSG_JOB_HRTLIMITTOOLONG_U $ar_id]*"
+      issue_3431_qalter_rejected $job_id $ar_id "the h_rt limit is longer than the reservation" \
+                                 $message
+   }
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   delete_all_ars
+}
+
+## @brief qalter -l of a job in an advance reservation is rejected when h_rt no longer fits into it
+proc issue_3431_h_rt_changed {} {
+   global prg_exit_state
+
+   set ar_id [submit_ar "-d 600"]
+   if {$ar_id <= 0} {
+      return
+   }
+   set job_id [issue_3431_submit "-ar $ar_id -l h_rt=60"]
+   if {$job_id > 0} {
+      set output [start_sge_bin "qalter" "-l h_rt=3600 $job_id"]
+      if {$prg_exit_state == 0} {
+         ts_log_severe "qalter -l h_rt=3600 $job_id was accepted although the job is in the\
+                        advance reservation $ar_id of 600 seconds:\n$output"
+      } else {
+         ts_log_fine "qalter -l h_rt=3600 $job_id was rejected:\n$output"
+      }
+   }
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   delete_all_ars
+}
+
+## @brief qalter -ar with an existing advance reservation the job fits into works
+proc issue_3431_existing_ar {} {
+   global prg_exit_state
+
+   set ar_id [submit_ar "-d 600"]
+   if {$ar_id <= 0} {
+      return
+   }
+   set job_id [issue_3431_submit "-l h_rt=60"]
+   if {$job_id > 0} {
+      set output [start_sge_bin "qalter" "-ar $ar_id $job_id"]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "qalter -ar $ar_id $job_id failed:\n$output"
+      } elseif {[issue_3431_job_ar $job_id] != $ar_id} {
+         ts_log_severe "job $job_id does not have the advance reservation $ar_id after qalter -ar"
+      }
+   }
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   delete_all_ars
+}
