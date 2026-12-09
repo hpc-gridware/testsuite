@@ -3917,8 +3917,12 @@ proc ts_no_timeout_scaling {body} {
 # Opens a poll context in the report record stream (CS-2936). See also
 # wait_for_unknown_load.
 #
+# On a timeout with raise_error, diagnostics of the daemons that did not come
+# up are saved before the error is reported (CS-3440): of the execds of the
+# queues still failing, or of the qmaster if qstat itself failed.
+#
 # @param seconds timeout in seconds
-# @param raise_error if 1, report errors
+# @param raise_error if 1, report errors (and capture diagnostics on a timeout)
 # @param test_for_unknown_state if 1, wait for no queue in state u,
 #        otherwise for every load value below 99
 # @return 0 when all queues report load, -1 on timeout
@@ -3940,7 +3944,9 @@ proc wait_for_load_from_all_queues {{seconds 60} {raise_error 1} {test_for_unkno
       after 1000
       ts_log_progress
       set result [start_sge_bin "qstat" "-f"]
-      if {$prg_exit_state == 0} {
+      set qstat_ok [expr {$prg_exit_state == 0}]
+      set failed_queues {}
+      if {$qstat_ok} {
          # split each line as listelement
          set help [split $result "\n"]
 
@@ -3979,16 +3985,18 @@ proc wait_for_load_from_all_queues {{seconds 60} {raise_error 1} {test_for_unkno
          # or that the load is not available or bigger 99
          if {$test_for_unknown_state == 1} {
             set failed 0
-            foreach elem $state {
+            foreach elem $state qname $qnames {
                if {[string first "u" $elem] != -1} {
                   incr failed 1
+                  lappend failed_queues $qname
                }
             }
          } else {
             set failed 0
-            foreach elem $load {
+            foreach elem $load qname $qnames {
                if {$elem == "-NA-" || $elem >= 99} {
                   incr failed 1
+                  lappend failed_queues $qname
                }
             }
          }
@@ -4003,10 +4011,52 @@ proc wait_for_load_from_all_queues {{seconds 60} {raise_error 1} {test_for_unkno
 
       set runtime [expr [clock seconds] - $time]
       if {$runtime >= $seconds} {
-          ts_log_severe "timeout waiting for load values < 99. last qstat output was: $result" $raise_error
+          set diag ""
+          if {$raise_error} {
+             set diag [wait_for_load_capture_daemons $qstat_ok $failed_queues]
+          }
+          ts_log_severe "timeout waiting for load values < 99. last qstat output was: $result$diag" $raise_error
           return -1
       }
    }
+}
+
+## @brief Capture diagnostics after wait_for_load_from_all_queues timed out
+#
+# If qstat itself failed, the qmaster is the daemon that is not there;
+# otherwise the execds of the queues that still had no load are. At most four
+# execds are captured, one capture per host (CS-3440).
+#
+# @param qstat_ok 1 if the last qstat -f succeeded
+# @param failed_queues the queue instances (queue@host) still failing
+# @return text naming the saved files, for the error message, "" if none
+proc wait_for_load_capture_daemons {qstat_ok failed_queues} {
+   get_current_cluster_config_array ts_config
+
+   if {!$qstat_ok} {
+      return [ts_daemon_capture_text [ts_capture_daemon_start_timeout "sge_qmaster" $ts_config(master_host) \
+                                         "qstat -f failed until wait_for_load_from_all_queues timed out"]]
+   }
+
+   set hosts {}
+   foreach qname $failed_queues {
+      set qhost [lindex [split $qname "@"] 1]
+      foreach node $ts_config(execd_nodes) {
+         if {$qhost eq $node || [string match "$node.*" $qhost]} {
+            if {[lsearch -exact $hosts $node] < 0} {
+               lappend hosts $node
+            }
+            break
+         }
+      }
+   }
+
+   set text ""
+   foreach node [lrange $hosts 0 3] {
+      append text [ts_daemon_capture_text [ts_capture_daemon_start_timeout "sge_execd" $node \
+                                              "no load from $node until wait_for_load_from_all_queues timed out"]]
+   }
+   return $text
 }
 
 ## @brief Wait until a job reports online usage
@@ -7655,6 +7705,109 @@ proc wait_for_jobend {jobid jobname seconds {runcheck 1} {wait_for_end 0} {raise
 }
 
 
+## @brief Save diagnostics of a daemon that did not come up in time
+#
+# Called where a wait for a daemon to come up gives up, before anything cleans
+# up or restarts (CS-3440). Runs scripts/ocs_daemon_start_diagnostics.sh on the
+# daemon's host - as root where the testsuite has root access, because the
+# daemons are not dumpable - which collects a stack dump of all threads (gdb,
+# else eu-stack), the kernel stacks, ps with state, wait channel and CPU time,
+# the socket state of the daemon's port and the tail of its messages file.
+#
+# The output is written to
+# <CHECK_MAIN_RESULTS_DIR>/daemon_start_timeouts/<daemon>_<host>_<timestamp>_start_timeout.txt;
+# the results directory survives rebuilds and reinstalls, and nothing removes
+# the file at the next testsuite start.
+#
+# The capture never hangs a run: the script limits every command it runs, the
+# remote call itself has a timeout, a missing tool only produces a log line,
+# and a capture that is already running is not started a second time.
+#
+# @param daemon the daemon binary name: sge_qmaster or sge_execd
+# @param host the host the daemon was started on
+# @param reason a short text naming the wait that gave up, written to the file
+# @return the path of the written file, "" if nothing could be saved
+proc ts_capture_daemon_start_timeout {daemon host {reason ""}} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER CHECK_MAIN_RESULTS_DIR ts_daemon_capture_active
+
+   # one capture at a time - the capture's own remote calls must not trigger another one
+   if {[info exists ts_daemon_capture_active] && $ts_daemon_capture_active} {
+      ts_log_fine "daemon start capture already running, not capturing $daemon on $host"
+      return ""
+   }
+   set ts_daemon_capture_active 1
+
+   set file_name ""
+   set code [catch {
+      switch -exact -- $daemon {
+         "sge_qmaster" {
+            set spool_dir [get_qmaster_spool_dir]
+            set pid_file "$spool_dir/qmaster.pid"
+            set port $ts_config(commd_port)
+         }
+         "sge_execd" {
+            set spool_dir [get_spool_dir $host "execd"]
+            set pid_file "$spool_dir/execd.pid"
+            set port [expr {$ts_config(commd_port) + 1}]
+         }
+         default {
+            error "unsupported daemon \"$daemon\""
+         }
+      }
+      set messages_file "$spool_dir/messages"
+
+      set user $CHECK_USER
+      if {[have_root_passwd] == 0} {
+         set user "root"
+      }
+
+      ts_log_fine "capturing diagnostics of $daemon on host $host as user $user ($reason)"
+      set script "$ts_config(testsuite_root_dir)/scripts/ocs_daemon_start_diagnostics.sh"
+      set output [start_remote_prog $host $user $script \
+                     "$daemon $pid_file $messages_file $port $ts_config(product_root)" \
+                     prg_exit_state 180 0 "" "" 1 0 0 0]
+      set exit_state $prg_exit_state
+
+      foreach line [split $output "\n"] {
+         if {[string match "TOOL_MISSING: *" $line]} {
+            ts_log_fine "$daemon diagnostics on $host: [string trim [string range $line 14 end]] is not installed"
+         }
+      }
+
+      set dir "$CHECK_MAIN_RESULTS_DIR/daemon_start_timeouts"
+      file mkdir $dir
+      set timestamp [clock format [clock seconds] -format "%Y%m%d-%H%M%S"]
+      set file_name "$dir/${daemon}_${host}_${timestamp}_start_timeout.txt"
+      set fd [open $file_name "w"]
+      puts $fd "reason:        $reason"
+      puts $fd "cluster port:  $ts_config(commd_port)"
+      puts $fd "capture user:  $user"
+      puts $fd "capture exit:  $exit_state"
+      puts $fd $output
+      close $fd
+   } result]
+   set ts_daemon_capture_active 0
+
+   if {$code != 0} {
+      ts_log_fine "capturing diagnostics of $daemon on host $host failed: $result"
+      return ""
+   }
+   ts_log_fine "diagnostics of $daemon on host $host saved in $file_name"
+   return $file_name
+}
+
+## @brief Text naming a diagnostics file, for an error message
+#
+# @param file_name the path returned by ts_capture_daemon_start_timeout
+# @return "\ndiagnostics saved in <file_name>", or "" for an empty path
+proc ts_daemon_capture_text {file_name} {
+   if {$file_name eq ""} {
+      return ""
+   }
+   return "\ndiagnostics saved in $file_name"
+}
+
 ## @brief Start the qmaster, and the scheduler with it
 #
 # Starts the qmaster on the configured master host (or on_host), through
@@ -7783,7 +7936,9 @@ proc startup_qmaster {{and_scheduler 1} {env_list ""} {on_host ""} {start_debug_
    }
 
    if {$prg_exit_state != 0} {
-      ts_log_severe "Qmaster did not start exit_code=$prg_exit_state output=$output"
+      # sgemaster (systemd) reports "didn't start!" when its own wait for the qmaster gave up
+      set diag [ts_capture_daemon_start_timeout "sge_qmaster" $start_host "qmaster start command failed, exit code $prg_exit_state"]
+      ts_log_severe "Qmaster did not start exit_code=$prg_exit_state output=$output[ts_daemon_capture_text $diag]"
       return
    } else {
       ts_log_fine $output
@@ -7805,7 +7960,8 @@ proc startup_qmaster {{and_scheduler 1} {env_list ""} {on_host ""} {start_debug_
       after 1000
    }
    if {$is_reachable == 0} {
-      ts_log_severe "qmaster is not reachable timeout!"
+      set diag [ts_capture_daemon_start_timeout "sge_qmaster" $start_host "qmaster not reachable by qstat within 60 seconds"]
+      ts_log_severe "qmaster is not reachable timeout![ts_daemon_capture_text $diag]"
       return -1
    }
 
