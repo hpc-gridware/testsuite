@@ -1,0 +1,246 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_need_running_system
+global check_version_range
+
+# the schema was rewritten in 9.1.9
+set check_version_range "9.1.9"
+
+# define test's name and run level descriptions
+set check_name            "qhost_xml"
+set check_category        "QHOST VERIFIED"
+set check_description(0)  "validate the output of qhost -xml against qhost.xsd"
+set check_root_access_needs "no"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function qhost_xml_setup
+set check_cleanup_function qhost_xml_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "qhost_xml_check_validation"
+lappend check_functions "qhost_xml_listings"
+lappend check_functions "qhost_xml_queue_state"
+
+# -------- local test procedures: initialization------------------------------
+
+proc qhost_xml_setup {} {
+   global qhost_xml_pe
+
+   if {![ts_xml_xmllint_available]} {
+      ts_log_config "xmllint is not installed on [gethostname]"
+      return 99
+   }
+
+   set qhost_xml_pe "qhost_xml.pe"
+   set pe(slots) 10
+   add_pe $qhost_xml_pe pe
+   assign_queues_with_pe_object "all.q" "" $qhost_xml_pe
+}
+
+proc qhost_xml_cleanup {} {
+   global qhost_xml_pe
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+
+   unassign_queues_with_pe_object $qhost_xml_pe
+   del_pe $qhost_xml_pe
+
+   unset -nocomplain qhost_xml_pe
+}
+
+# -------- helpers ------------------------------------------------------------
+
+## @brief get the XML output of qhost
+#
+# @param[in] options    - qhost options
+# @param[in] xml_option - the option that selects the XML output, -xml or -fmt xml
+# @return the XML output, "" on error (logged)
+#
+proc qhost_xml_get_output {options {xml_option "-xml"}} {
+   global prg_exit_state
+
+   set output [start_sge_bin "qhost" "$options $xml_option"]
+   if {$prg_exit_state != 0} {
+      set cmd [regsub -all { +} [string trim "qhost $options $xml_option"] " "]
+      ts_log_severe "$cmd failed:\n$output"
+      return ""
+   }
+   return $output
+}
+
+## @brief validate the XML output of qhost against qhost.xsd
+#
+# @param[in] options    - qhost options
+# @param[in] xml_option - the option that selects the XML output, -xml or -fmt xml
+# @return 1 if the output is valid, 0 otherwise (logged)
+#
+proc qhost_xml_validate {options {xml_option "-xml"}} {
+   set cmd [regsub -all { +} [string trim "qhost $options $xml_option"] " "]
+   set output [qhost_xml_get_output $options $xml_option]
+   if {$output == ""} {
+      return 0
+   }
+   if {![ts_xml_validate $output "qhost/qhost.xsd" error_text]} {
+      ts_log_severe "$cmd does not validate against qhost/qhost.xsd:\n$error_text\n$output"
+      return 0
+   }
+   ts_log_fine "$cmd validates against qhost/qhost.xsd"
+   return 1
+}
+
+## @brief submit the jobs the listings show: a sequential, an array and a parallel job
+#
+# @return 1 if all jobs are running, 0 otherwise (logged)
+#
+proc qhost_xml_submit_jobs {} {
+   global qhost_xml_pe
+
+   set job_ids {}
+   lappend job_ids [submit_job "-o /dev/null -j y -b y sleep 600"]
+   lappend job_ids [submit_job "-t 1-2 -o /dev/null -j y -b y sleep 600"]
+   lappend job_ids [submit_job "-pe $qhost_xml_pe 2 -o /dev/null -j y -b y sleep 600"]
+   foreach job_id $job_ids {
+      if {$job_id <= 0} {
+         return 0
+      }
+   }
+   foreach job_id $job_ids {
+      if {[wait_for_jobstart $job_id "" 60] != 0} {
+         return 0
+      }
+   }
+   return 1
+}
+
+# -------- test procedures ----------------------------------------------------
+
+## @brief the validation finds a wrong element and a wrong dominance
+#
+proc qhost_xml_check_validation {} {
+   set output [qhost_xml_get_output "-F"]
+   if {$output == ""} {
+      return
+   }
+   if {![ts_xml_validate $output "qhost/qhost.xsd" error_text]} {
+      ts_log_severe "qhost -F -xml does not validate:\n$error_text\n$output"
+      return
+   }
+   if {[string first "<resourcevalue " $output] < 0} {
+      ts_log_severe "qhost -F -xml shows no resourcevalue:\n$output"
+      return
+   }
+
+   set wrong_name [string map {"<resourcevalue " "<resource " \
+                               "</resourcevalue>" "</resource>"} $output]
+   if {[ts_xml_validate $wrong_name "qhost/qhost.xsd"]} {
+      ts_log_severe "output with the wrong element resource validates"
+   }
+   set wrong_value [regsub {dominance='[^']*'} $output {dominance='xx'}]
+   if {[ts_xml_validate $wrong_value "qhost/qhost.xsd"]} {
+      ts_log_severe "output with the wrong dominance xx validates"
+   }
+}
+
+## @brief qhost -xml with all options that change the output, with running jobs
+#
+proc qhost_xml_listings {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   if {![qhost_xml_submit_jobs]} {
+      delete_all_jobs
+      wait_for_end_of_all_jobs
+      return
+   }
+
+   set host [lindex $ts_config(execd_nodes) 0]
+   set option_list {}
+   lappend option_list "" "-F" "-F arch,mem_total,slots" "-q" "-j" "-q -j" "-F -q -j"
+   lappend option_list "-u $CHECK_USER -j" "-u $CHECK_USER -q -j" "-h $host -F -q -j"
+   lappend option_list "-l arch=[resolve_arch $host] -q"
+   foreach options $option_list {
+      qhost_xml_validate $options
+   }
+
+   # the job priority is a plain number, before 9.1.9 it was written in single quotes
+   set output [qhost_xml_get_output "-j"]
+   if {$output != ""} {
+      set priorities [regexp -all -inline {name='priority'>[^<]*<} $output]
+      if {[llength $priorities] == 0} {
+         ts_log_severe "qhost -j -xml shows no job priority:\n$output"
+      }
+      foreach priority $priorities {
+         if {![regexp {>[0-9]+\.[0-9]+<} $priority]} {
+            ts_log_severe "qhost -j -xml writes the job priority as $priority:\n$output"
+            break
+         }
+      }
+   }
+
+   # -ncb was removed in 9.2.0, -fmt xml came with it
+   if {[is_version_in_range "" "9.2.0"]} {
+      foreach options {"-ncb" "-ncb -F -q -j"} {
+         qhost_xml_validate $options
+      }
+   } else {
+      foreach options {"" "-F -q -j"} {
+         qhost_xml_validate $options "-fmt xml"
+      }
+   }
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+}
+
+## @brief qhost -q -xml shows a disabled queue instance
+#
+proc qhost_xml_queue_state {} {
+   get_current_cluster_config_array ts_config
+
+   set host [lindex $ts_config(execd_nodes) 0]
+   set queue [get_queue_instance "all.q" $host]
+   if {[disable_queue $queue] != 0} {
+      return
+   }
+
+   set output [qhost_xml_get_output "-h $host -q"]
+   if {$output != ""} {
+      if {![regexp {name='state_string'>[^<]*d[^<]*</queuevalue>} $output]} {
+         ts_log_severe "qhost -h $host -q -xml shows no disabled queue instance:\n$output"
+      } elseif {![ts_xml_validate $output "qhost/qhost.xsd" error_text]} {
+         ts_log_severe "qhost -h $host -q -xml does not validate:\n$error_text\n$output"
+      }
+   }
+
+   enable_queue $queue
+}
