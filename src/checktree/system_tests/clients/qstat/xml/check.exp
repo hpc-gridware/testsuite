@@ -34,7 +34,7 @@ set check_version_range "9.1.9"
 # define test's name and run level descriptions
 set check_name            "qstat_xml"
 set check_category        "QSTAT VERIFIED"
-set check_description(0)  "validate the output of qstat -j -xml against detailed_job_info.xsd"
+set check_description(0)  "validate the output of qstat -xml against the qstat schemas"
 set check_root_access_needs "no"
 
 # define test's dependencies
@@ -51,12 +51,16 @@ lappend check_functions "qstat_xml_qsub"
 lappend check_functions "qstat_xml_running"
 lappend check_functions "qstat_xml_qalter"
 lappend check_functions "qstat_xml_jsv"
+lappend check_functions "qstat_xml_listings"
+lappend check_functions "qstat_xml_alarm"
+lappend check_functions "qstat_xml_finished_jobs"
+lappend check_functions "qstat_xml_messages"
 
 # -------- local test procedures: initialization------------------------------
 
 proc qstat_xml_setup {} {
    get_current_cluster_config_array ts_config
-   global qstat_xml_pe qstat_xml_schema
+   global qstat_xml_pe qstat_xml_schema qstat_xml_complex_backup qstat_xml_global_backup
 
    if {![ts_xml_xmllint_available]} {
       ts_log_config "xmllint is not installed on [gethostname]"
@@ -69,11 +73,20 @@ proc qstat_xml_setup {} {
    set pe(slots) 10
    add_pe $qstat_xml_pe pe
    assign_queues_with_pe_object "all.q" "" $qstat_xml_pe
+
+   # a consumable with a default request, qstat -r shows it as def_hard_request
+   get_complex qstat_xml_complex_backup
+   set complex(xml_def) "xd INT <= YES YES 1 0"
+   set_complex complex
+   get_exechost global_host global
+   set qstat_xml_global_backup(global) $global_host(complex_values)
+   add_or_replace_array_param new_global global_host "complex_values" "xml_def" 100
+   set_exechost new_global global
 }
 
 proc qstat_xml_cleanup {} {
    get_current_cluster_config_array ts_config
-   global qstat_xml_pe qstat_xml_schema
+   global qstat_xml_pe qstat_xml_schema qstat_xml_complex_backup qstat_xml_global_backup
 
    delete_all_jobs
    wait_for_end_of_all_jobs
@@ -81,7 +94,11 @@ proc qstat_xml_cleanup {} {
    unassign_queues_with_pe_object $qstat_xml_pe
    del_pe $qstat_xml_pe
 
-   unset -nocomplain qstat_xml_pe qstat_xml_schema
+   host_restore_complex_values qstat_xml_global_backup
+   reset_complex qstat_xml_complex_backup
+
+   unset -nocomplain qstat_xml_pe qstat_xml_schema qstat_xml_complex_backup
+   unset -nocomplain qstat_xml_global_backup
 }
 
 # -------- helpers ------------------------------------------------------------
@@ -128,6 +145,29 @@ proc qstat_xml_validate_jobs {job_list description {options ""}} {
    return 1
 }
 
+## @brief validate the output of qstat -xml without -j against a schema
+#
+# @param[in] options - qstat options, e.g. "-f -r"
+# @param[in] schema  - schema relative to $SGE_ROOT/util/resources/schemas, default qstat.xsd
+# @return 1 if the output is valid, 0 otherwise (logged)
+#
+proc qstat_xml_validate_listing {options {schema "qstat/qstat.xsd"}} {
+   global prg_exit_state
+
+   set cmd [string trim "qstat $options -xml"]
+   set output [start_sge_bin "qstat" "$options -xml"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "$cmd failed:\n$output"
+      return 0
+   }
+   if {![ts_xml_validate $output $schema error_text]} {
+      ts_log_severe "$cmd does not validate against $schema:\n$error_text\n$output"
+      return 0
+   }
+   ts_log_fine "$cmd validates against $schema"
+   return 1
+}
+
 ## @brief delete the jobs a check function submitted
 #
 proc qstat_xml_delete_jobs {} {
@@ -143,7 +183,7 @@ proc qstat_xml_delete_jobs {} {
 # wrong value, which must not validate. Otherwise the other checks would pass without testing.
 #
 proc qstat_xml_check_validation {} {
-   global qstat_xml_schema
+   global prg_exit_state qstat_xml_schema
 
    set job_id [submit_job "-h -o /dev/null -j y -b y sleep 600"]
    if {$job_id <= 0} {
@@ -164,6 +204,20 @@ proc qstat_xml_check_validation {} {
          if {[ts_xml_validate $wrong_value $qstat_xml_schema]} {
             ts_log_severe "output with the wrong value abc for JB_uid validates"
          }
+      }
+   }
+
+   # the same for qstat.xsd
+   set output [start_sge_bin "qstat" "-xml"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qstat -xml failed:\n$output"
+   } elseif {![ts_xml_validate $output "qstat/qstat.xsd" error_text]} {
+      ts_log_severe "qstat -xml does not validate:\n$error_text\n$output"
+   } else {
+      set wrong_value [regsub {<JB_job_number>[0-9]+</JB_job_number>} $output \
+                          {<JB_job_number>abc</JB_job_number>}]
+      if {[ts_xml_validate $wrong_value "qstat/qstat.xsd"]} {
+         ts_log_severe "output with the wrong value abc for JB_job_number validates"
       }
    }
 
@@ -278,5 +332,179 @@ proc qstat_xml_jsv {} {
       qstat_xml_validate_jobs $job_id "a job modified by a JSV"
    }
 
+   qstat_xml_delete_jobs
+}
+
+## @brief qstat -xml listings with running and pending jobs, validated against qstat.xsd
+#
+# The jobs write every element of a job: requests of all scopes, a default request,
+# dependencies, array dependencies, a binding and a priority.
+#
+proc qstat_xml_listings {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER qstat_xml_pe
+
+   set host [lindex $ts_config(execd_nodes) 0]
+
+   set seq_id [submit_job "-o /dev/null -j y -bamount 1 -b y sleep 600"]
+   if {$seq_id <= 0} {
+      return
+   }
+   set pe_id [submit_job "-pe $qstat_xml_pe 2 -o /dev/null -j y -b y sleep 600"]
+   set array_id [submit_job "-h -t 1-3 -N xml_arr -o /dev/null -j y -b y sleep 600"]
+   if {$pe_id <= 0 || $array_id <= 0} {
+      qstat_xml_delete_jobs
+      return
+   }
+   set ad_id [submit_job "-t 1-3 -hold_jid_ad $array_id -o /dev/null -j y -b y sleep 600"]
+   set args "-l arch=none -soft -l h=$host -q all.q@$host -hard -q all.q -hold_jid $seq_id"
+   append args " -p -100 -o /dev/null -j y -b y sleep 600"
+   set req_id [submit_job $args]
+   set args "-pe $qstat_xml_pe 2 -scope master -l h=$host -scope slave -l arch=none"
+   append args " -scope global -o /dev/null -j y -b y sleep 600"
+   set scope_id [submit_job $args]
+   if {$ad_id <= 0 || $req_id <= 0 || $scope_id <= 0} {
+      qstat_xml_delete_jobs
+      return
+   }
+
+   if {[wait_for_jobstart $seq_id "" 60] == 0 && [wait_for_jobstart $pe_id "" 60] == 0} {
+      set option_list {}
+      lappend option_list "" "-f" "-r" "-ext" "-urg" "-pri" "-f -r -ext -urg -pri"
+      lappend option_list "-F" "-F arch,slots" "-f -F" "-g c" "-g c -ext" "-g t" "-g t -r"
+      lappend option_list "-g d" "-t" "-f -t" "-explain c" "-explain E" "-s p" "-s r"
+      lappend option_list "-s hu" "-s a" "-u $CHECK_USER" "-f -ne" "-pe $qstat_xml_pe -r"
+      lappend option_list "-q all.q -f"
+      foreach options $option_list {
+         qstat_xml_validate_listing $options
+      }
+      # -ncb was removed in 9.2.0
+      if {[is_version_in_range "" "9.2.0"]} {
+         foreach options {"-r -ncb" "-f -r -ncb"} {
+            qstat_xml_validate_listing $options "qstat/qstat_ncb.xsd"
+         }
+      }
+   }
+
+   qstat_xml_delete_jobs
+}
+
+## @brief queue instances in load and suspend alarm state
+#
+proc qstat_xml_alarm {} {
+   get_current_cluster_config_array ts_config
+
+   set host [lindex $ts_config(execd_nodes) 0]
+   set queue "all.q@$host"
+
+   # np_load_avg is always >= 0, the queue instance gets both alarm states
+   set q(load_thresholds) "np_load_avg=0"
+   set q(suspend_thresholds) "np_load_avg=0"
+   if {[set_queue "all.q" $host q] == 0} {
+      if {[wait_for_queue_state $queue "a" 60] != -1 &&
+          [wait_for_queue_state $queue "A" 60] != -1} {
+         foreach options {"-explain a" "-explain A" "-f -explain aA -r"} {
+            qstat_xml_validate_listing $options
+         }
+      }
+   }
+
+   purge_queue $queue "load_thresholds"
+   purge_queue $queue "suspend_thresholds"
+   wait_for_queue_state $queue "" 60
+}
+
+## @brief finished jobs: zombie jobs (qstat -s z), from 9.2.0 on retained finished jobs (-s f)
+#
+proc qstat_xml_finished_jobs {} {
+   get_config old_conf
+   if {[is_version_in_range "" "9.2.0"]} {
+      set attributes {finished_jobs}
+      set conf(finished_jobs) 10
+      set option "-s z"
+   } else {
+      set attributes {finished_jobs_max finished_jobs_keep_time}
+      set conf(finished_jobs_max) 10
+      set conf(finished_jobs_keep_time) "00:10:00"
+      set option "-s f"
+   }
+   if {[set_config conf] < 0} {
+      return
+   }
+
+   set job_id [submit_job "-o /dev/null -j y -b y sleep 1"]
+   if {$job_id > 0} {
+      # a retained finished job stays spooled, do not wait for the spool directory
+      wait_for_end_of_all_jobs 60 1 0
+      foreach options [list $option "$option -ext -urg -pri -r"] {
+         qstat_xml_validate_listing $options
+      }
+   }
+
+   unset conf
+   foreach attribute $attributes {
+      set conf($attribute) $old_conf($attribute)
+   }
+   set_config conf
+}
+
+## @brief qstat -j -xml without a job list: the scheduler messages
+#
+# Validated against message.xsd with schedd_job_info false and true. With schedd_job_info
+# true, qstat -j job_id -xml of a job with messages is validated against
+# detailed_job_info.xsd as well.
+#
+proc qstat_xml_messages {} {
+   global prg_exit_state qstat_xml_schema
+
+   get_schedd_config old_sconf
+   set sconf(schedd_job_info) "false"
+   if {[set_schedd_config sconf] < 0} {
+      return
+   }
+
+   set job_id [submit_job "-l arch=none -o /dev/null -j y -b y sleep 600"]
+   if {$job_id > 0} {
+      set output [start_sge_bin "qstat" "-j -xml"]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "qstat -j -xml failed:\n$output"
+      } elseif {![ts_xml_validate $output "qstat/message.xsd" error_text]} {
+         set msg "qstat -j -xml with schedd_job_info false does not validate:\n"
+         append msg "$error_text\n$output"
+         ts_log_severe $msg
+      }
+
+      # in 9.2.0 the job number lists of the messages are written as <job ids>, which is not
+      # well-formed XML (CS-3414)
+      set sconf(schedd_job_info) "true"
+      if {![is_version_in_range "" "9.2.0"]} {
+         ts_log_fine "skipping qstat -j -xml with schedd_job_info true in this version"
+      } elseif {[set_schedd_config sconf] >= 0} {
+         # wait for a scheduling run that writes the messages of the job
+         set end_time [expr [clock seconds] + [ts_scale_timeout 60]]
+         set output ""
+         while {[clock seconds] < $end_time} {
+            trigger_scheduling
+            set output [start_sge_bin "qstat" "-j -xml"]
+            if {$prg_exit_state == 0 && [string first "<MES_job_number_list>" $output] >= 0} {
+               break
+            }
+            after 1000
+         }
+         if {[string first "<MES_job_number_list>" $output] < 0} {
+            ts_log_severe "qstat -j -xml shows no job messages:\n$output"
+         } else {
+            if {![ts_xml_validate $output "qstat/message.xsd" error_text]} {
+               set msg "qstat -j -xml with schedd_job_info true does not validate:\n"
+               append msg "$error_text\n$output"
+               ts_log_severe $msg
+            }
+            qstat_xml_validate_jobs $job_id "a job with scheduler messages"
+         }
+      }
+   }
+
+   set sconf(schedd_job_info) $old_sconf(schedd_job_info)
+   set_schedd_config sconf
    qstat_xml_delete_jobs
 }
