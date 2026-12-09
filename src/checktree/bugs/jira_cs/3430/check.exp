@@ -1,0 +1,163 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3430: a job script with CRLF line endings fails with a misleading error reason.
+#
+# With shell_start_mode unix_behavior sge_shepherd executes the job script itself, and the kernel
+# starts the interpreter named in the first line. In a script with CRLF line endings the line is
+# "#!/bin/sh\r", the interpreter "/bin/sh\r" does not exist, and the exec fails with ENOENT. The
+# error reason of the job named the job script, which exists, instead of the interpreter. The
+# error reason now says that the first line of the script ends with a carriage return.
+#
+# With shell_start_mode posix_compliant the shell of the queue runs the script, the first line is
+# not used and the job runs.
+#
+# crlf.sh has CRLF line endings, .gitattributes keeps git from converting them.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range {"9.0.15 9.1.9" ""}
+
+set check_name           "issue_3430"
+set check_category       "BUG EXECD VERIFIED"
+set check_description(0) "the error reason of a job script whose first line ends with a carriage\
+                          return names the carriage return"
+
+set check_needs          "init_core_system"
+set check_root_access_needs "no"
+
+set check_setup_function issue_3430_setup
+set check_cleanup_function issue_3430_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3430_unix_behavior"
+lappend check_functions "issue_3430_posix_compliant"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief Creates a queue with shell_start_mode unix_behavior and one with posix_compliant
+#
+# @return 0 on success, 99 if a queue cannot be added
+proc issue_3430_setup {} {
+   global issue_3430_host issue_3430_queues CHECK_ACTUAL_TEST_PATH issue_3430_script
+
+   set issue_3430_host [host_conf_get_suited_hosts 1]
+   set issue_3430_script "$CHECK_ACTUAL_TEST_PATH/crlf.sh"
+   set issue_3430_queues(unix_behavior) "issue_3430_unix.q"
+   set issue_3430_queues(posix_compliant) "issue_3430_posix.q"
+
+   foreach mode {unix_behavior posix_compliant} {
+      unset -nocomplain q
+      set q(shell_start_mode) $mode
+      set q(shell) "/bin/sh"
+      if {[add_queue $issue_3430_queues($mode) $issue_3430_host q] < 0} {
+         ts_log_config "cannot add the queue $issue_3430_queues($mode)"
+         return 99
+      }
+   }
+
+   return 0
+}
+
+## @brief Deletes the jobs and the queues
+proc issue_3430_cleanup {} {
+   global issue_3430_host issue_3430_queues issue_3430_script
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+
+   foreach mode {unix_behavior posix_compliant} {
+      if {[info exists issue_3430_queues($mode)]} {
+         del_queue $issue_3430_queues($mode) "" 1 1
+      }
+   }
+
+   unset -nocomplain issue_3430_host issue_3430_queues issue_3430_script
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief Submits the CRLF job script into a queue
+#
+# @param mode the shell_start_mode of the queue
+# @return the job id, 0 or less on error (logged)
+proc issue_3430_submit {mode} {
+   global issue_3430_queues issue_3430_script
+
+   return [submit_job "-q $issue_3430_queues($mode) -o /dev/null -j y $issue_3430_script"]
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief With unix_behavior the job fails, its error reason names the carriage return
+proc issue_3430_unix_behavior {} {
+   global prg_exit_state
+
+   set job_id [issue_3430_submit unix_behavior]
+   if {$job_id <= 0} {
+      return
+   }
+
+   if {[wait_for_job_state $job_id "E" 60] != -1} {
+      set output [start_sge_bin "qstat" "-j $job_id"]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "qstat -j $job_id failed:\n$output"
+      } elseif {![regexp {error[ _]reason[^\n]*} $output reason]} {
+         ts_log_severe "job $job_id is in error state, but qstat -j shows no error reason:\n$output"
+      } elseif {[string first "carriage return" $reason] < 0} {
+         ts_log_severe "the error reason of job $job_id does not name the carriage return:\n$reason"
+      } else {
+         ts_log_fine "job $job_id: $reason"
+      }
+   }
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+}
+
+## @brief With posix_compliant the shell of the queue runs the script, the job ends with exit 0
+proc issue_3430_posix_compliant {} {
+   set job_id [issue_3430_submit posix_compliant]
+   if {$job_id <= 0} {
+      return
+   }
+
+   if {[wait_for_jobend $job_id "" 60 0 1] == 0} {
+      if {[get_qacct $job_id] == 0} {
+         if {$qacct_info(exit_status) != 0 || $qacct_info(failed) != 0} {
+            ts_log_severe "job $job_id ended with exit status $qacct_info(exit_status), failed\
+                           $qacct_info(failed)"
+         }
+      }
+   }
+}
