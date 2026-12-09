@@ -26,6 +26,8 @@
 # - a reinstallation that reuses dbwriter.conf keeps them
 # - a wrong parameter makes the connection test of the installation fail with the message
 #   of the JDBC driver
+# - the installer output and dbwriter.log show the value of a parameter whose name contains
+#   "password" masked (PostgreSQL, MySQL: the drivers ignore the unknown parameter)
 # The cleanup installs the dbwriter without parameters again.
 
 # define global variable in this namespace
@@ -66,12 +68,19 @@ proc arco_jdbc_url_params_setup {} {
    # The application name is the parameter the PostgreSQL and MySQL checks look for. It
    # comes after '&', so it only arrives if the separator survives the installation.
    set arco_jdbc_url_params(app_name) "ts_jdbc_url_params"
+   # The installer and the dbwriter must not show the value of a password parameter. The
+   # PostgreSQL and MySQL drivers ignore a parameter they do not know.
+   set arco_jdbc_url_params(pw_param) "ts_password"
+   set arco_jdbc_url_params(pw_value) "ts_jdbc_url_secret"
+   set pw "&$arco_jdbc_url_params(pw_param)=$arco_jdbc_url_params(pw_value)"
    switch -- [get_database_type] {
       "oracle" {
          # EZConnect Plus parameters of the Oracle thin driver
          set arco_jdbc_url_params(good) "connect_timeout=60&retry_count=1"
          set arco_jdbc_url_params(bad) ""
          set arco_jdbc_url_params(bad_message) ""
+         set arco_jdbc_url_params(pw_param) ""
+         set pw ""
       }
       "mysql" {
          set arco_jdbc_url_params(good) "tcpKeepAlive=true&connectTimeout=60000"
@@ -87,6 +96,10 @@ proc arco_jdbc_url_params_setup {} {
          set arco_jdbc_url_params(bad) "sslmode=no_such_mode"
          set arco_jdbc_url_params(bad_message) "Invalid sslmode value"
       }
+   }
+   append arco_jdbc_url_params(good) $pw
+   if {$arco_jdbc_url_params(bad) != ""} {
+      append arco_jdbc_url_params(bad) $pw
    }
 }
 
@@ -120,13 +133,37 @@ proc arco_jdbc_url_params_get_conf_url {} {
    return [string trim $output]
 }
 
+## @brief check that a text shows the password parameter masked
+#
+# @param text  the text, e.g. the output of the installer
+# @param where what the text is, for the error message
+# @return 0 if the text has the masked parameter and not the password, -1 otherwise
+#
+proc arco_jdbc_url_params_check_masked {text where} {
+   global arco_jdbc_url_params
+
+   if {$arco_jdbc_url_params(pw_param) == ""} {
+      return 0
+   }
+   if {[string first $arco_jdbc_url_params(pw_value) $text] >= 0} {
+      ts_log_severe "$where shows the value of $arco_jdbc_url_params(pw_param):\n$text"
+      return -1
+   }
+   if {[string first "$arco_jdbc_url_params(pw_param)=*****" $text] < 0} {
+      ts_log_severe "$where does not show $arco_jdbc_url_params(pw_param) masked:\n$text"
+      return -1
+   }
+   ts_log_fine "$where shows $arco_jdbc_url_params(pw_param) masked"
+   return 0
+}
+
 ## @brief verify that dbwriter.conf holds the parameters and the dbwriter uses them
 #
 # @param params the expected parameters
 # @return 0 if the verification passed, -1 otherwise
 #
 proc arco_jdbc_url_params_verify {params} {
-   global arco_jdbc_url_params
+   global arco_jdbc_url_params arco_config CHECK_USER DBWRITER_LOG_FNAME
 
    set url [arco_jdbc_url_params_get_conf_url]
    set expected_suffix "/[get_database_name]?$params"
@@ -196,7 +233,17 @@ proc arco_jdbc_url_params_verify {params} {
       return -1
    }
    ts_log_fine "$sessions database session(s) with application name $app_name"
-   return 0
+
+   # the dbwriter has connected, so the last "Connection to db" line of dbwriter.log has the
+   # URL of this start
+   set output [start_remote_prog $arco_config(dbwriter_host) $CHECK_USER "grep" \
+               "Connection.to.db $DBWRITER_LOG_FNAME"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "no \"Connection to db\" line in $DBWRITER_LOG_FNAME:\n$output"
+      return -1
+   }
+   set line [lindex [split [string trim $output] "\n"] end]
+   return [arco_jdbc_url_params_check_masked $line "the dbwriter log"]
 }
 
 # -------- test functions ----------------------------------------------------
@@ -275,4 +322,5 @@ proc arco_jdbc_url_params_wrong {} {
       return
    }
    ts_log_fine "the connection test failed as expected with \"$arco_jdbc_url_params(bad)\""
+   arco_jdbc_url_params_check_masked $output "the installer output"
 }
