@@ -86,6 +86,7 @@ lappend check_functions "jsv_issues_server_jsv_signals"
 lappend check_functions "jsv_issues_client_jsv_stop_time"
 lappend check_functions "jsv_issues_stale_answer"
 lappend check_functions "jsv_issues_job_state"
+lappend check_functions "jsv_issues_replace_without_lock"
 
 proc file_touch {name} {
    global ts_config CHECK_USER
@@ -1500,6 +1501,89 @@ proc jsv_issues_stale_answer {} {
       start_sge_bin "qdel" [join $job_ids ","]
    }
    start_remote_prog $ts_config(master_host) $CHECK_USER "rm" "-f $jobs_file"
+}
+
+## @brief Replacing a server JSV does not keep other requests from the global lock (CS-3422)
+#
+# jsv_ignore_quit.sh ignores QUIT, so qmaster waits JSV_QUIT_TIMEOUT (5 s) before it kills a process
+# that it stops. Every worker thread first gets a process of the script; then the url is switched to
+# a copy with another name, and the next job makes its worker stop the old process. A qconf -sconf,
+# which needs the global lock, is started while that job waits; it was blocked for seconds when
+# qmaster held the global lock while stopping the JSV. The submission shows that the stop happened:
+# it takes the full wait. A round in which the job reached a worker without an old process is repeated.
+proc jsv_issues_replace_without_lock {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER CHECK_TIMEOUT_FACTOR jsv_base_path
+
+   if {![is_version_in_range "9.2.0"]} {
+      ts_log_fine "qmaster holds the global lock while it replaces a server JSV up to 9.1.x, skipping"
+      return
+   }
+
+   # two copies with names of their own: a process of a previous function is not reused
+   set scripts {}
+   foreach copy {a b} {
+      set script [get_tmp_file_name "" "jsv_ignore_quit_$copy" "sh"]
+      file copy -force $jsv_base_path/jsv_ignore_quit.sh $script
+      file attributes $script -permissions 0755
+      wait_for_remote_file $ts_config(master_host) $CHECK_USER $script
+      lappend scripts $script
+   }
+   set qsub_bin "$ts_config(product_root)/bin/[resolve_arch $ts_config(master_host)]/qsub"
+   set qsub_args "-h -b y -o /dev/null -j y /bin/true"
+   set factor [expr {$CHECK_TIMEOUT_FACTOR > 1 ? $CHECK_TIMEOUT_FACTOR : 1}]
+   set limit_ms [expr {int(2000 * $factor)}]
+
+   set replaced 0
+   for {set round 0} {$round < 4 && !$replaced} {incr round} {
+      set old [lindex $scripts [expr {$round % 2}]]
+      set new [lindex $scripts [expr {($round + 1) % 2}]]
+      jsv_issues_set_server_jsv $old
+      for {set i 0} {$i < 12} {incr i} {
+         start_sge_bin "qsub" $qsub_args
+      }
+      jsv_issues_set_server_jsv $new
+
+      # the job that makes its worker replace the old process runs in the background
+      set submit_start [clock milliseconds]
+      set qsub_id [open_remote_spawn_process $ts_config(master_host) $CHECK_USER $qsub_bin $qsub_args]
+      after 1000
+      set sconf_start [clock milliseconds]
+      start_sge_bin "qconf" "-sconf"
+      set sconf_ms [expr {[clock milliseconds] - $sconf_start}]
+      set sp_id [lindex $qsub_id 1]
+      set timeout [expr {int(30 * $factor)}]
+      expect {
+         -i $sp_id full_buffer {
+            ts_log_severe "buffer overflow while waiting for the background qsub"
+         }
+         -i $sp_id timeout {
+            ts_log_severe "the background qsub did not end"
+         }
+         -i $sp_id "_exit_status_:(*)*\n" {
+         }
+      }
+      close_spawn_process $qsub_id
+      set submit_ms [expr {[clock milliseconds] - $submit_start}]
+
+      if {$submit_ms < 4000} {
+         ts_log_fine "round $round: the job took $submit_ms ms, its worker had no process to replace, repeating"
+         continue
+      }
+      set replaced 1
+      if {$sconf_ms > $limit_ms} {
+         set reason "the global lock was held"
+         ts_log_severe "qconf -sconf took $sconf_ms ms while a worker replaced a JSV (job: $submit_ms ms): $reason"
+      } else {
+         ts_log_fine "qconf -sconf took $sconf_ms ms while a worker replaced a server JSV (job: $submit_ms ms)"
+      }
+   }
+   if {!$replaced} {
+      ts_log_severe "no job reached a worker that had to replace its JSV process in 4 rounds"
+   }
+
+   jsv_issues_set_server_jsv "NONE"
+   delete_all_jobs
 }
 
 ## @brief The JSV libraries forget the values of a job before they verify the next one (CS-3415)
