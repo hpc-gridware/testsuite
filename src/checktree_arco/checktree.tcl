@@ -1944,12 +1944,14 @@ proc arco_dbwriter_install_manual {{url_params ""} {db_protocol ""} {db_port ""}
              incr error_count 1
              break
           }
-          -i $sp_id "Error:" {
+          -i $sp_id "Error:*\n" {
              ts_log_severe "install_dbwriter - $expect_out(0,string)"
+             incr error_count 1
              break
           }
           -i $sp_id "ommand failed*\n" {
              ts_log_severe "install_dbwriter - $expect_out(0,string)"
+             incr error_count 1
              break
           }
           -i $sp_id "_exit_status_:(*)" {

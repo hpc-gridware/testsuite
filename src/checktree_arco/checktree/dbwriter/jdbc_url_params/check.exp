@@ -393,6 +393,12 @@ proc arco_jdbc_url_params_tcps {} {
             return
          }
          lappend arco_jdbc_url_params(copied_pki_jars) $lib_jar
+         # the installer runs as root, which may read only world-readable files on NFS
+         start_remote_prog $arco_config(dbwriter_host) $CHECK_USER "chmod" "644 $lib_jar"
+         if {$prg_exit_state != 0} {
+            ts_log_severe "chmod 644 $lib_jar failed"
+            return
+         }
       }
    }
 
