@@ -1,0 +1,267 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3441: since CS-2438 an execution host can be deleted while jobs run on it, when the queues reach
+# the host only through "@exec_hosts". The queue instance becomes orphaned and the jobs stay. A later
+# qmod -rj of such a job, or qmod -rq of the orphaned queue instance, reached reschedule_job(), which
+# read the reschedule unknown list through the empty handle of the deleted host. qmaster threw a
+# FieldException, logged a CRITICAL internal error and left the request half done.
+#
+# The check runs two rerunnable jobs on a host, deletes the host with qconf -de, reschedules one job
+# with qmod -rj and the other one with qmod -rq of the orphaned queue instance. Both requests have to
+# succeed, both jobs have to become pending, and qmaster must not log a critical message. The host is
+# added again afterwards.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_version_range
+global check_root_access_needs
+
+# 9.1 refuses to delete a host which still has a queue instance
+set check_version_range "9.2.0"
+
+set check_root_access_needs "no"
+
+set check_name           "issue_3441"
+set check_category       "BUG QMOD RESCHEDULE VERIFIED"
+set check_description(0) "qmod -rj and qmod -rq of jobs on a deleted execution host reschedule the jobs"
+
+set check_needs          "init_core_system"
+
+set check_setup_function issue_3441_setup
+set check_cleanup_function issue_3441_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3441_reschedule_on_deleted_host"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief select a host, save its definition and make sure all.q reaches it through a host group
+#
+# @return 0 on success, 99 when the check cannot run on this cluster
+proc issue_3441_setup {} {
+   global issue_3441_host issue_3441_file issue_3441_groups issue_3441_deleted issue_3441_messages
+
+   set issue_3441_groups {}
+   set issue_3441_deleted 0
+
+   set issue_3441_host [host_conf_get_suited_hosts 1 {} {} {} 1]
+   if {$issue_3441_host eq ""} {
+      ts_log_config "the check needs an execution host which is not the master host"
+      return 99
+   }
+
+   # a host which all.q names in its hostlist cannot be deleted
+   if {[get_queue "all.q" queue_conf] != 0} {
+      return 99
+   }
+   set resolved [resolve_host $issue_3441_host 0]
+   foreach member $queue_conf(hostlist) {
+      if {[string index $member 0] != "@" && [resolve_host $member 0] == $resolved} {
+         ts_log_config "all.q names host $issue_3441_host in its hostlist, the host cannot be deleted"
+         return 99
+      }
+   }
+
+   # the definition of the host for qconf -Ae, without the values the execd reports
+   set issue_3441_file [get_tmp_file_name]
+   start_sge_bin "qconf" "-se $issue_3441_host | grep -v load_values | grep -v processors\
+                          > $issue_3441_file"
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot write the definition of host $issue_3441_host to $issue_3441_file"
+      return 99
+   }
+
+   set issue_3441_messages [get_qmaster_messages_file]
+
+   return 0
+}
+
+## @brief remove the jobs, add the host again and restore its host groups
+#
+# @return none
+proc issue_3441_cleanup {} {
+   global issue_3441_host issue_3441_file issue_3441_groups issue_3441_deleted issue_3441_messages
+
+   delete_all_jobs 1 1
+
+   if {$issue_3441_deleted} {
+      set output [start_sge_bin "qconf" "-Ae $issue_3441_file"]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "cannot add execution host $issue_3441_host again:\n$output"
+      }
+   }
+   foreach group $issue_3441_groups {
+      start_sge_bin "qconf" "-aattr hostgroup hostlist $issue_3441_host $group"
+   }
+
+   # the execd reports the old runs again once its host is back, qmaster then has them killed
+   wait_for_end_of_all_jobs 120
+   wait_for_load_from_all_queues 120
+
+   unset -nocomplain issue_3441_host issue_3441_file issue_3441_groups issue_3441_deleted
+   unset -nocomplain issue_3441_messages
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief the host groups that list a host directly
+#
+# The reserved host groups are left out: the qmaster maintains "@admin_hosts", "@submit_hosts" and
+# "@exec_hosts" itself, and "@@<queue>" belongs to its cluster queue.
+#
+# @param host the host
+# @return the names of the host groups
+proc issue_3441_groups_of_host {host} {
+   set groups {}
+   if {[get_hostgroup_list group_list] != 0} {
+      return $groups
+   }
+   set resolved [resolve_host $host 0]
+   foreach group $group_list {
+      if {$group eq "@admin_hosts" || $group eq "@submit_hosts" || $group eq "@exec_hosts" ||
+          [string match "@@*" $group]} {
+         continue
+      }
+      if {[get_hostgroup $group hgrp] != 0} {
+         continue
+      }
+      foreach member $hgrp(hostlist) {
+         if {[string index $member 0] != "@" && [resolve_host $member 0] == $resolved} {
+            lappend groups $group
+            break
+         }
+      }
+   }
+   return $groups
+}
+
+## @brief how many lines does the qmaster messages file have?
+#
+# @param lines_var name of an array which gets the content of the file
+# @return the number of lines, -1 when the file could not be read
+proc issue_3441_read_messages {lines_var} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER issue_3441_messages
+   upvar $lines_var lines
+
+   unset -nocomplain lines
+   get_file_content $ts_config(master_host) $CHECK_USER $issue_3441_messages lines
+   if {![info exists lines(0)]} {
+      ts_log_severe "cannot read the qmaster messages file $issue_3441_messages"
+      return -1
+   }
+
+   return $lines(0)
+}
+
+## @brief run a qmod request and require it to succeed without an internal error
+#
+# @param qmod_args the qmod arguments
+# @return 0 on success, -1 on failure
+proc issue_3441_qmod {qmod_args} {
+   set output [start_sge_bin "qmod" $qmod_args]
+   ts_log_fine "qmod $qmod_args returned $prg_exit_state:\n$output"
+   if {[string first "internal error" $output] >= 0} {
+      ts_log_severe "qmod $qmod_args failed with an internal error:\n$output"
+      return -1
+   }
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qmod $qmod_args exited with $prg_exit_state:\n$output"
+      return -1
+   }
+   return 0
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief delete the host of two running jobs, reschedule one with qmod -rj and one with qmod -rq
+#
+# @return none
+proc issue_3441_reschedule_on_deleted_host {} {
+   global issue_3441_host issue_3441_groups issue_3441_deleted
+
+   set host $issue_3441_host
+   set queue "all.q@$host"
+
+   set job_args "-r y -q $queue -o /dev/null -j y -b y sleep 1000"
+   set job_rj [submit_job "-N cs3441_rj $job_args"]
+   set job_rq [submit_job "-N cs3441_rq $job_args"]
+   if {$job_rj <= 0 || $job_rq <= 0} {
+      return
+   }
+   foreach job_id [list $job_rj $job_rq] {
+      if {[wait_for_jobstart $job_id "" 60] != 0} {
+         return
+      }
+   }
+
+   # a host listed in a host group cannot be deleted
+   foreach group [issue_3441_groups_of_host $host] {
+      set output [start_sge_bin "qconf" "-dattr hostgroup hostlist $host $group"]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "cannot remove host $host from host group $group:\n$output"
+         return
+      }
+      lappend issue_3441_groups $group
+   }
+
+   set first_line [issue_3441_read_messages lines]
+   if {$first_line < 0} {
+      return
+   }
+
+   set output [start_sge_bin "qconf" "-de $host"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot delete execution host $host with running jobs:\n$output"
+      return
+   }
+   set issue_3441_deleted 1
+
+   # the queue instance holds the jobs and becomes orphaned
+   set state [get_queue_state $queue]
+   if {[string first "o" $state] < 0} {
+      ts_log_severe "queue instance $queue is in state \"$state\" after its host was deleted, expected \"o\""
+   }
+
+   if {[issue_3441_qmod "-rj $job_rj"] == 0} {
+      wait_for_jobpending $job_rj "" 60
+   }
+   if {[issue_3441_qmod "-rq $queue"] == 0} {
+      wait_for_jobpending $job_rq "" 60
+   }
+
+   set last_line [issue_3441_read_messages lines]
+   for {set i [expr $first_line + 1]} {$i <= $last_line} {incr i} {
+      if {[string match "*|C|*" $lines($i)]} {
+         ts_log_severe "qmaster logged a critical message while it rescheduled jobs of a deleted host:\n$lines($i)"
+      }
+   }
+}
