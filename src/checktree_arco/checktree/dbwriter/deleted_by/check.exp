@@ -163,7 +163,8 @@ proc arco_dbwriter_deleted_by_execute {} {
    array set result_array {}
    set qdel_info ""
    set found 0
-   for {set i 0} {$i < 20} {incr i} {
+   set polls [arco_dbwriter_poll_count]
+   for {set i 0} {$i < $polls} {incr i} {
       set res [sqlutil_query $sp_id "$sql" result_array column_names]
       if {$res < 0} {
          ts_log_severe "can not execute query $sql"

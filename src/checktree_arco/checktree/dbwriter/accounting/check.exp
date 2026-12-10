@@ -277,7 +277,7 @@ proc issue_113_test {} {
       ts_log_fine "waiting for executing query $sql"
       set column_names {}
       array set result_array {}
-      set next_loop "20"
+      set next_loop [arco_dbwriter_poll_count]
       while { $next_loop > 0 } {
          set res [sqlutil_query $sp_id "$sql" result_array column_names]
          if {$res < 0} {
@@ -357,7 +357,8 @@ proc issue_113_test {} {
 proc accounting_wait_for_value {sp_id sql expected a_result} {
    upvar $a_result result_array
 
-   set attempts 20
+   set polls [arco_dbwriter_poll_count]
+   set attempts $polls
    while {$attempts > 0} {
       set column_names {}
       array unset result_array
@@ -379,7 +380,7 @@ proc accounting_wait_for_value {sp_id sql expected a_result} {
    if {[info exists result_array(0,0)]} {
       set got $result_array(0,0)
    }
-   ts_log_severe "the dbwriter did not store the expected data within 100 seconds:\
+   ts_log_severe "the dbwriter did not store the expected data within [expr {$polls * 5}] seconds:\
                   query $sql delivered $got, expected $expected"
    return -1
 }

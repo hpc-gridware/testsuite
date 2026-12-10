@@ -162,7 +162,7 @@ proc dbwriter_custom_usage_numeric_test {} {
       return
    }
 
-   # poll until dbwriter ingests both custom-usage rows (up to 60s)
+   # poll until dbwriter ingests both custom-usage rows
    set sql "SELECT juv.juv_variable, juv.juv_svalue, juv.juv_dvalue"
    append sql " FROM sge_job j, sge_job_usage ju, sge_job_usage_values juv"
    append sql " WHERE j.j_id = ju.ju_parent AND ju.ju_id = juv.juv_parent"
@@ -171,7 +171,8 @@ proc dbwriter_custom_usage_numeric_test {} {
 
    set found 0
    set rows {}
-   for {set try 0} {$try < 12} {incr try} {
+   set polls [arco_dbwriter_poll_count]
+   for {set try 0} {$try < $polls} {incr try} {
       set rows [dbwriter_custom_usage_query $sp_id $sql]
       if {[llength $rows] >= 2} {
          set found 1
@@ -180,7 +181,8 @@ proc dbwriter_custom_usage_numeric_test {} {
       sleep_for_seconds 5
    }
    if {!$found} {
-      ts_log_severe "expected 2 sge_job_usage_values rows for job $job_id, got [llength $rows] after 60s poll"
+      ts_log_severe "expected 2 sge_job_usage_values rows for job $job_id,\
+                     got [llength $rows] after [expr {$polls * 5}] seconds"
       close_spawn_process $id
       return
    }

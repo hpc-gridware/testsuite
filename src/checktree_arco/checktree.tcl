@@ -513,6 +513,25 @@ proc startup_dbwriter {{hostname "--"} {debugmode "0"}} {
    }
 }
 
+## @brief number of polls 5 seconds apart for data the dbwriter has to store
+#
+# The dbwriter reads the reporting file once per interval (arco_dbwriter_interval) and then
+# needs some time to store the data. Data written just after a dbwriter run arrives in the
+# database after up to one interval plus the processing time. The polls cover two intervals and
+# a margin, at least 100 seconds.
+#
+# @return the number of polls
+#
+proc arco_dbwriter_poll_count {} {
+   global arco_config
+
+   set seconds [expr {2 * $arco_config(arco_dbwriter_interval) + 30}]
+   if {$seconds < 100} {
+      set seconds 100
+   }
+   return [expr {($seconds + 4) / 5}]
+}
+
 #****** checktree/get_dbwriter_status() ****************************************
 #  NAME
 #    get_dbwriter_status() -- get the status of the dbwriter
