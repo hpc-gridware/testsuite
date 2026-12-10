@@ -1700,7 +1700,36 @@ proc arco_dbwriter_install_prepare {} {
    return 0
 }
 
-proc arco_dbwriter_install_manual {{url_params ""} {db_protocol ""} {db_port ""}} {
+## @brief answer a question of the interactive dbwriter installation
+#
+# @param sp_id        the spawn id of inst_dbwriter
+# @param use_defaults 1: take the default of the question, 0: send the answer
+# @param answer       the answer
+#
+proc arco_dbwriter_install_answer {sp_id use_defaults answer} {
+   if {$use_defaults} {
+      send_to_spawn_id $sp_id ""
+   } else {
+      send_to_spawn_id $sp_id $answer
+   }
+}
+
+## @brief install the dbwriter with the interactive installation
+#
+# If url_params is "", an existing dbwriter.conf is used. Since 9.1.9 inst_dbwriter then asks
+# all questions with the settings of dbwriter.conf as defaults, and all questions are answered
+# with the default. The passwords are kept this way.
+#
+# @param url_params      additional JDBC URL parameters, see arco_dbwriter_install
+# @param db_protocol     Oracle only: the protocol of the connection, see arco_dbwriter_install
+# @param db_port         the port of the database, see arco_dbwriter_install
+# @param repeat_settings 1: answer "n" to "Are these settings correct?" once, and then all
+#                        repeated questions with the default, the settings just entered
+#                        (since 9.1.9)
+# @return 0 on success, != 0 on error
+#
+proc arco_dbwriter_install_manual {{url_params ""} {db_protocol ""} {db_port ""}
+                                   {repeat_settings 0}} {
    global CHECK_USER CHECK_DEBUG_LEVEL CHECK_INSTALL_RC
    global ts_config arco_config ts_host_config
 
@@ -1725,6 +1754,10 @@ proc arco_dbwriter_install_manual {{url_params ""} {db_protocol ""} {db_port ""}
 
    log_user 1
 
+    # answer the questions with their defaults, set when the existing dbwriter.conf is used and
+    # when the settings are repeated
+    set use_defaults 0
+    set settings_repeated 0
     set error_count 0
     while { $error_count == 0 } {
        if {$CHECK_DEBUG_LEVEL > 0} {
@@ -1816,47 +1849,48 @@ proc arco_dbwriter_install_manual {{url_params ""} {db_protocol ""} {db_port ""}
           }
           -i $sp_id "*nter your database type * >> " {
              set input [string range [get_database_type] 0 0 ]
-             send_to_spawn_id $sp_id $input
+             arco_dbwriter_install_answer $sp_id $use_defaults $input
              continue
           }
           -i $sp_id "*nter the name of your * host * >> " {
-             send_to_spawn_id $sp_id [get_database_host]
+             arco_dbwriter_install_answer $sp_id $use_defaults [get_database_host]
              continue
           }
           -i $sp_id "*nter the port of your * >> " {
              if {$db_port == ""} {
-                send_to_spawn_id $sp_id [get_database_port]
+                arco_dbwriter_install_answer $sp_id $use_defaults [get_database_port]
              } else {
-                send_to_spawn_id $sp_id $db_port
+                arco_dbwriter_install_answer $sp_id $use_defaults $db_port
              }
              continue
           }
           -i $sp_id "*nter the name of your * database * >> " {
-             send_to_spawn_id $sp_id [get_database_name]
+             arco_dbwriter_install_answer $sp_id $use_defaults [get_database_name]
              continue
           }
           -i $sp_id "*nter the additional JDBC URL parameters * >> " {
              if {$url_params == ""} {
-                send_to_spawn_id $sp_id "none"
+                arco_dbwriter_install_answer $sp_id $use_defaults "none"
              } else {
-                send_to_spawn_id $sp_id $url_params
+                arco_dbwriter_install_answer $sp_id $use_defaults $url_params
              }
              continue
           }
           -i $sp_id "*nter the protocol of the Oracle connection, tcp or tcps * >> " {
              if {$db_protocol == ""} {
-                send_to_spawn_id $sp_id "tcp"
+                arco_dbwriter_install_answer $sp_id $use_defaults "tcp"
              } else {
-                send_to_spawn_id $sp_id $db_protocol
+                arco_dbwriter_install_answer $sp_id $use_defaults $db_protocol
              }
              continue
           }
           -i $sp_id "*nter the name of the database user * >> " {
-             send_to_spawn_id $sp_id [get_arco_write_user]
+             arco_dbwriter_install_answer $sp_id $use_defaults [get_arco_write_user]
              continue
           }
           -i $sp_id "*nter the password of the database user >> " {
-             send_to_spawn_id $sp_id [get_arco_user_pwd]
+             # with the defaults, RETURN keeps the current password
+             arco_dbwriter_install_answer $sp_id $use_defaults [get_arco_user_pwd]
              continue
           }
           -i $sp_id "*etype the password >> " {
@@ -1871,6 +1905,7 @@ proc arco_dbwriter_install_manual {{url_params ""} {db_protocol ""} {db_port ""}
              if {$url_params == ""} {
                 # Test CS-2323: Repeat the dbwriter installation (menu item 60, arco_database_install, arco_dbwriter_install_manual
                 send_to_spawn_id $sp_id "y"
+                set use_defaults 1
              } else {
                 # new JDBC URL parameters need a new database connection setup
                 send_to_spawn_id $sp_id "n"
@@ -1887,11 +1922,11 @@ proc arco_dbwriter_install_manual {{url_params ""} {db_protocol ""} {db_port ""}
              continue
           }
           -i $sp_id "*nter the name of this database user * >> " {
-             send_to_spawn_id $sp_id [get_arco_read_user]
+             arco_dbwriter_install_answer $sp_id $use_defaults [get_arco_read_user]
              continue
           }
           -i $sp_id "*nter the interval between two dbwriter runs in seconds * >> " {
-             send_to_spawn_id $sp_id $arco_config(arco_dbwriter_interval)
+             arco_dbwriter_install_answer $sp_id $use_defaults $arco_config(arco_dbwriter_interval)
              continue
           }
           -i $sp_id "*nter the path of the dbwriter spool directory *>> " {
@@ -1903,24 +1938,32 @@ proc arco_dbwriter_install_manual {{url_params ""} {db_protocol ""} {db_port ""}
              continue
           }
           -i $sp_id "*nter the debug level of the dbwriter * >> " {
-             send_to_spawn_id $sp_id $arco_config(arco_dbwriter_debug_level)
+             arco_dbwriter_install_answer $sp_id $use_defaults \
+                $arco_config(arco_dbwriter_debug_level)
              continue
           }
           -i $sp_id "*nter the name of TABLESPACE for tables * >> " {
-             send_to_spawn_id $sp_id $arco_config(tablespace)
+             arco_dbwriter_install_answer $sp_id $use_defaults $arco_config(tablespace)
              continue
           }
           -i $sp_id "*nter the name of TABLESPACE for indexes * >> " {
-             send_to_spawn_id $sp_id $arco_config(tablespace_index)
+             arco_dbwriter_install_answer $sp_id $use_defaults $arco_config(tablespace_index)
              continue
           }
           -i $sp_id "*nter the name of the database schema * >> " {
              set input [get_database_schema]
-             send_to_spawn_id $sp_id $input
+             arco_dbwriter_install_answer $sp_id $use_defaults $input
              continue
           }
           -i $sp_id "Are * settings correct? (y/n) * >> " {
-             send_to_spawn_id $sp_id "y"
+             if {$repeat_settings && !$settings_repeated} {
+                ts_log_fine "repeating the questions, answering them with the defaults"
+                send_to_spawn_id $sp_id "n"
+                set settings_repeated 1
+                set use_defaults 1
+             } else {
+                send_to_spawn_id $sp_id "y"
+             }
              continue
           }
           -i $sp_id "start dbwriter at machine boot (y/n) * >> " {

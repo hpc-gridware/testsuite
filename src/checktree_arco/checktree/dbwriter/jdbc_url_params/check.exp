@@ -23,7 +23,11 @@
 #   installation passes and the dbwriter connects with them (PostgreSQL: the ApplicationName
 #   shows up in pg_stat_activity, MySQL: the program_name connection attribute shows up in
 #   performance_schema.session_connect_attrs)
-# - a reinstallation that reuses dbwriter.conf keeps them
+# - a reinstallation that reuses dbwriter.conf asks all questions with the settings of
+#   dbwriter.conf as defaults (CS-3444). Taking all defaults keeps the parameters, the passwords
+#   and DBWRITER_SQL_THRESHOLD, which the installer does not ask for.
+# - after "n" to "Are these settings correct?" the questions offer the settings just entered as
+#   defaults, taking them keeps the parameters
 # - a wrong parameter makes the connection test of the installation fail with the message
 #   of the JDBC driver
 # - the installer output and dbwriter.log show the value of a parameter whose name contains
@@ -64,6 +68,7 @@ set check_cleanup_function arco_jdbc_url_params_cleanup
 set check_functions {}
 lappend check_functions "arco_jdbc_url_params_install"
 lappend check_functions "arco_jdbc_url_params_reuse"
+lappend check_functions "arco_jdbc_url_params_repeat"
 lappend check_functions "arco_jdbc_url_params_wrong"
 lappend check_functions "arco_jdbc_url_params_tcps"
 
@@ -134,12 +139,21 @@ proc arco_jdbc_url_params_cleanup {} {
 # @return the URL, "" if dbwriter.conf has none or cannot be read
 #
 proc arco_jdbc_url_params_get_conf_url {} {
+   return [arco_jdbc_url_params_get_conf_value "DBWRITER_URL"]
+}
+
+## @brief read a setting of dbwriter.conf
+#
+# @param name the name of the setting
+# @return the value, "" on error
+#
+proc arco_jdbc_url_params_get_conf_value {name} {
    get_current_cluster_config_array ts_config
    global arco_config CHECK_USER
 
    set conf "$ts_config(product_root)/$ts_config(cell)/common/dbwriter.conf"
    set output [start_remote_prog $arco_config(dbwriter_host) $CHECK_USER "sed" \
-               "-n s/^DBWRITER_URL=//p $conf"]
+               "-n s/^$name=//p $conf"]
    if {$prg_exit_state != 0} {
       ts_log_severe "cannot read $conf:\n$output"
       return ""
@@ -321,13 +335,50 @@ proc arco_jdbc_url_params_install {} {
 ## @brief reinstall the dbwriter with the existing dbwriter.conf
 #
 # The interactive installation offers the existing dbwriter.conf, and the testsuite accepts
-# it. The parameters must survive the reinstallation.
+# it. The installer asks all questions with the settings of dbwriter.conf as defaults, and the
+# testsuite answers all of them with the default, also the password questions. The parameters,
+# the password and DBWRITER_SQL_THRESHOLD, which the installer does not ask for, must survive
+# the reinstallation.
 #
 proc arco_jdbc_url_params_reuse {} {
-   global arco_jdbc_url_params
+   get_current_cluster_config_array ts_config
+   global arco_jdbc_url_params arco_config CHECK_USER
+
+   set threshold 7
+   set conf "$ts_config(product_root)/$ts_config(cell)/common/dbwriter.conf"
+   set output [start_remote_prog $arco_config(dbwriter_host) $CHECK_USER "sed" \
+               "-i s/^DBWRITER_SQL_THRESHOLD=.*/DBWRITER_SQL_THRESHOLD=$threshold/ $conf"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot set DBWRITER_SQL_THRESHOLD in $conf:\n$output"
+      return
+   }
 
    if {[arco_dbwriter_install_manual] != 0} {
       ts_log_severe "the dbwriter reinstallation with the existing dbwriter.conf failed"
+      return
+   }
+   # the dbwriter runs, so it connected with the kept password
+   if {[arco_jdbc_url_params_verify $arco_jdbc_url_params(good)] != 0} {
+      return
+   }
+   set value [arco_jdbc_url_params_get_conf_value "DBWRITER_SQL_THRESHOLD"]
+   if {$value != $threshold} {
+      ts_log_severe "DBWRITER_SQL_THRESHOLD in dbwriter.conf is \"$value\" after the\
+                     reinstallation, expected \"$threshold\""
+   }
+}
+
+## @brief repeat the questions of the interactive installation
+#
+# Sets up the database connection with the parameters, answers "n" to "Are these settings
+# correct?", and answers the repeated questions with the defaults, which are the settings just
+# entered, also the database type and the passwords. The parameters must be in dbwriter.conf.
+#
+proc arco_jdbc_url_params_repeat {} {
+   global arco_jdbc_url_params
+
+   if {[arco_dbwriter_install_manual $arco_jdbc_url_params(good) "" "" 1] != 0} {
+      ts_log_severe "the dbwriter installation with repeated questions failed"
       return
    }
    arco_jdbc_url_params_verify $arco_jdbc_url_params(good)

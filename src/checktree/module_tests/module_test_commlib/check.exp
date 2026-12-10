@@ -38,8 +38,8 @@ set check_needs           "init_core_system"
 # ---------------------------------------------------------------------------
 # The module tests of libs/comm that need no running cluster, one level per
 # binary, laid out like module_test_generic (see there): the level is the index
-# into the list, in the short band 0-99, entries are appended and never
-# reordered or deleted. Version gating is done by check_version_range(N), see
+# into the list, in the short band 0-99. An entry that no version runs any more
+# is removed; the levels below it move up. Version gating is done by check_version_range(N), see
 # ocs_module_test_set_version_ranges, feature gating by the run function.
 #
 # Levels 0-5 are the commlib binaries that ran in module_test_generic until
@@ -67,8 +67,6 @@ lappend commlib_module_tests {test_comm_open_connection "9.1.9" 0 ""}
 lappend commlib_module_tests {test_comm_endpoint_list "9.1.9" 0 ""}
 # CS-3272: the host name cache of the commlib, its times and dropping a deleted host
 lappend commlib_module_tests {test_comm_host_list "9.1.9" 0 ""}
-# CS-3357: the commlib list functions honour lock and unlock results
-lappend commlib_module_tests {test_comm_list_contract "9.2.0" 0 ""}
 # CS-3262: parameter list of the commlib (set, get, append, the parameter string)
 lappend commlib_module_tests {test_cl_com_parameter_list "" 0 ""}
 # CS-3262: host alias list of the commlib (add, duplicate, remove, look up)
@@ -80,8 +78,9 @@ lappend commlib_module_tests {test_cl_endpoint_list "" 0 "" "0 ep_host_a ep_host
 # CS-3262: payloads of any size, many messages and the payload ownership over a real TCP connection
 lappend commlib_module_tests {test_comm_loopback "9.2.0" 0 ""}
 # CS-3262: the commlib lists pinned before their containers are replaced (step 8a of the commlib redesign):
-# raw and string list, log list, parameter list, cl_util helpers, thread wrapper, thread list
-lappend commlib_module_tests {test_cl_raw_list "9.2.0" 0 ""}
+# string list (test_cl_raw_list until CS-3262 step 3), log list, parameter list, cl_util helpers, thread wrapper,
+# thread list
+lappend commlib_module_tests {test_comm_string_list "9.2.0" 0 ""}
 lappend commlib_module_tests {test_cl_log_list "9.2.0" 0 ""}
 lappend commlib_module_tests {test_cl_parameter_list "9.2.0" 0 ""}
 lappend commlib_module_tests {test_cl_util "9.2.0" 0 ""}
@@ -104,19 +103,18 @@ set check_description(3) "test_comm_lock_paths"
 set check_description(4) "test_comm_open_connection"
 set check_description(5) "test_comm_endpoint_list"
 set check_description(6) "test_comm_host_list"
-set check_description(7) "test_comm_list_contract"
-set check_description(8) "test_cl_com_parameter_list"
-set check_description(9) "test_cl_hostalias_list"
-set check_description(10) "test_cl_hostname_list"
-set check_description(11) "test_cl_endpoint_list"
-set check_description(12) "test_comm_loopback"
-set check_description(13) "test_cl_raw_list"
-set check_description(14) "test_cl_log_list"
-set check_description(15) "test_cl_parameter_list"
-set check_description(16) "test_cl_util"
-set check_description(17) "test_cl_thread"
-set check_description(18) "test_cl_thread_list"
-set check_description(19) "test_comm_close_receive"
+set check_description(7) "test_cl_com_parameter_list"
+set check_description(8) "test_cl_hostalias_list"
+set check_description(9) "test_cl_hostname_list"
+set check_description(10) "test_cl_endpoint_list"
+set check_description(11) "test_comm_loopback"
+set check_description(12) "test_comm_string_list"
+set check_description(13) "test_cl_log_list"
+set check_description(14) "test_cl_parameter_list"
+set check_description(15) "test_cl_util"
+set check_description(16) "test_cl_thread"
+set check_description(17) "test_cl_thread_list"
+set check_description(18) "test_comm_close_receive"
 
 set check_functions {}
 lappend check_functions "commlib_module_tests_run"

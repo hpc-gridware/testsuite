@@ -39,7 +39,7 @@ set check_needs           "init_core_system"
 # ---------------------------------------------------------------------------
 # The module tests of the list library (libs/cull in 9.1, libs/tom in 9.2), one level per binary, laid out like
 # module_test_generic (see there): the level is the index into the list, in the
-# short band 0-99, entries are appended and never reordered or deleted.
+# short band 0-99. An entry that no version runs any more is removed; the levels below it move up.
 # Version gating is done by check_version_range(N), see ocs_module_test_set_version_ranges,
 # feature gating by the run function.
 # ---------------------------------------------------------------------------
@@ -53,45 +53,19 @@ lappend tom_module_tests {test_cull_list "" 0 "9.2.0"}
 lappend tom_module_tests {test_cull_observe "" 0 "9.2.0"}
 lappend tom_module_tests {test_cull_pack "" 0 "9.2.0"}
 lappend tom_module_tests {test_cull_enumeration "" 0 "9.2.0"}
-lappend tom_module_tests {test_cull_no_transfer "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_cull_sort "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_cull_access "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_cull_lookup "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_cull_db "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_cull_select_pack "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_cull_owner "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_cull_pack_format "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_cull_lazy "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_cull_descr "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_cull_plugin "9.2.0" 0 "9.2.0"}
 lappend tom_module_tests {test_tom_traits "9.2.0" 0 ""}
 lappend tom_module_tests {test_tom_handles "9.2.0" 0 ""}
 lappend tom_module_tests {test_tom_list "9.2.0" 0 ""}
-lappend tom_module_tests {test_tom_legacy "9.2.0" 0 "9.2.0"}
 lappend tom_module_tests {test_tom_unique "9.2.0" 0 ""}
 lappend tom_module_tests {test_tom_soft_path "9.2.0" 0 ""}
-lappend tom_module_tests {test_tom_ops_list "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_tom_ops_own "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_tom_ops_lookup "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_tom_ops_keyed "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_tom_ops_incr "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_tom_ops_select "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_tom_ops_sort "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_tom_ops_pack "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_tom_ops_dump "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_tom_ops_rest "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_tom_ops_free "9.2.0" 0 "9.2.0"}
-lappend tom_module_tests {test_tom_ops_layout "9.2.0" 0 "9.2.0"}
 lappend tom_module_tests {test_tom_ops_atomic "9.2.0" 0 ""}
 lappend tom_module_tests {test_tom_model "9.2.0" 0 ""}
 lappend tom_module_tests {test_tom_raw_access "9.2.0" 0 ""}
 lappend tom_module_tests {test_tom_raw_ops "9.2.0" 0 ""}
-# CS-3103: the old-vs-new comparison binaries above (test_tom_legacy, test_tom_ops_*) were replaced in 9.2.0 by
-# pure TOM tests; their levels stay, gated by max_version
 lappend tom_module_tests {test_tom_raw_build "9.2.0" 0 ""}
 lappend tom_module_tests {test_tom_free "9.2.0" 0 ""}
-# CS-3103: the CULL core tests above were renamed in 9.2.0 when the old list library was removed;
-# their levels stay, gated by max_version, and the 9.2 binaries follow
+# CS-3103: the CULL core tests of 9.1 above (max_version 9.2.0) were renamed in 9.2.0 when the old list library
+# was removed
 lappend tom_module_tests {test_tom_core_hash "9.2.0" 0 ""}
 lappend tom_module_tests {test_tom_core_list "9.2.0" 0 ""}
 lappend tom_module_tests {test_tom_core_pack "9.2.0" 0 ""}
@@ -122,57 +96,33 @@ set check_description(1) "test_cull_list"
 set check_description(2) "test_cull_observe"
 set check_description(3) "test_cull_pack"
 set check_description(4) "test_cull_enumeration"
-set check_description(5) "test_cull_no_transfer"
-set check_description(6) "test_cull_sort"
-set check_description(7) "test_cull_access"
-set check_description(8) "test_cull_lookup"
-set check_description(9) "test_cull_db"
-set check_description(10) "test_cull_select_pack"
-set check_description(11) "test_cull_owner"
-set check_description(12) "test_cull_pack_format"
-set check_description(13) "test_cull_lazy"
-set check_description(14) "test_cull_descr"
-set check_description(15) "test_cull_plugin"
-set check_description(16) "test_tom_traits"
-set check_description(17) "test_tom_handles"
-set check_description(18) "test_tom_list"
-set check_description(19) "test_tom_legacy"
-set check_description(20) "test_tom_unique"
-set check_description(21) "test_tom_soft_path"
-set check_description(22) "test_tom_ops_list"
-set check_description(23) "test_tom_ops_own"
-set check_description(24) "test_tom_ops_lookup"
-set check_description(25) "test_tom_ops_keyed"
-set check_description(26) "test_tom_ops_incr"
-set check_description(27) "test_tom_ops_select"
-set check_description(28) "test_tom_ops_sort"
-set check_description(29) "test_tom_ops_pack"
-set check_description(30) "test_tom_ops_dump"
-set check_description(31) "test_tom_ops_rest"
-set check_description(32) "test_tom_ops_free"
-set check_description(33) "test_tom_ops_layout"
-set check_description(34) "test_tom_ops_atomic"
-set check_description(35) "test_tom_model"
-set check_description(36) "test_tom_raw_access"
-set check_description(37) "test_tom_raw_ops"
-set check_description(38) "test_tom_raw_build"
-set check_description(39) "test_tom_free"
-set check_description(40) "test_tom_core_hash"
-set check_description(41) "test_tom_core_list"
-set check_description(42) "test_tom_core_pack"
-set check_description(43) "test_tom_core_enumeration"
-set check_description(44) "test_tom_core_no_transfer"
-set check_description(45) "test_tom_core_sort"
-set check_description(46) "test_tom_core_access"
-set check_description(47) "test_tom_core_lookup"
-set check_description(48) "test_tom_core_db"
-set check_description(49) "test_tom_core_select_pack"
-set check_description(50) "test_tom_core_owner"
-set check_description(51) "test_tom_core_pack_format"
-set check_description(52) "test_tom_core_lazy"
-set check_description(53) "test_tom_core_descr"
-set check_description(54) "test_tom_core_plugin"
-set check_description(55) "test_tom_howto"
+set check_description(5) "test_tom_traits"
+set check_description(6) "test_tom_handles"
+set check_description(7) "test_tom_list"
+set check_description(8) "test_tom_unique"
+set check_description(9) "test_tom_soft_path"
+set check_description(10) "test_tom_ops_atomic"
+set check_description(11) "test_tom_model"
+set check_description(12) "test_tom_raw_access"
+set check_description(13) "test_tom_raw_ops"
+set check_description(14) "test_tom_raw_build"
+set check_description(15) "test_tom_free"
+set check_description(16) "test_tom_core_hash"
+set check_description(17) "test_tom_core_list"
+set check_description(18) "test_tom_core_pack"
+set check_description(19) "test_tom_core_enumeration"
+set check_description(20) "test_tom_core_no_transfer"
+set check_description(21) "test_tom_core_sort"
+set check_description(22) "test_tom_core_access"
+set check_description(23) "test_tom_core_lookup"
+set check_description(24) "test_tom_core_db"
+set check_description(25) "test_tom_core_select_pack"
+set check_description(26) "test_tom_core_owner"
+set check_description(27) "test_tom_core_pack_format"
+set check_description(28) "test_tom_core_lazy"
+set check_description(29) "test_tom_core_descr"
+set check_description(30) "test_tom_core_plugin"
+set check_description(31) "test_tom_howto"
 
 set check_functions {}
 lappend check_functions "tom_module_tests_run"
