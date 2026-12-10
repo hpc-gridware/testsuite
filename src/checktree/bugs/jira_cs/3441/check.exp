@@ -28,6 +28,11 @@
 # with qmod -rj and the other one with qmod -rq of the orphaned queue instance. Both requests have to
 # succeed, both jobs have to become pending, and qmaster must not log a critical message. The host is
 # added again afterwards.
+# In 9.1 a host with a queue instance cannot be deleted, but the queue instance becomes orphaned when
+# the host is removed from the host groups of the queue. The orphaned queue instance is deleted with
+# the exit of its last task, and qmod -rq read it afterwards: qmaster crashed. The check runs that case
+# on every version: two jobs, the host is taken out of its host groups, qmod -rj of one job and
+# qmod -rq of the orphaned queue instance.
 
 # define global variable in this namespace
 global check_name
@@ -38,14 +43,15 @@ global check_functions
 global check_version_range
 global check_root_access_needs
 
-# 9.1 refuses to delete a host which still has a queue instance
-set check_version_range "9.2.0"
+# the orphaned queue instance is fixed in 9.1.9; 9.1 refuses to delete a host which still has a queue
+# instance, that part runs from 9.2.0 on
+set check_version_range {"9.1.9 9.2.0"}
 
 set check_root_access_needs "no"
 
 set check_name           "issue_3441"
 set check_category       "BUG QMOD RESCHEDULE VERIFIED"
-set check_description(0) "qmod -rj and qmod -rq of jobs on a deleted execution host reschedule the jobs"
+set check_description(0) "qmod -rj and qmod -rq of jobs on a deleted host or an orphaned queue reschedule the jobs"
 
 set check_needs          "init_core_system"
 
@@ -53,6 +59,7 @@ set check_setup_function issue_3441_setup
 set check_cleanup_function issue_3441_cleanup
 
 set check_functions {}
+lappend check_functions "issue_3441_reschedule_in_orphaned_queue"
 lappend check_functions "issue_3441_reschedule_on_deleted_host"
 
 # ---------------------------------------------------------------------------
@@ -64,9 +71,11 @@ lappend check_functions "issue_3441_reschedule_on_deleted_host"
 # @return 0 on success, 99 when the check cannot run on this cluster
 proc issue_3441_setup {} {
    global issue_3441_host issue_3441_file issue_3441_groups issue_3441_deleted issue_3441_messages
+   global issue_3441_orphan_objects
 
    set issue_3441_groups {}
    set issue_3441_deleted 0
+   set issue_3441_orphan_objects 0
 
    set issue_3441_host [host_conf_get_suited_hosts 1 {} {} {} 1]
    if {$issue_3441_host eq ""} {
@@ -105,7 +114,9 @@ proc issue_3441_setup {} {
 # @return none
 proc issue_3441_cleanup {} {
    global issue_3441_host issue_3441_file issue_3441_groups issue_3441_deleted issue_3441_messages
+   global issue_3441_orphan_objects
 
+   issue_3441_remove_orphan_objects
    delete_all_jobs 1 1
 
    if {$issue_3441_deleted} {
@@ -123,7 +134,7 @@ proc issue_3441_cleanup {} {
    wait_for_load_from_all_queues 120
 
    unset -nocomplain issue_3441_host issue_3441_file issue_3441_groups issue_3441_deleted
-   unset -nocomplain issue_3441_messages
+   unset -nocomplain issue_3441_messages issue_3441_orphan_objects
 }
 
 # ---------------------------------------------------------------------------
@@ -198,15 +209,116 @@ proc issue_3441_qmod {qmod_args} {
    return 0
 }
 
+## @brief delete the jobs, the queue and the host group of the orphaned queue instance case
+# @return none
+proc issue_3441_remove_orphan_objects {} {
+   global issue_3441_orphan_objects
+
+   if {!$issue_3441_orphan_objects} {
+      return
+   }
+   delete_all_jobs 1 1
+   wait_for_end_of_all_jobs 120
+   if {[get_queue_list queue_list] == 0 && [lsearch -exact $queue_list "issue_3441.q"] >= 0} {
+      del_queue "issue_3441.q" "" 1 1
+   }
+   if {[get_hostgroup_list group_list] == 0 && [lsearch -exact $group_list "@issue_3441"] >= 0} {
+      del_hostgroup "@issue_3441"
+   }
+   set issue_3441_orphan_objects 0
+}
+
+## @brief scan the qmaster messages file for critical messages logged after a given line
+# @param first_line the last line before the rescheduling
+# @return none
+proc issue_3441_check_critical_messages {first_line} {
+   set last_line [issue_3441_read_messages lines]
+   for {set i [expr $first_line + 1]} {$i <= $last_line} {incr i} {
+      if {[string match "*|C|*" $lines($i)]} {
+         ts_log_severe "qmaster logged a critical message while it rescheduled jobs:\n$lines($i)"
+      }
+   }
+}
+
 # ---------------------------------------------------------------------------
 # checks
 # ---------------------------------------------------------------------------
+
+## @brief orphan the queue instance of two running jobs, reschedule one with qmod -rj and one with qmod -rq
+# The check uses a queue of its own which reaches the host through a host group of its own, so that taking
+# the host out of that group orphans the queue instance in every version; all.q can reach the host through
+# a reserved host group. The orphaned queue instance is deleted with the exit of the last job, which
+# qmod -rq triggers.
+# @return none
+proc issue_3441_reschedule_in_orphaned_queue {} {
+   global issue_3441_host issue_3441_orphan_objects
+
+   set host $issue_3441_host
+   set queue "issue_3441.q@$host"
+
+   set issue_3441_orphan_objects 1
+   set hgrp(group_name) "@issue_3441"
+   set hgrp(hostlist) $host
+   if {[add_hostgroup "@issue_3441" hgrp] < 0} {
+      return
+   }
+   set q(rerun) "TRUE"
+   if {[add_queue "issue_3441.q" "@issue_3441" q] < 0} {
+      return
+   }
+   wait_for_load_from_all_queues 60
+
+   set job_args "-q $queue -o /dev/null -j y -b y sleep 1000"
+   set job_rj [submit_job "-N cs3441_orj $job_args"]
+   set job_rq [submit_job "-N cs3441_orq $job_args"]
+   if {$job_rj <= 0 || $job_rq <= 0} {
+      return
+   }
+   foreach job_id [list $job_rj $job_rq] {
+      if {[wait_for_jobstart $job_id "" 60] != 0} {
+         return
+      }
+   }
+
+   set output [start_sge_bin "qconf" "-dattr hostgroup hostlist $host @issue_3441"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot remove host $host from host group @issue_3441:\n$output"
+      return
+   }
+
+   set first_line [issue_3441_read_messages lines]
+   if {$first_line < 0} {
+      return
+   }
+
+   set state [get_queue_state $queue]
+   if {[string first "o" $state] < 0} {
+      ts_log_severe "queue instance $queue is in state \"$state\" after its host left the host group, expected \"o\""
+   }
+
+   if {[issue_3441_qmod "-rj $job_rj"] == 0} {
+      wait_for_jobpending $job_rj "" 60
+   }
+   if {[issue_3441_qmod "-rq $queue"] == 0} {
+      wait_for_jobpending $job_rq "" 60
+   }
+
+   issue_3441_check_critical_messages $first_line
+
+   # the same state for the next check function as after the setup
+   issue_3441_remove_orphan_objects
+}
 
 ## @brief delete the host of two running jobs, reschedule one with qmod -rj and one with qmod -rq
 #
 # @return none
 proc issue_3441_reschedule_on_deleted_host {} {
    global issue_3441_host issue_3441_groups issue_3441_deleted
+
+   if {![is_version_in_range "9.2.0"]} {
+      ts_log_fine "a host with a queue instance cannot be deleted before 9.2.0"
+      return
+   }
 
    set host $issue_3441_host
    set queue "all.q@$host"
@@ -258,10 +370,5 @@ proc issue_3441_reschedule_on_deleted_host {} {
       wait_for_jobpending $job_rq "" 60
    }
 
-   set last_line [issue_3441_read_messages lines]
-   for {set i [expr $first_line + 1]} {$i <= $last_line} {incr i} {
-      if {[string match "*|C|*" $lines($i)]} {
-         ts_log_severe "qmaster logged a critical message while it rescheduled jobs of a deleted host:\n$lines($i)"
-      }
-   }
+   issue_3441_check_critical_messages $first_line
 }

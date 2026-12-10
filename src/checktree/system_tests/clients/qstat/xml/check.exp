@@ -55,12 +55,16 @@ lappend check_functions "qstat_xml_listings"
 lappend check_functions "qstat_xml_alarm"
 lappend check_functions "qstat_xml_finished_jobs"
 lappend check_functions "qstat_xml_messages"
+lappend check_functions "qstat_xml_unknown_jobs"
+lappend check_functions "qstat_xml_invalid_bytes"
+lappend check_functions "qstat_xml_pe_tasks"
 
 # -------- local test procedures: initialization------------------------------
 
 proc qstat_xml_setup {} {
    get_current_cluster_config_array ts_config
    global qstat_xml_pe qstat_xml_schema qstat_xml_complex_backup qstat_xml_global_backup
+   global qstat_xml_tasks_pe
 
    if {![ts_xml_xmllint_available]} {
       ts_log_config "xmllint is not installed on [gethostname]"
@@ -73,6 +77,15 @@ proc qstat_xml_setup {} {
    set pe(slots) 10
    add_pe $qstat_xml_pe pe
    assign_queues_with_pe_object "all.q" "" $qstat_xml_pe
+
+   # a PE for jobs that start tasks with qrsh -inherit
+   set qstat_xml_tasks_pe "xml_tasks.pe"
+   set tasks_pe(slots) 10
+   set tasks_pe(control_slaves) "TRUE"
+   set tasks_pe(job_is_first_task) "FALSE"
+   set tasks_pe(allocation_rule) "\$round_robin"
+   add_pe $qstat_xml_tasks_pe tasks_pe
+   assign_queues_with_pe_object "all.q" "" $qstat_xml_tasks_pe
 
    # a consumable with a default request, qstat -r shows it as def_hard_request
    get_complex qstat_xml_complex_backup
@@ -87,18 +100,21 @@ proc qstat_xml_setup {} {
 proc qstat_xml_cleanup {} {
    get_current_cluster_config_array ts_config
    global qstat_xml_pe qstat_xml_schema qstat_xml_complex_backup qstat_xml_global_backup
+   global qstat_xml_tasks_pe
 
    delete_all_jobs
    wait_for_end_of_all_jobs
 
    unassign_queues_with_pe_object $qstat_xml_pe
    del_pe $qstat_xml_pe
+   unassign_queues_with_pe_object $qstat_xml_tasks_pe
+   del_pe $qstat_xml_tasks_pe
 
    host_restore_complex_values qstat_xml_global_backup
    reset_complex qstat_xml_complex_backup
 
    unset -nocomplain qstat_xml_pe qstat_xml_schema qstat_xml_complex_backup
-   unset -nocomplain qstat_xml_global_backup
+   unset -nocomplain qstat_xml_global_backup qstat_xml_tasks_pe
 }
 
 # -------- helpers ------------------------------------------------------------
@@ -474,12 +490,8 @@ proc qstat_xml_messages {} {
          ts_log_severe $msg
       }
 
-      # in 9.2.0 the job number lists of the messages are written as <job ids>, which is not
-      # well-formed XML (CS-3414)
       set sconf(schedd_job_info) "true"
-      if {![is_version_in_range "" "9.2.0"]} {
-         ts_log_fine "skipping qstat -j -xml with schedd_job_info true in this version"
-      } elseif {[set_schedd_config sconf] >= 0} {
+      if {[set_schedd_config sconf] >= 0} {
          # wait for a scheduling run that writes the messages of the job
          set end_time [expr [clock seconds] + [ts_scale_timeout 60]]
          set output ""
@@ -506,5 +518,138 @@ proc qstat_xml_messages {} {
 
    set sconf(schedd_job_info) $old_sconf(schedd_job_info)
    set_schedd_config sconf
+   qstat_xml_delete_jobs
+}
+
+## @brief qstat -j -xml for jobs that do not exist
+#
+proc qstat_xml_unknown_jobs {} {
+   global prg_exit_state
+
+   foreach job_list {"999999" "999999,999998" "qstat_xml_no_such_job*"} {
+      set output [start_sge_bin "qstat" "-j $job_list -xml"]
+      # from 9.2.0 on qstat reports an error for jobs that do not exist
+      if {![is_version_in_range "" "9.2.0"]} {
+         if {$prg_exit_state == 0} {
+            ts_log_severe "qstat -j $job_list -xml for jobs that do not exist exited with 0"
+         }
+         continue
+      }
+      if {$prg_exit_state != 0} {
+         ts_log_severe "qstat -j $job_list -xml failed:\n$output"
+      } elseif {[string first "<unknown_jobs" $output] < 0} {
+         ts_log_severe "qstat -j $job_list -xml shows no unknown_jobs:\n$output"
+      } elseif {![ts_xml_validate $output "qstat/detailed_job_info.xsd" error_text]} {
+         ts_log_severe "qstat -j $job_list -xml does not validate:\n$error_text\n$output"
+      } else {
+         ts_log_fine "qstat -j $job_list -xml validates against qstat/detailed_job_info.xsd"
+      }
+   }
+}
+
+## @brief qstat -j -xml for jobs with bytes XML does not allow
+#
+# QRSH_COMMAND of a qrsh job separates the command and its arguments with the byte 0xFF, the
+# options file invalid_bytes.opts sets an environment variable with a control character and
+# 0xFF. The output must be well-formed and valid: 0xFF is written as &#xFF;, the control
+# character as &#xFFFD;.
+#
+proc qstat_xml_invalid_bytes {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER CHECK_ACTUAL_TEST_PATH prg_exit_state
+
+   # -v QSTAT_XML_BYTES=a<0x01>b<0xFF>c
+   set args "-h -@ $CHECK_ACTUAL_TEST_PATH/invalid_bytes.opts -o /dev/null -j y -b y sleep 600"
+   set job_id [submit_job $args]
+   if {$job_id > 0} {
+      set output [qstat_xml_get_output $job_id]
+      if {$output != ""} {
+         if {[string first "<VA_value>a&#xFFFD;b&#xFF;c</VA_value>" $output] < 0} {
+            ts_log_severe "qstat -j $job_id -xml does not show a&#xFFFD;b&#xFF;c:\n$output"
+         }
+         set description "a job with a control character and 0xFF in its environment"
+         qstat_xml_validate_jobs $job_id $description
+      }
+   }
+
+   set host [lindex $ts_config(execd_nodes) 0]
+   set qrsh "$ts_config(product_root)/bin/[resolve_arch $host]/qrsh"
+   set qrsh_id [open_remote_spawn_process $host $CHECK_USER $qrsh \
+                   "-now no -N qstat_xml_qrsh sleep 600"]
+   # wait for the qrsh job to be submitted
+   set end_time [expr [clock seconds] + [ts_scale_timeout 60]]
+   set output ""
+   while {[clock seconds] < $end_time} {
+      set output [start_sge_bin "qstat" "-j qstat_xml_qrsh -xml"]
+      if {$prg_exit_state == 0 && [string first "QRSH_COMMAND" $output] >= 0} {
+         break
+      }
+      sleep_for_seconds 1
+   }
+   if {[string first "QRSH_COMMAND" $output] < 0} {
+      ts_log_severe "qstat -j qstat_xml_qrsh -xml shows no qrsh job:\n$output"
+   } else {
+      if {[string first "sleep&#xFF;600" $output] < 0} {
+         ts_log_severe "qstat -j qstat_xml_qrsh -xml does not show sleep&#xFF;600:\n$output"
+      }
+      qstat_xml_validate_jobs "qstat_xml_qrsh" "a qrsh job"
+   }
+
+   qstat_xml_delete_jobs
+   close_spawn_process $qrsh_id
+}
+
+## @brief qstat -t -xml for a parallel job with tasks
+#
+# pe_job.sh starts a task with qrsh -inherit for each slot of the job. qstat -t -xml and
+# qstat -f -t -xml must show the tasks with their id and state and validate against qstat.xsd.
+# The task id of a task is <number>.<host>, the master task has an empty one.
+#
+proc qstat_xml_pe_tasks {} {
+   get_current_cluster_config_array ts_config
+   global qstat_xml_tasks_pe prg_exit_state
+
+   set job_script "$ts_config(testsuite_root_dir)/scripts/pe_job.sh"
+   set task_script "$ts_config(testsuite_root_dir)/scripts/pe_task.sh"
+   set args "-pe $qstat_xml_tasks_pe 2 -o /dev/null -j y $job_script $task_script 1 600"
+   set job_id [submit_job $args]
+   if {$job_id <= 0} {
+      return
+   }
+   if {[wait_for_jobstart $job_id "" 60] != 0} {
+      qstat_xml_delete_jobs
+      return
+   }
+
+   # wait for the two tasks to be running
+   set end_time [expr [clock seconds] + [ts_scale_timeout 60]]
+   set output ""
+   set task_count 0
+   while {[clock seconds] < $end_time} {
+      set output [start_sge_bin "qstat" "-t -xml"]
+      if {$prg_exit_state == 0} {
+         set task_count [regexp -all {<task-id>[^<]+</task-id>} $output]
+         if {$task_count >= 2} {
+            break
+         }
+      }
+      sleep_for_seconds 1
+   }
+   if {$task_count < 2} {
+      ts_log_severe "qstat -t -xml does not show the 2 tasks of job $job_id:\n$output"
+   } else {
+      foreach options {"-t" "-f -t"} {
+         set output [start_sge_bin "qstat" "$options -xml"]
+         set task_count [regexp -all {<task-id>[^<]+</task-id>} $output]
+         set state_count [regexp -all {<task-state>r</task-state>} $output]
+         if {$task_count < 2 || $state_count < 2} {
+            set msg "qstat $options -xml shows $task_count task ids and $state_count running"
+            append msg " tasks of job $job_id instead of 2:\n$output"
+            ts_log_severe $msg
+         }
+         qstat_xml_validate_listing $options
+      }
+   }
+
    qstat_xml_delete_jobs
 }

@@ -1,0 +1,964 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_need_running_system
+global check_version_range
+
+# the comparisons were rewritten in 9.1.9
+set check_version_range "9.1.9"
+
+# define test's name and run level descriptions
+set check_name            "qstat_plain_xml"
+set check_category        "QSTAT VERIFIED"
+set check_description(0)  "compare the plain and the XML output of qstat"
+set check_root_access_needs "no"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function qstat_plain_xml_setup
+set check_cleanup_function qstat_plain_xml_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "qstat_plain_xml_job_listings"
+lappend check_functions "qstat_plain_xml_queue_listings"
+lappend check_functions "qstat_plain_xml_job_details"
+
+# the test cases of the RBAC specification each function performs (covers)
+# or verifies a precondition of (prepares), see doc/reports/format.md
+global check_test_cases
+set check_test_cases(qstat_plain_xml_job_listings)   {{PRC-01 covers}}
+set check_test_cases(qstat_plain_xml_queue_listings) {{PRC-01 covers}}
+set check_test_cases(qstat_plain_xml_job_details)    {{PRC-01 covers}}
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief create the objects and submit the jobs all comparisons look at
+#
+# The jobs cover the states and the columns of the qstat output: running sequential, array
+# and parallel jobs (the parallel one with tasks started by qrsh -inherit), a suspended job,
+# jobs on user and system hold, pending jobs that cannot be scheduled, a job with many
+# requests and a job whose queue went into error state. The comparisons start when all jobs
+# are in their final state, so that both outputs show the same.
+#
+proc qstat_plain_xml_setup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_HAVE_TDOM CHECK_USER prg_exit_state
+   global qstat_plain_xml_pe qstat_plain_xml_project qstat_plain_xml_error_queue
+   global qstat_plain_xml_schedd_backup qstat_plain_xml_jobs
+   global qstat_plain_xml_format
+
+   if {$CHECK_HAVE_TDOM == 0} {
+      ts_log_config "the tDOM TCL package is not installed"
+      return 99
+   }
+
+   # the XML output option, -xml was replaced by -fmt xml in 9.2.0
+   if {[is_version_in_range "9.2.0"]} {
+      set qstat_plain_xml_format "-fmt xml"
+   } else {
+      set qstat_plain_xml_format "-xml"
+   }
+
+   set qstat_plain_xml_jobs [dict create]
+
+   # job messages for qstat -j
+   get_schedd_config qstat_plain_xml_schedd_backup
+   set schedd_conf(schedd_job_info) "true"
+   set_schedd_config schedd_conf
+
+   # a PE whose jobs start tasks with qrsh -inherit
+   set qstat_plain_xml_pe "plain_xml.pe"
+   set pe(slots) 20
+   set pe(allocation_rule) "\$round_robin"
+   set pe(control_slaves) "TRUE"
+   set pe(job_is_first_task) "FALSE"
+   add_pe $qstat_plain_xml_pe pe
+   assign_queues_with_pe_object "all.q" "" $qstat_plain_xml_pe
+
+   # a project name longer than the project column of qstat -ext
+   set qstat_plain_xml_project "plain_xml_project_long"
+   add_project $qstat_plain_xml_project
+
+   # a queue that goes into error state: its prolog does not exist
+   set host [lindex [host_conf_get_suited_hosts] 0]
+   set qstat_plain_xml_error_queue "plain_xml_error.q"
+   set queue_conf(prolog) "/non/existent/prolog"
+   set queue_conf(slots) 1
+   add_queue $qstat_plain_xml_error_queue $host queue_conf
+
+   set sleep "-o /dev/null -j y -b y sleep 10000"
+   set job_script "$ts_config(testsuite_root_dir)/scripts/pe_job.sh"
+   set task_script "$ts_config(testsuite_root_dir)/scripts/pe_task.sh"
+   set submits {}
+   lappend submits running "-N running -P $qstat_plain_xml_project $sleep"
+   lappend submits array "-N array -t 1-2 $sleep"
+   lappend submits pe_tasks \
+      "-N pe_tasks -pe $qstat_plain_xml_pe 2 -o /dev/null -j y $job_script $task_script 1 10000"
+   lappend submits suspended "-N suspended $sleep"
+   lappend submits long_name "-N plain_xml_long_job_name $sleep"
+   lappend submits user_hold "-N user_hold -h $sleep"
+   lappend submits system_hold "-N system_hold $sleep"
+   lappend submits pending_array "-N pend_array -t 1-3 -l arch=none $sleep"
+   lappend submits pending_priority "-N pend_prio -p -100 -l arch=none $sleep"
+   foreach {name args} $submits {
+      set job_id [submit_job $args]
+      if {$job_id <= 0} {
+         return
+      }
+      dict set qstat_plain_xml_jobs $name $job_id
+   }
+   set running [dict get $qstat_plain_xml_jobs running]
+   set args "-N requests -l arch=none,h_rt=10000 -soft -l h_vmem=1G -q all.q -hard -q all.q"
+   append args " -hold_jid $running -pe $qstat_plain_xml_pe 1-2 $sleep"
+   set job_id [submit_job $args]
+   if {$job_id <= 0} {
+      return
+   }
+   dict set qstat_plain_xml_jobs requests $job_id
+   set job_id [submit_job "-N error -q $qstat_plain_xml_error_queue $sleep"]
+   if {$job_id <= 0} {
+      return
+   }
+   dict set qstat_plain_xml_jobs error $job_id
+
+   foreach name {running array pe_tasks suspended long_name} {
+      if {[wait_for_jobstart [dict get $qstat_plain_xml_jobs $name] "" 60] != 0} {
+         return
+      }
+   }
+   suspend_job [dict get $qstat_plain_xml_jobs suspended]
+   set output [start_sge_bin "qhold" "-h s [dict get $qstat_plain_xml_jobs system_hold]"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qhold -h s failed:\n$output"
+      return
+   }
+   if {[wait_for_queue_state "$qstat_plain_xml_error_queue@$host" "E" 60] == -1} {
+      return
+   }
+   qstat_plain_xml_wait_for_pe_tasks [dict get $qstat_plain_xml_jobs pe_tasks]
+}
+
+## @brief delete the jobs and the objects of the setup
+#
+proc qstat_plain_xml_cleanup {} {
+   get_current_cluster_config_array ts_config
+   global qstat_plain_xml_pe qstat_plain_xml_project qstat_plain_xml_error_queue
+   global qstat_plain_xml_schedd_backup qstat_plain_xml_jobs
+   global qstat_plain_xml_format
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+
+   del_queue $qstat_plain_xml_error_queue "" 1 1
+   unassign_queues_with_pe_object $qstat_plain_xml_pe
+   del_pe $qstat_plain_xml_pe
+   del_project $qstat_plain_xml_project
+   set_schedd_config qstat_plain_xml_schedd_backup
+
+   unset -nocomplain qstat_plain_xml_pe qstat_plain_xml_project qstat_plain_xml_error_queue
+   unset -nocomplain qstat_plain_xml_schedd_backup qstat_plain_xml_jobs
+   unset -nocomplain qstat_plain_xml_format
+}
+
+# -------- helpers: setup -----------------------------------------------------
+
+## @brief wait for the two tasks of the parallel job to be running
+#
+# @param job_id the parallel job
+#
+proc qstat_plain_xml_wait_for_pe_tasks {job_id} {
+   global prg_exit_state qstat_plain_xml_format
+
+   set end_time [expr [clock seconds] + [ts_scale_timeout 60]]
+   set output ""
+   while {[clock seconds] < $end_time} {
+      set output [start_sge_bin "qstat" "-t $qstat_plain_xml_format"]
+      if {$prg_exit_state == 0 && [regexp -all {<task-id>[^<]+</task-id>} $output] >= 2} {
+         return
+      }
+      sleep_for_seconds 1
+   }
+   ts_log_severe "the 2 tasks of job $job_id do not run:\n$output"
+}
+
+# -------- helpers: the plain output rendered from the XML output -------------
+#
+# The plain output is rendered from the XML output and the two are compared line by line,
+# with any whitespace between the values. A value of a rendered line can be
+#   ~noload      the load of a queue without a value: -NA- (no value) or --- (the default value)
+#   ~cpu:<secs>  a task's cpu usage, [days:]hours:minutes:seconds.fraction, within 0.1 s
+
+## @brief the flags of a qstat command line that select the columns of the plain output
+#
+# @param options the qstat options
+# @return a dict with the keys ext urg pri tasks full group_t r
+#
+proc qstat_plain_xml_flags {options} {
+   set flags [dict create ext 0 urg 0 pri 0 tasks 0 full 0 group_t 0 r 0]
+   foreach opt $options {
+      switch -- $opt {
+         "-ext" {dict set flags ext 1}
+         "-urg" {dict set flags urg 1}
+         "-pri" {dict set flags pri 1}
+         "-r" {dict set flags r 1}
+         "-t" {
+            dict set flags tasks 1
+            dict set flags group_t 1
+         }
+         "-f" -
+         "-F" -
+         "-explain" -
+         "-qs" {dict set flags full 1}
+      }
+   }
+   if {[string first "-g t" $options] >= 0} {
+      dict set flags group_t 1
+   }
+   return $flags
+}
+
+## @brief the columns of a job line of the plain output, in their order
+#
+# A column is a list of its name and whether it belongs to the job: those are left blank in
+# a line that continues the job of the line before.
+#
+# @param flags the flags from qstat_plain_xml_flags
+# @return the list of columns
+#
+proc qstat_plain_xml_job_columns {flags} {
+   set ext [dict get $flags ext]
+   set urg [dict get $flags urg]
+   set pri [dict get $flags pri]
+   set tasks [dict get $flags tasks]
+
+   set columns {{job-ID 1} {prior 1}}
+   if {$pri || $urg} {
+      lappend columns {nurg 1}
+   }
+   if {$pri} {
+      lappend columns {npprior 1}
+   }
+   if {$pri || $ext} {
+      lappend columns {ntckts 1}
+   }
+   if {$urg} {
+      lappend columns {urg 1} {rrcontr 1} {wtcontr 1} {dlcontr 1}
+   }
+   if {$pri} {
+      lappend columns {ppri 1}
+   }
+   lappend columns {name 1} {user 1}
+   if {$ext} {
+      lappend columns {project 1} {department 1}
+   }
+   lappend columns {state 1}
+   if {!$ext || $tasks || $urg || $pri} {
+      lappend columns {time 1}
+   }
+   if {$urg} {
+      lappend columns {deadline 1}
+   }
+   if {$ext} {
+      foreach column {cpu mem io tckts ovrts otckt ftckt stckt share} {
+         lappend columns [list $column 0]
+      }
+   }
+   if {![dict get $flags full]} {
+      lappend columns {queue 0}
+   }
+   if {[dict get $flags group_t]} {
+      lappend columns {master 0}
+   } else {
+      lappend columns {slots 0}
+   }
+   lappend columns {ja-task-ID 0}
+   if {$tasks} {
+      foreach column {task-ID task-state task-cpu task-mem task-io task-stat} {
+         lappend columns [list $column 0]
+      }
+   }
+   return $columns
+}
+
+## @brief the text of the first child element of a name
+#
+# @param node the parent element
+# @param name the name of the child element
+# @return its text, "" if there is none
+#
+proc qstat_plain_xml_text {node name} {
+   set children [$node selectNodes $name]
+   if {[llength $children] == 0} {
+      return ""
+   }
+   return [[lindex $children 0] text]
+}
+
+## @brief whether an element has a child element of a name
+#
+# @param node the parent element
+# @param name the name of the child element
+# @return 1 if it has one, 0 otherwise
+#
+proc qstat_plain_xml_has {node name} {
+   return [expr {[llength [$node selectNodes $name]] > 0}]
+}
+
+## @brief a time of the XML output as the job lines of the plain output show it
+#
+# @param value the time, ISO 8601 with microseconds
+# @return the time as YYYY-MM-DD HH:MM:SS, "" for ""
+#
+proc qstat_plain_xml_time {value} {
+   if {$value == ""} {
+      return ""
+   }
+   return [string map {T " "} [string range $value 0 18]]
+}
+
+## @brief the value of a usage column of a job line
+#
+# @param node the job_list element
+# @param name the name of the usage element
+# @param seconds 1 to show the value as days:hours:minutes:seconds
+# @return the value, NA for a running job without the value, "" otherwise
+#
+proc qstat_plain_xml_usage {node name {seconds 0}} {
+   if {[qstat_plain_xml_has $node $name]} {
+      set value [qstat_plain_xml_text $node $name]
+      if {$seconds} {
+         set secs [expr {int($value)}]
+         set days [expr {$secs / 86400}]
+         set hours [expr {($secs % 86400) / 3600}]
+         set minutes [expr {($secs % 3600) / 60}]
+         set value [format "%d:%02d:%02d:%02d" $days $hours $minutes [expr {$secs % 60}]]
+      }
+      return $value
+   }
+   if {[$node getAttribute state ""] == "running"} {
+      return "NA"
+   }
+   return ""
+}
+
+## @brief the value of a column of a job line, rendered from a job_list element
+#
+# @param node the job_list element
+# @param column the column name from qstat_plain_xml_job_columns
+# @return the value, "" if the plain output leaves the column empty
+#
+proc qstat_plain_xml_job_value {node column} {
+   switch -- $column {
+      "job-ID" {return [qstat_plain_xml_text $node JB_job_number]}
+      "prior" {return [qstat_plain_xml_text $node JAT_prio]}
+      "nurg" {return [qstat_plain_xml_text $node JB_nurg]}
+      "ntckts" {return [qstat_plain_xml_text $node JAT_ntix]}
+      "npprior" {return [qstat_plain_xml_text $node JB_nppri]}
+      "urg" {return [qstat_plain_xml_text $node JB_urg]}
+      "rrcontr" {return [qstat_plain_xml_text $node JB_rrcontr]}
+      "wtcontr" {return [qstat_plain_xml_text $node JB_wtcontr]}
+      "dlcontr" {return [qstat_plain_xml_text $node JB_dlcontr]}
+      "ppri" {return [qstat_plain_xml_text $node JB_priority]}
+      "name" {return [string range [qstat_plain_xml_text $node JB_name] 0 9]}
+      "user" {return [string range [qstat_plain_xml_text $node JB_owner] 0 11]}
+      "project" -
+      "department" {
+         set value [qstat_plain_xml_text $node "JB_$column"]
+         if {$value == ""} {
+            set value "NA"
+         }
+         if {$column == "project"} {
+            return [string range $value 0 15]
+         }
+         return [string range $value 0 9]
+      }
+      "state" {return [string range [qstat_plain_xml_text $node state] 0 4]}
+      "time" {
+         if {[qstat_plain_xml_has $node JAT_start_time]} {
+            return [qstat_plain_xml_time [qstat_plain_xml_text $node JAT_start_time]]
+         }
+         return [qstat_plain_xml_time [qstat_plain_xml_text $node JAT_submission_time]]
+      }
+      "deadline" {return [qstat_plain_xml_time [qstat_plain_xml_text $node JB_deadline]]}
+      "cpu" {return [qstat_plain_xml_usage $node cpu_usage 1]}
+      "mem" {return [qstat_plain_xml_usage $node mem_usage]}
+      "io" {return [qstat_plain_xml_usage $node io_usage]}
+      "tckts" {return [qstat_plain_xml_text $node tickets]}
+      "ovrts" {return [qstat_plain_xml_text $node JB_override_tickets]}
+      "otckt" {return [qstat_plain_xml_text $node otickets]}
+      "ftckt" {return [qstat_plain_xml_text $node ftickets]}
+      "stckt" {return [qstat_plain_xml_text $node stickets]}
+      "share" {
+         if {![qstat_plain_xml_has $node JAT_share]} {
+            return ""
+         }
+         return [format "%.2f" [qstat_plain_xml_text $node JAT_share]]
+      }
+      "queue" {return [qstat_plain_xml_text $node queue_name]}
+      "master" {return [qstat_plain_xml_text $node master]}
+      "slots" {return [qstat_plain_xml_text $node slots]}
+      "ja-task-ID" {return [qstat_plain_xml_text $node tasks]}
+      "task-ID" {return [qstat_plain_xml_text $node task-id]}
+      "task-state" {return [qstat_plain_xml_text $node task-state]}
+      "task-cpu" {
+         if {![qstat_plain_xml_has $node cpu-usage]} {
+            return ""
+         }
+         return "~cpu:[qstat_plain_xml_text $node cpu-usage]"
+      }
+      "task-mem" {return [qstat_plain_xml_text $node mem-usage]}
+      "task-io" {return [qstat_plain_xml_text $node io-usage]}
+      "task-stat" {return [qstat_plain_xml_text $node stat]}
+   }
+   return "<unknown column $column>"
+}
+
+## @brief the -r lines of a job, rendered from its job_list element
+#
+# Consecutive requests of one kind are one line (queues, predecessors) or one line each
+# (resources, the first with the label).
+#
+# @param node the job_list element
+# @return the lines
+#
+proc qstat_plain_xml_r_lines {node} {
+   set labels [dict create \
+      hard_request "Hard Resources:" \
+      master_hard_request "Master Hard Resources:" \
+      slave_hard_request "Slave Hard Resources:" \
+      soft_request "Soft Resources:" \
+      hard_req_queue "Hard requested queues:" \
+      master_hard_req_queue "Master task hard requested queues:" \
+      slave_hard_req_queue "Slave task hard requested queues:" \
+      soft_req_queue "Soft requested queues:" \
+      predecessor_jobs_req "Predecessor Jobs (request):" \
+      predecessor_jobs "Predecessor Jobs:" \
+      ad_predecessor_jobs_req "Predecessor Array Jobs (request):" \
+      ad_predecessor_jobs "Predecessor Array Jobs:"]
+
+   set lines {}
+   set last ""
+   foreach child [$node childNodes] {
+      set name [$child nodeName]
+      set value [$child text]
+      set same [expr {$name == $last}]
+      set last $name
+      switch -- $name {
+         "full_job_name" {lappend lines "Full jobname: $value"}
+         "requested_pe" {lappend lines "Requested PE: [$child getAttribute name] $value"}
+         "granted_pe" {lappend lines "Granted PE: [$child getAttribute name] $value"}
+         "binding" {lappend lines "Binding: $value"}
+         "def_hard_request" {lappend lines "[$child getAttribute name]=$value (default)"}
+         "hard_request" -
+         "master_hard_request" -
+         "slave_hard_request" -
+         "soft_request" {
+            set request "[$child getAttribute name]=$value"
+            if {$name != "soft_request"} {
+               append request " ([$child getAttribute resource_contribution])"
+            }
+            if {$same} {
+               lappend lines $request
+            } else {
+               lappend lines "[dict get $labels $name] $request"
+            }
+         }
+         default {
+            if {![dict exists $labels $name]} {
+               continue
+            }
+            if {$same} {
+               set lines [lreplace $lines end end "[lindex $lines end], $value"]
+            } else {
+               lappend lines "[dict get $labels $name] $value"
+            }
+         }
+      }
+   }
+   return $lines
+}
+
+## @brief the job lines of a list of job_list elements
+#
+# A job line has the job columns left blank if it shows the same job, array task and queue
+# as the line before (the slots of a parallel job with -g t).
+#
+# @param nodes the job_list elements in document order
+# @param flags the flags from qstat_plain_xml_flags
+# @return the lines
+#
+proc qstat_plain_xml_job_lines {nodes flags} {
+   set columns [qstat_plain_xml_job_columns $flags]
+   set lines {}
+   set last_key ""
+   foreach node $nodes {
+      set key [list [qstat_plain_xml_text $node JB_job_number] \
+                    [qstat_plain_xml_text $node tasks] [qstat_plain_xml_text $node queue_name]]
+      set continued [expr {$key == $last_key}]
+      set last_key $key
+      set values {}
+      foreach column $columns {
+         lassign $column name job_column
+         if {$continued && $job_column} {
+            continue
+         }
+         set value [qstat_plain_xml_job_value $node $name]
+         if {$value != ""} {
+            lappend values $value
+         }
+      }
+      lappend lines [join $values " "]
+      if {[dict get $flags r]} {
+         set lines [concat $lines [qstat_plain_xml_r_lines $node]]
+      }
+   }
+   return $lines
+}
+
+## @brief the lines of qstat -f, -F, -qs or -explain: queues with their jobs, then the others
+#
+# @param root the document element of the XML output
+# @param flags the flags from qstat_plain_xml_flags
+# @return the lines
+#
+proc qstat_plain_xml_full_lines {root flags} {
+   set lines {}
+   foreach queue [$root selectNodes {queue_info/Queue-List}] {
+      # the plain output cuts the queue name to 30 characters, unless SGE_LONG_QNAMES is set
+      set name [string range [qstat_plain_xml_text $queue name] 0 29]
+      set values [list $name [qstat_plain_xml_text $queue qtype]]
+      set slots "[qstat_plain_xml_text $queue slots_resv]/[qstat_plain_xml_text $queue slots_used]"
+      lappend values "$slots/[qstat_plain_xml_text $queue slots_total]"
+      if {[qstat_plain_xml_has $queue load_avg]} {
+         lappend values [format "%.2f" [qstat_plain_xml_text $queue load_avg]]
+      } else {
+         lappend values "~noload"
+      }
+      foreach name {arch state} {
+         set value [qstat_plain_xml_text $queue $name]
+         if {$value != ""} {
+            lappend values $value
+         }
+      }
+      lappend lines [join $values " "]
+      foreach resource [$queue selectNodes resource] {
+         set line "[$resource getAttribute type]:[$resource getAttribute name]=[$resource text]"
+         if {[$resource hasAttribute details]} {
+            append line " ([$resource getAttribute details])"
+         }
+         lappend lines $line
+      }
+      foreach message [$queue selectNodes message] {
+         lappend lines [$message text]
+      }
+      set lines [concat $lines [qstat_plain_xml_job_lines [$queue selectNodes job_list] $flags]]
+   }
+   set pending [$root selectNodes {job_info/job_list}]
+   return [concat $lines [qstat_plain_xml_job_lines $pending $flags]]
+}
+
+## @brief the lines of qstat -g c, rendered from the XML output
+#
+# @param root the document element of the XML output
+# @return the lines
+#
+proc qstat_plain_xml_cluster_queue_lines {root} {
+   set lines {}
+   foreach cq [$root selectNodes cluster_queue_summary] {
+      set values [list [qstat_plain_xml_text $cq name]]
+      if {[qstat_plain_xml_has $cq load]} {
+         lappend values [format "%.2f" [qstat_plain_xml_text $cq load]]
+      } else {
+         lappend values "-NA-"
+      }
+      foreach name {used resv available total temp_disabled manual_intervention} {
+         lappend values [qstat_plain_xml_text $cq $name]
+      }
+      lappend lines [join $values " "]
+   }
+   return $lines
+}
+
+## @brief the lines of the plain output that have values, the values separated by one blank
+#
+# Leaves out the headers, the separator and section lines and the -r lines the XML output
+# does not have on purpose (Master Queue, Checkpoint Env.).
+#
+# @param plain the plain output
+# @return the lines
+#
+proc qstat_plain_xml_plain_lines {plain} {
+   set lines {}
+   foreach line [split $plain "\n"] {
+      set values [regexp -all -inline {\S+} $line]
+      if {[llength $values] == 0} {
+         continue
+      }
+      set text [join $values " "]
+      if {[regexp {^[-#]+$} [lindex $values 0]] ||
+          [lsearch -exact {job-ID queuename} [lindex $values 0]] >= 0 ||
+          [string match "CLUSTER QUEUE *" $text] ||
+          [string match "- PENDING JOBS *" $text] ||
+          [string match "Master Queue: *" $text] ||
+          [string match "Checkpoint Env.: *" $text]} {
+         continue
+      }
+      lappend lines $text
+   }
+   return $lines
+}
+
+## @brief whether a plain line matches a rendered line
+#
+# @param plain the plain line
+# @param rendered the line rendered from the XML output, see the patterns above
+# @return 1 if they match, 0 otherwise
+#
+proc qstat_plain_xml_line_matches {plain rendered} {
+   set plain_values [split $plain " "]
+   set rendered_values [regexp -all -inline {\S+} $rendered]
+   set i 0
+   foreach expected $rendered_values {
+      if {$i >= [llength $plain_values]} {
+         return 0
+      }
+      set actual [lindex $plain_values $i]
+      incr i
+      if {$expected == $actual} {
+         continue
+      }
+      if {$expected == "~noload" && ($actual == "-NA-" || $actual == "---")} {
+         continue
+      }
+      if {[string match "~cpu:*" $expected]} {
+         set seconds 0.0
+         foreach part [split $actual ":"] {
+            if {![string is double -strict $part]} {
+               return 0
+            }
+            set seconds [expr {$seconds * 60 + $part}]
+         }
+         if {abs($seconds - [string range $expected 5 end]) < 0.1} {
+            continue
+         }
+      }
+      return 0
+   }
+   return [expr {$i == [llength $plain_values]}]
+}
+
+## @brief the differences of the plain and the XML output of one qstat call
+#
+# @param options the qstat options
+# @param plain the plain output
+# @param xml the XML output
+# @return "" if they agree, otherwise the first differing lines
+#
+proc qstat_plain_xml_differences {options plain xml} {
+   if {[catch {dom parse $xml} doc]} {
+      return "the XML output is not well-formed: $doc"
+   }
+   set root [$doc documentElement]
+   set flags [qstat_plain_xml_flags $options]
+   if {[string first "-g c" $options] >= 0} {
+      set rendered [qstat_plain_xml_cluster_queue_lines $root]
+   } elseif {[dict get $flags full]} {
+      set rendered [qstat_plain_xml_full_lines $root $flags]
+   } else {
+      set rendered [qstat_plain_xml_job_lines [$root selectNodes {//job_list}] $flags]
+   }
+   $doc delete
+   set lines [qstat_plain_xml_plain_lines $plain]
+
+   set result ""
+   set differences 0
+   set count [expr {max([llength $rendered], [llength $lines])}]
+   for {set i 0} {$i < $count && $differences < 5} {incr i} {
+      set line [lindex $lines $i]
+      set expected [lindex $rendered $i]
+      if {![qstat_plain_xml_line_matches $line $expected]} {
+         append result "line [expr {$i + 1}]:\n   plain: $line\n   XML:   $expected\n"
+         incr differences
+      }
+   }
+   return $result
+}
+
+## @brief compare the plain and the XML output of qstat
+#
+# The two outputs come from two qstat calls. A value can change between them, e.g. the load
+# with a new load report, so a difference is only reported if it remains in three tries.
+#
+# @param options the qstat options
+# @return 1 if they agree, 0 otherwise (logged)
+#
+proc qstat_plain_xml_compare {options} {
+   global prg_exit_state qstat_plain_xml_format
+
+   for {set try 1} {$try <= 3} {incr try} {
+      set plain [start_sge_bin "qstat" $options]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "qstat $options failed:\n$plain"
+         return 0
+      }
+      set xml [start_sge_bin "qstat" "$options $qstat_plain_xml_format"]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "qstat $options $qstat_plain_xml_format failed:\n$xml"
+         return 0
+      }
+      set differences [qstat_plain_xml_differences $options $plain $xml]
+      if {$differences == ""} {
+         ts_log_fine "the plain and the XML output of qstat $options agree"
+         return 1
+      }
+      ts_log_fine "try $try: the plain and the XML output of qstat $options differ:\n$differences"
+      sleep_for_seconds 1
+   }
+   set msg "the plain and the XML output of qstat $options differ:\n$differences\n"
+   append msg "plain output:\n$plain\nXML output:\n$xml"
+   ts_log_severe $msg
+   return 0
+}
+
+# -------- helpers: qstat -j --------------------------------------------------
+
+## @brief the values of the plain output of qstat -j <job>, by key
+#
+# The scheduling info lines are the value of the key "scheduling info", one message each.
+#
+# @param plain the plain output
+# @return a dict of the key and its value, the values separated by one blank
+#
+proc qstat_plain_xml_j_plain_values {plain} {
+   set values [dict create]
+   set messages {}
+   set in_messages 0
+   foreach line [split $plain "\n"] {
+      set text [join [regexp -all -inline {\S+} $line] " "]
+      if {$text == "" || [regexp {^=+$} $text]} {
+         continue
+      }
+      if {[string match "scheduling info: *" $text]} {
+         set in_messages 1
+         set text [string range $text 17 end]
+      }
+      if {$in_messages} {
+         lappend messages $text
+         continue
+      }
+      set colon [string first ":" $text]
+      if {$colon > 0} {
+         dict set values [string range $text 0 [expr {$colon - 1}]] \
+                         [string trim [string range $text [expr {$colon + 1}] end]]
+      }
+   }
+   dict set values "scheduling info" $messages
+   return $values
+}
+
+## @brief the value of a key of qstat -j <job>, rendered from the XML output
+#
+# @param job the element of the job in the XML output
+# @param root the document element of the XML output
+# @param key the key of the plain output
+# @return the value, "" if the plain output does not show the key
+#
+proc qstat_plain_xml_j_value {job root key} {
+   switch -- $key {
+      "job_number" -
+      "exec_file" -
+      "owner" -
+      "uid" -
+      "group" -
+      "gid" -
+      "account" -
+      "job_name" -
+      "jobshare" -
+      "script_file" -
+      "project" -
+      "department" {
+         return [qstat_plain_xml_text $job "JB_$key"]
+      }
+      "submit_cmd_line" {return [qstat_plain_xml_text $job JB_submission_command_line]}
+      "submission_time" {
+         return [string map {T " "} [qstat_plain_xml_text $job JB_submission_time]]
+      }
+      "priority" {
+         set priority [qstat_plain_xml_text $job JB_priority]
+         if {$priority == ""} {
+            return ""
+         }
+         return [expr {$priority - 1024}]
+      }
+      "notify" {return [string toupper [qstat_plain_xml_text $job JB_notify]]}
+      "merge" {
+         if {[qstat_plain_xml_text $job JB_merge_stderr] == "true"} {
+            return "y"
+         }
+         return ""
+      }
+      "mail_list" {
+         set values {}
+         foreach element [$job selectNodes {JB_mail_list/element}] {
+            set user [qstat_plain_xml_text $element MR_user]
+            lappend values "$user@[qstat_plain_xml_text $element MR_host]"
+         }
+         return [join $values ","]
+      }
+      "job_args" {
+         set values {}
+         foreach element [$job selectNodes {JB_job_args/element}] {
+            lappend values [qstat_plain_xml_text $element ST_name]
+         }
+         return [join $values ","]
+      }
+      "jid_successor_list" {
+         set values {}
+         foreach element [$job selectNodes {JB_jid_successor_list/*/JRE_job_number}] {
+            lappend values [$element text]
+         }
+         return [join $values ","]
+      }
+      "scheduling info" {
+         set job_number [qstat_plain_xml_text $job JB_job_number]
+         set messages {}
+         foreach message [$root selectNodes {//SME_global_message_list/element/MES_message}] {
+            lappend messages [$message text]
+         }
+         foreach element [$root selectNodes {//SME_message_list/element}] {
+            foreach number [$element selectNodes {MES_job_number_list//*[not(*)]}] {
+               if {[$number text] == $job_number} {
+                  lappend messages [qstat_plain_xml_text $element MES_message]
+               }
+            }
+         }
+         return $messages
+      }
+   }
+   return "<unknown key $key>"
+}
+
+## @brief compare the plain and the XML output of qstat -j for a job
+#
+# Compares the keys of the job and its scheduling messages. A difference is only reported if
+# it remains in three tries, the messages change with each scheduling run.
+#
+# @param job_id the job
+# @return 1 if they agree, 0 otherwise (logged)
+#
+proc qstat_plain_xml_compare_job {job_id} {
+   global prg_exit_state qstat_plain_xml_format
+
+   set keys {job_number exec_file submission_time submit_cmd_line owner uid group gid account}
+   lappend keys merge mail_list notify job_name priority jobshare job_args script_file
+   lappend keys jid_successor_list project department "scheduling info"
+   for {set try 1} {$try <= 3} {incr try} {
+      set plain [start_sge_bin "qstat" "-j $job_id"]
+      set xml [start_sge_bin "qstat" "-j $job_id $qstat_plain_xml_format"]
+      if {[catch {dom parse $xml} doc]} {
+         ts_log_severe "qstat -j $job_id $qstat_plain_xml_format is not well-formed:\n$doc\n$xml"
+         return 0
+      }
+      set root [$doc documentElement]
+      set job [lindex [$root selectNodes {//djob_info/element}] 0]
+      set values [qstat_plain_xml_j_plain_values $plain]
+      set differences ""
+      foreach key $keys {
+         set expected ""
+         if {$job != ""} {
+            set expected [qstat_plain_xml_j_value $job $root $key]
+         }
+         set actual ""
+         if {[dict exists $values $key]} {
+            set actual [dict get $values $key]
+         }
+         if {$key != "scheduling info"} {
+            set expected [join [regexp -all -inline {\S+} $expected] " "]
+         }
+         if {$actual != $expected} {
+            append differences "$key:\n   plain: $actual\n   XML:   $expected\n"
+         }
+      }
+      $doc delete
+      if {$differences == ""} {
+         ts_log_fine "the plain and the XML output of qstat -j $job_id agree"
+         return 1
+      }
+      ts_log_fine "try $try: the plain and the XML output of qstat -j $job_id differ:\n$differences"
+      sleep_for_seconds 1
+   }
+   set msg "the plain and the XML output of qstat -j $job_id differ:\n$differences\n"
+   append msg "plain output:\n$plain\nXML output:\n$xml"
+   ts_log_severe $msg
+   return 0
+}
+
+# -------- checks -------------------------------------------------------------
+
+## @brief compare the job listings: the jobs with their columns, one line each
+#
+proc qstat_plain_xml_job_listings {} {
+   global CHECK_USER qstat_plain_xml_pe
+
+   set option_list {}
+   lappend option_list "" "-ne" "-s p" "-s r" "-s s" "-s h" "-s hu" "-s hs" "-s a"
+   lappend option_list "-u $CHECK_USER" "-U $CHECK_USER" "-l arch=none" "-q all.q"
+   lappend option_list "-pe $qstat_plain_xml_pe" "-urg" "-pri" "-ext" "-urg -pri -ext"
+   lappend option_list "-r" "-g d" "-g d -r" "-g t" "-g t -r" "-t" "-t -ext"
+   # zombie jobs, from 9.2.0 on they are finished jobs (-s f)
+   if {[is_version_in_range "" "9.2.0"]} {
+      lappend option_list "-s z"
+   }
+   foreach options $option_list {
+      qstat_plain_xml_compare $options
+   }
+}
+
+## @brief compare the queue listings: the queues with their jobs, then the pending jobs
+#
+proc qstat_plain_xml_queue_listings {} {
+   set option_list {}
+   lappend option_list "-f" "-f -ne" "-f -urg" "-f -pri" "-f -ext" "-f -r" "-f -q all.q"
+   lappend option_list "-f -qs E" "-f -qs a" "-explain E" "-explain c" "-explain a" "-F"
+   lappend option_list "-F arch,slots" "-F -q all.q" "-f -t" "-f -g t" "-g c" "-g c -q all.q"
+   foreach options $option_list {
+      qstat_plain_xml_compare $options
+   }
+}
+
+## @brief compare qstat -j for each job
+#
+proc qstat_plain_xml_job_details {} {
+   global qstat_plain_xml_jobs
+
+   foreach name [dict keys $qstat_plain_xml_jobs] {
+      qstat_plain_xml_compare_job [dict get $qstat_plain_xml_jobs $name]
+   }
+}
