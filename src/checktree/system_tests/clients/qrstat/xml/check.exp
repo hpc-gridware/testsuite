@@ -1,0 +1,269 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_need_running_system
+global check_version_range
+
+# the schema was rewritten in 9.1.9
+set check_version_range "9.1.9"
+
+# define test's name and run level descriptions
+set check_name            "qrstat_xml"
+set check_category        "AR VERIFIED"
+set check_description(0)  "validate the output of qrstat -xml against qrstat.xsd"
+set check_root_access_needs "no"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function qrstat_xml_setup
+set check_cleanup_function qrstat_xml_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "qrstat_xml_check_validation"
+lappend check_functions "qrstat_xml_listings"
+lappend check_functions "qrstat_xml_unknown"
+
+# -------- local test procedures: initialization------------------------------
+
+proc qrstat_xml_setup {} {
+   get_current_cluster_config_array ts_config
+   global qrstat_xml_host qrstat_xml_master_host qrstat_xml_pe qrstat_xml_ckpt
+   global qrstat_xml_rsmap qrstat_xml_complex_backup qrstat_xml_host_backup
+
+   if {![ts_xml_xmllint_available]} {
+      ts_log_config "xmllint is not installed on [gethostname]"
+      return 99
+   }
+
+   # the advance reservation with the resource map goes to the first host, the one with the
+   # parallel environment to the last one, so that each finds free slots
+   set qrstat_xml_host [lindex $ts_config(execd_nodes) 0]
+   set qrstat_xml_master_host [lindex $ts_config(execd_nodes) end]
+
+   # a resource map, qrstat -ar shows the granted ids
+   set qrstat_xml_rsmap "qrstat_xml_gpu"
+   if {[get_complex qrstat_xml_complex_backup] != 0} {
+      ts_log_config "cannot read the complex configuration of the cluster"
+      return 99
+   }
+   set complex($qrstat_xml_rsmap) "qxg RSMAP <= YES YES 0 0"
+   if {[set_complex complex] < 0} {
+      ts_log_config "cannot add the complex entry $qrstat_xml_rsmap"
+      return 99
+   }
+   host_backup_complex_values $qrstat_xml_host qrstat_xml_host_backup
+   get_exechost host_conf $qrstat_xml_host
+   add_or_replace_array_param new_host_conf host_conf "complex_values" $qrstat_xml_rsmap \
+      "2(gpu0 gpu1)"
+   if {[set_exechost new_host_conf $qrstat_xml_host] < 0} {
+      ts_log_config "cannot add $qrstat_xml_rsmap to the complex_values of $qrstat_xml_host"
+      return 99
+   }
+
+   set qrstat_xml_pe "qrstat_xml.pe"
+   set pe(slots) 10
+   set pe(allocation_rule) "\$pe_slots"
+   add_pe $qrstat_xml_pe pe
+   assign_queues_with_pe_object "all.q" "" $qrstat_xml_pe
+
+   set qrstat_xml_ckpt "qrstat_xml_ckpt"
+   add_ckpt $qrstat_xml_ckpt
+   assign_queues_with_ckpt_object "all.q" "" $qrstat_xml_ckpt
+
+   return 0
+}
+
+proc qrstat_xml_cleanup {} {
+   global qrstat_xml_host qrstat_xml_master_host qrstat_xml_pe qrstat_xml_ckpt
+   global qrstat_xml_rsmap qrstat_xml_complex_backup qrstat_xml_host_backup
+
+   delete_all_ars
+
+   if {[info exists qrstat_xml_ckpt]} {
+      unassign_queues_with_ckpt_object $qrstat_xml_ckpt
+      del_ckpt $qrstat_xml_ckpt
+   }
+   if {[info exists qrstat_xml_pe]} {
+      unassign_queues_with_pe_object $qrstat_xml_pe
+      del_pe $qrstat_xml_pe
+   }
+   # the host goes first - a complex entry an object refers to cannot be deleted
+   if {[info exists qrstat_xml_host_backup]} {
+      host_restore_complex_values qrstat_xml_host_backup
+   }
+   if {[info exists qrstat_xml_complex_backup]} {
+      reset_complex qrstat_xml_complex_backup
+   }
+
+   unset -nocomplain qrstat_xml_host qrstat_xml_master_host qrstat_xml_pe qrstat_xml_ckpt
+   unset -nocomplain qrstat_xml_rsmap qrstat_xml_complex_backup qrstat_xml_host_backup
+}
+
+# -------- helpers ------------------------------------------------------------
+
+## @brief get the XML output of qrstat
+#
+# @param[in] options    - qrstat options
+# @param[in] xml_option - the option that selects the XML output, -xml or -fmt xml
+# @return the XML output, "" on error (logged)
+#
+proc qrstat_xml_get_output {options {xml_option "-xml"}} {
+   global prg_exit_state
+
+   set output [start_sge_bin "qrstat" "$options $xml_option"]
+   if {$prg_exit_state != 0} {
+      set cmd [regsub -all { +} [string trim "qrstat $options $xml_option"] " "]
+      ts_log_severe "$cmd failed:\n$output"
+      return ""
+   }
+   return $output
+}
+
+## @brief validate the XML output of qrstat against qrstat.xsd
+#
+# @param[in] options    - qrstat options
+# @param[in] xml_option - the option that selects the XML output, -xml or -fmt xml
+# @return the XML output if it is valid, "" otherwise (logged)
+#
+proc qrstat_xml_validate {options {xml_option "-xml"}} {
+   set cmd [regsub -all { +} [string trim "qrstat $options $xml_option"] " "]
+   set output [qrstat_xml_get_output $options $xml_option]
+   if {$output == ""} {
+      return ""
+   }
+   if {![ts_xml_validate $output "qrstat/qrstat.xsd" error_text]} {
+      ts_log_severe "$cmd does not validate against qrstat/qrstat.xsd:\n$error_text\n$output"
+      return ""
+   }
+   ts_log_fine "$cmd validates against qrstat/qrstat.xsd"
+   return $output
+}
+
+# -------- test procedures ----------------------------------------------------
+
+## @brief the validation finds a wrong element and a wrong state
+#
+proc qrstat_xml_check_validation {} {
+   set ar_id [submit_ar "-d 3600 -N xml_check"]
+   if {$ar_id <= 0} {
+      return
+   }
+
+   set output [qrstat_xml_validate "-ar $ar_id"]
+   if {$output != ""} {
+      set wrong_name [string map {"<owner>" "<ar_owner>" "</owner>" "</ar_owner>"} $output]
+      if {[ts_xml_validate $wrong_name "qrstat/qrstat.xsd"]} {
+         ts_log_severe "output with the wrong element ar_owner validates"
+      }
+      set wrong_value [regsub {<state>[^<]*</state>} $output {<state>z</state>}]
+      if {[ts_xml_validate $wrong_value "qrstat/qrstat.xsd"]} {
+         ts_log_severe "output with the wrong state z validates"
+      }
+   }
+
+   delete_ar $ar_id
+}
+
+## @brief qrstat -xml for advance reservations with all optional attributes
+#
+proc qrstat_xml_listings {} {
+   global CHECK_USER qrstat_xml_host qrstat_xml_master_host qrstat_xml_pe qrstat_xml_ckpt
+   global qrstat_xml_rsmap
+
+   set ar_ids {}
+   # parallel environment, master queue, account, mail, access list, resources, error
+   # handling and checkpointing
+   set args "-d 3600 -N xml_full -A xml_account -pe $qrstat_xml_pe 2"
+   append args " -masterq all.q@$qrstat_xml_master_host -m be -M $CHECK_USER@$qrstat_xml_host"
+   append args " -u $CHECK_USER -l h_rt=600 -he y -ckpt $qrstat_xml_ckpt"
+   set full_id [submit_ar $args]
+   lappend ar_ids $full_id
+   # granted resource map ids
+   lappend ar_ids [submit_ar "-d 3600 -N xml_rsmap -l h=$qrstat_xml_host,$qrstat_xml_rsmap=1"]
+   # core binding
+   lappend ar_ids [submit_ar "-d 3600 -N xml_bind -bamount 1"]
+   # without a name, starting later, with an excluded user
+   set start [clock format [expr [clock seconds] + 7200] -format "%Y%m%d%H%M"]
+   lappend ar_ids [submit_ar "-a $start -d 600 -u !nobody"]
+   foreach ar_id $ar_ids {
+      if {$ar_id <= 0} {
+         delete_all_ars
+         return
+      }
+   }
+
+   set option_list {}
+   lappend option_list "" "-u $CHECK_USER" "-explain" "-ar [join $ar_ids ,]"
+   lappend option_list "-explain -ar $full_id"
+   foreach ar_id $ar_ids {
+      lappend option_list "-ar $ar_id"
+   }
+   foreach options $option_list {
+      qrstat_xml_validate $options
+   }
+   # -fmt xml came with 9.2.0
+   if {![is_version_in_range "" "9.2.0"]} {
+      foreach options [list "" "-ar [join $ar_ids ,]"] {
+         qrstat_xml_validate $options "-fmt xml"
+      }
+   }
+
+   # the master queue list is an element without blanks in its name
+   set output [qrstat_xml_get_output "-ar $full_id"]
+   if {$output != ""} {
+      if {[string first "<master_hard_queue_list>" $output] < 0} {
+         ts_log_severe "qrstat -ar $full_id -xml shows no master_hard_queue_list:\n$output"
+      }
+   }
+
+   delete_all_ars
+}
+
+## @brief qrstat -ar -xml for an advance reservation that does not exist
+#
+proc qrstat_xml_unknown {} {
+   global prg_exit_state
+
+   # from 9.2.0 on qrstat -ar reports an error for an advance reservation that does not exist
+   if {![is_version_in_range "" "9.2.0"]} {
+      ts_log_fine "qrstat -ar writes no ar_unknown element in this version"
+      return
+   }
+
+   # qrstat exits with 1 for an advance reservation that does not exist
+   set output [start_sge_bin "qrstat" "-ar 99999 -xml"]
+   if {$prg_exit_state != 1} {
+      ts_log_severe "qrstat -ar 99999 -xml exited with $prg_exit_state:\n$output"
+   } elseif {[string first "<ar_unknown>" $output] < 0} {
+      ts_log_severe "qrstat -ar 99999 -xml shows no ar_unknown element:\n$output"
+   } elseif {![ts_xml_validate $output "qrstat/qrstat.xsd" error_text]} {
+      ts_log_severe "qrstat -ar 99999 -xml does not validate:\n$error_text\n$output"
+   }
+}
