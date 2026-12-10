@@ -71,7 +71,7 @@ proc qstat_plain_xml_setup {} {
    get_current_cluster_config_array ts_config
    global CHECK_HAVE_TDOM CHECK_USER prg_exit_state
    global qstat_plain_xml_pe qstat_plain_xml_project qstat_plain_xml_error_queue
-   global qstat_plain_xml_schedd_backup qstat_plain_xml_jobs qstat_plain_xml_known
+   global qstat_plain_xml_schedd_backup qstat_plain_xml_jobs
    global qstat_plain_xml_format
 
    if {$CHECK_HAVE_TDOM == 0} {
@@ -85,12 +85,6 @@ proc qstat_plain_xml_setup {} {
    } else {
       set qstat_plain_xml_format "-xml"
    }
-
-   # known differences that are product bugs: the comparisons ignore the value as long as
-   # the bug is not fixed (issue key, empty if the version has the fix)
-   set qstat_plain_xml_known(load_avg) "CS-3456"
-   set qstat_plain_xml_known(pri_columns) "CS-3456"
-   set qstat_plain_xml_known(resource_details) "CS-3456"
 
    set qstat_plain_xml_jobs [dict create]
 
@@ -176,7 +170,7 @@ proc qstat_plain_xml_setup {} {
 proc qstat_plain_xml_cleanup {} {
    get_current_cluster_config_array ts_config
    global qstat_plain_xml_pe qstat_plain_xml_project qstat_plain_xml_error_queue
-   global qstat_plain_xml_schedd_backup qstat_plain_xml_jobs qstat_plain_xml_known
+   global qstat_plain_xml_schedd_backup qstat_plain_xml_jobs
    global qstat_plain_xml_format
 
    delete_all_jobs
@@ -189,7 +183,7 @@ proc qstat_plain_xml_cleanup {} {
    set_schedd_config qstat_plain_xml_schedd_backup
 
    unset -nocomplain qstat_plain_xml_pe qstat_plain_xml_project qstat_plain_xml_error_queue
-   unset -nocomplain qstat_plain_xml_schedd_backup qstat_plain_xml_jobs qstat_plain_xml_known
+   unset -nocomplain qstat_plain_xml_schedd_backup qstat_plain_xml_jobs
    unset -nocomplain qstat_plain_xml_format
 }
 
@@ -218,8 +212,7 @@ proc qstat_plain_xml_wait_for_pe_tasks {job_id} {
 #
 # The plain output is rendered from the XML output and the two are compared line by line,
 # with any whitespace between the values. A value of a rendered line can be
-#   *            any value
-#   **           the last value: any number of values, also none
+#   ~noload      the load of a queue without a value: -NA- (no value) or --- (the default value)
 #   ~cpu:<secs>  a task's cpu usage, [days:]hours:minutes:seconds.fraction, within 0.1 s
 
 ## @brief the flags of a qstat command line that select the columns of the plain output
@@ -382,20 +375,11 @@ proc qstat_plain_xml_usage {node name {seconds 0}} {
 # @return the value, "" if the plain output leaves the column empty
 #
 proc qstat_plain_xml_job_value {node column} {
-   global qstat_plain_xml_known
-
    switch -- $column {
       "job-ID" {return [qstat_plain_xml_text $node JB_job_number]}
       "prior" {return [qstat_plain_xml_text $node JAT_prio]}
-      "nurg" -
-      "ntckts" {
-         set element [dict get {nurg JB_nurg ntckts JAT_ntix} $column]
-         if {![qstat_plain_xml_has $node $element] && $qstat_plain_xml_known(pri_columns) != ""} {
-            # with -pri the XML output does not have these values
-            return "*"
-         }
-         return [qstat_plain_xml_text $node $element]
-      }
+      "nurg" {return [qstat_plain_xml_text $node JB_nurg]}
+      "ntckts" {return [qstat_plain_xml_text $node JAT_ntix]}
       "npprior" {return [qstat_plain_xml_text $node JB_nppri]}
       "urg" {return [qstat_plain_xml_text $node JB_urg]}
       "rrcontr" {return [qstat_plain_xml_text $node JB_rrcontr]}
@@ -565,8 +549,6 @@ proc qstat_plain_xml_job_lines {nodes flags} {
 # @return the lines
 #
 proc qstat_plain_xml_full_lines {root flags} {
-   global qstat_plain_xml_known
-
    set lines {}
    foreach queue [$root selectNodes {queue_info/Queue-List}] {
       # the plain output cuts the queue name to 30 characters, unless SGE_LONG_QNAMES is set
@@ -576,11 +558,8 @@ proc qstat_plain_xml_full_lines {root flags} {
       lappend values "$slots/[qstat_plain_xml_text $queue slots_total]"
       if {[qstat_plain_xml_has $queue load_avg]} {
          lappend values [format "%.2f" [qstat_plain_xml_text $queue load_avg]]
-      } elseif {$qstat_plain_xml_known(load_avg) != ""} {
-         # the XML output does not have the load
-         lappend values "*"
       } else {
-         lappend values "-NA-"
+         lappend values "~noload"
       }
       foreach name {arch state} {
          set value [qstat_plain_xml_text $queue $name]
@@ -591,9 +570,8 @@ proc qstat_plain_xml_full_lines {root flags} {
       lappend lines [join $values " "]
       foreach resource [$queue selectNodes resource] {
          set line "[$resource getAttribute type]:[$resource getAttribute name]=[$resource text]"
-         if {$qstat_plain_xml_known(resource_details) != ""} {
-            # the XML output does not have the details, e.g. the topology in use
-            append line " **"
+         if {[$resource hasAttribute details]} {
+            append line " ([$resource getAttribute details])"
          }
          lappend lines $line
       }
@@ -665,18 +643,18 @@ proc qstat_plain_xml_plain_lines {plain} {
 #
 proc qstat_plain_xml_line_matches {plain rendered} {
    set plain_values [split $plain " "]
-   set rendered_values [split $rendered " "]
+   set rendered_values [regexp -all -inline {\S+} $rendered]
    set i 0
    foreach expected $rendered_values {
-      if {$expected == "**"} {
-         return 1
-      }
       if {$i >= [llength $plain_values]} {
          return 0
       }
       set actual [lindex $plain_values $i]
       incr i
-      if {$expected == "*" || $expected == $actual} {
+      if {$expected == $actual} {
+         continue
+      }
+      if {$expected == "~noload" && ($actual == "-NA-" || $actual == "---")} {
          continue
       }
       if {[string match "~cpu:*" $expected]} {
