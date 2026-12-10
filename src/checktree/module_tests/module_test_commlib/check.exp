@@ -88,6 +88,18 @@ lappend commlib_module_tests {test_cl_thread "9.2.0" 0 ""}
 lappend commlib_module_tests {test_cl_thread_list "9.2.0" 0 ""}
 # CS-3425: closing a connection while another thread receives on the same handle must not deadlock
 lappend commlib_module_tests {test_comm_close_receive "9.2.0" 0 ""}
+# CS-3262: commlib containers and handle API (steps 8b ff. of the commlib redesign), the XML messages, the SSL setup
+lappend commlib_module_tests {test_comm_application_error_list "9.2.0" 0 ""}
+lappend commlib_module_tests {test_comm_app_message_queue "9.2.0" 0 ""}
+lappend commlib_module_tests {test_comm_connection_list "9.2.0" 0 ""}
+# CS-3461: a connect response without rdata closes the connection instead of crashing
+lappend commlib_module_tests {test_comm_crm_rdata "9.1.9" 0 ""}
+lappend commlib_module_tests {test_comm_fd_list "9.2.0" 0 ""}
+lappend commlib_module_tests {test_comm_handle_api "9.2.0" 0 ""}
+lappend commlib_module_tests {test_comm_handle_list "9.2.0" 0 ""}
+lappend commlib_module_tests {test_comm_message_list "9.2.0" 0 ""}
+lappend commlib_module_tests {test_comm_ssl_setup "9.2.0" 0 ""}
+lappend commlib_module_tests {test_comm_xml_messages "9.2.0" 0 ""}
 
 # the levels of binaries which the version of the cluster does not have are left out
 # when the check tree is read, see ocs_module_test_set_version_ranges
@@ -115,6 +127,16 @@ set check_description(15) "test_cl_util"
 set check_description(16) "test_cl_thread"
 set check_description(17) "test_cl_thread_list"
 set check_description(18) "test_comm_close_receive"
+set check_description(19) "test_comm_application_error_list"
+set check_description(20) "test_comm_app_message_queue"
+set check_description(21) "test_comm_connection_list"
+set check_description(22) "test_comm_crm_rdata"
+set check_description(23) "test_comm_fd_list"
+set check_description(24) "test_comm_handle_api"
+set check_description(25) "test_comm_handle_list"
+set check_description(26) "test_comm_message_list"
+set check_description(27) "test_comm_ssl_setup"
+set check_description(28) "test_comm_xml_messages"
 
 set check_functions {}
 lappend check_functions "commlib_module_tests_run"
