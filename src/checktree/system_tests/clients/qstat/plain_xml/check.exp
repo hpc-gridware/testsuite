@@ -826,7 +826,7 @@ proc qstat_plain_xml_j_value {job root key} {
       }
       "mail_list" {
          set values {}
-         foreach element [$job selectNodes {JB_mail_list/element}] {
+         foreach element [$job selectNodes {JB_mail_list/*}] {
             set user [qstat_plain_xml_text $element MR_user]
             lappend values "$user@[qstat_plain_xml_text $element MR_host]"
          }
