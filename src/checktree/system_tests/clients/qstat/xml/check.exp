@@ -57,12 +57,14 @@ lappend check_functions "qstat_xml_finished_jobs"
 lappend check_functions "qstat_xml_messages"
 lappend check_functions "qstat_xml_unknown_jobs"
 lappend check_functions "qstat_xml_invalid_bytes"
+lappend check_functions "qstat_xml_pe_tasks"
 
 # -------- local test procedures: initialization------------------------------
 
 proc qstat_xml_setup {} {
    get_current_cluster_config_array ts_config
    global qstat_xml_pe qstat_xml_schema qstat_xml_complex_backup qstat_xml_global_backup
+   global qstat_xml_tasks_pe
 
    if {![ts_xml_xmllint_available]} {
       ts_log_config "xmllint is not installed on [gethostname]"
@@ -75,6 +77,15 @@ proc qstat_xml_setup {} {
    set pe(slots) 10
    add_pe $qstat_xml_pe pe
    assign_queues_with_pe_object "all.q" "" $qstat_xml_pe
+
+   # a PE for jobs that start tasks with qrsh -inherit
+   set qstat_xml_tasks_pe "xml_tasks.pe"
+   set tasks_pe(slots) 10
+   set tasks_pe(control_slaves) "TRUE"
+   set tasks_pe(job_is_first_task) "FALSE"
+   set tasks_pe(allocation_rule) "\$round_robin"
+   add_pe $qstat_xml_tasks_pe tasks_pe
+   assign_queues_with_pe_object "all.q" "" $qstat_xml_tasks_pe
 
    # a consumable with a default request, qstat -r shows it as def_hard_request
    get_complex qstat_xml_complex_backup
@@ -89,18 +100,21 @@ proc qstat_xml_setup {} {
 proc qstat_xml_cleanup {} {
    get_current_cluster_config_array ts_config
    global qstat_xml_pe qstat_xml_schema qstat_xml_complex_backup qstat_xml_global_backup
+   global qstat_xml_tasks_pe
 
    delete_all_jobs
    wait_for_end_of_all_jobs
 
    unassign_queues_with_pe_object $qstat_xml_pe
    del_pe $qstat_xml_pe
+   unassign_queues_with_pe_object $qstat_xml_tasks_pe
+   del_pe $qstat_xml_tasks_pe
 
    host_restore_complex_values qstat_xml_global_backup
    reset_complex qstat_xml_complex_backup
 
    unset -nocomplain qstat_xml_pe qstat_xml_schema qstat_xml_complex_backup
-   unset -nocomplain qstat_xml_global_backup
+   unset -nocomplain qstat_xml_global_backup qstat_xml_tasks_pe
 }
 
 # -------- helpers ------------------------------------------------------------
@@ -583,4 +597,59 @@ proc qstat_xml_invalid_bytes {} {
 
    qstat_xml_delete_jobs
    close_spawn_process $qrsh_id
+}
+
+## @brief qstat -t -xml for a parallel job with tasks
+#
+# pe_job.sh starts a task with qrsh -inherit for each slot of the job. qstat -t -xml and
+# qstat -f -t -xml must show the tasks with their id and state and validate against qstat.xsd.
+# The task id of a task is <number>.<host>, the master task has an empty one.
+#
+proc qstat_xml_pe_tasks {} {
+   get_current_cluster_config_array ts_config
+   global qstat_xml_tasks_pe prg_exit_state
+
+   set job_script "$ts_config(testsuite_root_dir)/scripts/pe_job.sh"
+   set task_script "$ts_config(testsuite_root_dir)/scripts/pe_task.sh"
+   set args "-pe $qstat_xml_tasks_pe 2 -o /dev/null -j y $job_script $task_script 1 600"
+   set job_id [submit_job $args]
+   if {$job_id <= 0} {
+      return
+   }
+   if {[wait_for_jobstart $job_id "" 60] != 0} {
+      qstat_xml_delete_jobs
+      return
+   }
+
+   # wait for the two tasks to be running
+   set end_time [expr [clock seconds] + [ts_scale_timeout 60]]
+   set output ""
+   set task_count 0
+   while {[clock seconds] < $end_time} {
+      set output [start_sge_bin "qstat" "-t -xml"]
+      if {$prg_exit_state == 0} {
+         set task_count [regexp -all {<task-id>[^<]+</task-id>} $output]
+         if {$task_count >= 2} {
+            break
+         }
+      }
+      sleep_for_seconds 1
+   }
+   if {$task_count < 2} {
+      ts_log_severe "qstat -t -xml does not show the 2 tasks of job $job_id:\n$output"
+   } else {
+      foreach options {"-t" "-f -t"} {
+         set output [start_sge_bin "qstat" "$options -xml"]
+         set task_count [regexp -all {<task-id>[^<]+</task-id>} $output]
+         set state_count [regexp -all {<task-state>r</task-state>} $output]
+         if {$task_count < 2 || $state_count < 2} {
+            set msg "qstat $options -xml shows $task_count task ids and $state_count running"
+            append msg " tasks of job $job_id instead of 2:\n$output"
+            ts_log_severe $msg
+         }
+         qstat_xml_validate_listing $options
+      }
+   }
+
+   qstat_xml_delete_jobs
 }
