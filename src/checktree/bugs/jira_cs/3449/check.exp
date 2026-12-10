@@ -1,0 +1,204 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3449: an array job held by -hold_jid_ad lost its tasks when an advance reservation was
+# submitted, and could no longer be deleted.
+#
+# The qmaster verifies an advance reservation against the running jobs. To find them, it splits a
+# copy of the job list, which takes the task id lists out of each job and puts them back
+# afterwards. The ids of a job whose tasks were all held by -hold_jid_ad were not put back. The job
+# then had no task at all: it was no longer shown, it never ran when its predecessor ended, and
+# deleting it left it half deleted, with qdel reporting an internal error (9.2) or the deletion
+# (9.1) while the job stayed in the qmaster.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.1.9"
+
+# define test's name and run level descriptions
+set check_name            "cs3449"
+set check_category        "BUG QMASTER VERIFIED"
+set check_description(0)  "an array job held by -hold_jid_ad keeps its tasks when an advance\
+                           reservation is submitted, and qdel -u deletes it"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3449_setup
+set check_cleanup_function cs3449_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3449_ar_and_hold_jid_ad"
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Set the job script and the qmaster messages file
+#
+# @return 0
+proc cs3449_setup {} {
+   get_current_cluster_config_array ts_config
+   global cs3449_script cs3449_messages
+
+   set cs3449_script "$ts_config(product_root)/examples/jobs/sleeper.sh"
+   set cs3449_messages [get_qmaster_messages_file]
+
+   return 0
+}
+
+## @brief Delete the jobs and advance reservations
+proc cs3449_cleanup {} {
+   global cs3449_script cs3449_messages
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   delete_all_ars
+
+   unset -nocomplain cs3449_script cs3449_messages
+}
+
+# -------- local helper procedures ------------------------------------------
+
+## @brief Read the qmaster messages file
+#
+# @param lines_var name of an array which gets the content of the file
+# @return the number of lines, -1 when the file could not be read
+proc cs3449_read_messages {lines_var} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER cs3449_messages
+   upvar $lines_var lines
+
+   unset -nocomplain lines
+   get_file_content $ts_config(master_host) $CHECK_USER $cs3449_messages lines
+   if {![info exists lines(0)]} {
+      ts_log_severe "cannot read the qmaster messages file $cs3449_messages"
+      return -1
+   }
+
+   return $lines(0)
+}
+
+## @brief Return the ids of the jobs qstat lists for the check user
+#
+# @return the job ids, each listed once
+proc cs3449_listed_jobs {} {
+   global CHECK_USER
+
+   set output [start_sge_bin "qstat" "-u $CHECK_USER"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qstat -u $CHECK_USER failed:\n$output"
+      return {}
+   }
+   set ids {}
+   foreach line [split $output "\n"] {
+      set id [lindex [string trim $line] 0]
+      if {[string is integer -strict $id] && [lsearch -exact $ids $id] < 0} {
+         lappend ids $id
+      }
+   }
+   return $ids
+}
+
+# -------- test procedures --------------------------------------------------
+
+## @brief Submit an advance reservation while an array job is held by -hold_jid_ad, delete all jobs
+#
+# The predecessor is held, so the tasks of the dependent job are held by -hold_jid_ad only when the
+# advance reservation is submitted. After the predecessor was deleted, the dependent job has to be
+# listed with its tasks, and qdel -u has to delete it without the qmaster reporting an error.
+proc cs3449_ar_and_hold_jid_ad {} {
+   global CHECK_USER cs3449_script
+
+   set first_line [cs3449_read_messages before]
+   if {$first_line < 0} {
+      return
+   }
+
+   set pred_id [submit_job "-h -t 1-3 -o /dev/null -j y $cs3449_script 600"]
+   if {$pred_id <= 0} {
+      return
+   }
+   set succ_id [submit_job "-t 1-3 -hold_jid_ad $pred_id -o /dev/null -j y $cs3449_script 600"]
+   if {$succ_id <= 0} {
+      return
+   }
+
+   if {[submit_ar "-d 600"] <= 0} {
+      return
+   }
+
+   # without its predecessor, the tasks of the dependent job are pending or running
+   if {[delete_job $pred_id] != 0} {
+      return
+   }
+   set listed 0
+   for {set i 0} {$i < 30} {incr i} {
+      if {[lsearch -exact [cs3449_listed_jobs] $succ_id] >= 0} {
+         set listed 1
+         break
+      }
+      sleep_for_seconds 1
+   }
+   if {!$listed} {
+      ts_log_severe "job $succ_id lost its tasks when the advance reservation was submitted,\
+                     qstat no longer lists it after its predecessor $pred_id was deleted"
+   }
+
+   # qdel -u deletes all jobs of the user, also the dependent one
+   set output [start_sge_bin "qdel" "-u $CHECK_USER"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qdel -u $CHECK_USER failed:\n$output"
+   }
+   wait_for_end_of_all_jobs
+   set output [start_sge_bin "qstat" "-j $succ_id"]
+   if {$prg_exit_state == 0} {
+      ts_log_severe "job $succ_id is still in the qmaster after qdel -u $CHECK_USER:\n$output"
+   }
+
+   # the qmaster reports neither an internal error nor a failed event callback
+   set last_line [cs3449_read_messages after]
+   if {$last_line < 0} {
+      return
+   }
+   set patterns [list "*[translate_macro MSG_MIRROR_CALLBACKFAILED_S "*"]*"]
+   if {[is_version_in_range "9.2.0"]} {
+      lappend patterns "*[translate_macro MSG_QMASTER_TASKEXCEPTION_SSSSS "*" "*" "*" "*" "*"]*"
+   }
+   set found {}
+   for {set i [expr $first_line + 1]} {$i <= $last_line} {incr i} {
+      foreach pattern $patterns {
+         if {[string match $pattern $after($i)]} {
+            lappend found $after($i)
+         }
+      }
+   }
+   if {[llength $found] > 0} {
+      ts_log_severe "the qmaster logged errors for the jobs:\n[join $found "\n"]"
+   }
+}
