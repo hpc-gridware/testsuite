@@ -56,6 +56,7 @@ lappend check_functions "qstat_xml_alarm"
 lappend check_functions "qstat_xml_finished_jobs"
 lappend check_functions "qstat_xml_messages"
 lappend check_functions "qstat_xml_unknown_jobs"
+lappend check_functions "qstat_xml_invalid_bytes"
 
 # -------- local test procedures: initialization------------------------------
 
@@ -530,4 +531,56 @@ proc qstat_xml_unknown_jobs {} {
          ts_log_fine "qstat -j $job_list -xml validates against qstat/detailed_job_info.xsd"
       }
    }
+}
+
+## @brief qstat -j -xml for jobs with bytes XML does not allow
+#
+# QRSH_COMMAND of a qrsh job separates the command and its arguments with the byte 0xFF, the
+# options file invalid_bytes.opts sets an environment variable with a control character and
+# 0xFF. The output must be well-formed and valid: 0xFF is written as &#xFF;, the control
+# character as &#xFFFD;.
+#
+proc qstat_xml_invalid_bytes {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER CHECK_ACTUAL_TEST_PATH prg_exit_state
+
+   # -v QSTAT_XML_BYTES=a<0x01>b<0xFF>c
+   set args "-h -@ $CHECK_ACTUAL_TEST_PATH/invalid_bytes.opts -o /dev/null -j y -b y sleep 600"
+   set job_id [submit_job $args]
+   if {$job_id > 0} {
+      set output [qstat_xml_get_output $job_id]
+      if {$output != ""} {
+         if {[string first "<VA_value>a&#xFFFD;b&#xFF;c</VA_value>" $output] < 0} {
+            ts_log_severe "qstat -j $job_id -xml does not show a&#xFFFD;b&#xFF;c:\n$output"
+         }
+         set description "a job with a control character and 0xFF in its environment"
+         qstat_xml_validate_jobs $job_id $description
+      }
+   }
+
+   set host [lindex $ts_config(execd_nodes) 0]
+   set qrsh "$ts_config(product_root)/bin/[resolve_arch $host]/qrsh"
+   set qrsh_id [open_remote_spawn_process $host $CHECK_USER $qrsh \
+                   "-now no -N qstat_xml_qrsh sleep 600"]
+   # wait for the qrsh job to be submitted
+   set end_time [expr [clock seconds] + [ts_scale_timeout 60]]
+   set output ""
+   while {[clock seconds] < $end_time} {
+      set output [start_sge_bin "qstat" "-j qstat_xml_qrsh -xml"]
+      if {$prg_exit_state == 0 && [string first "QRSH_COMMAND" $output] >= 0} {
+         break
+      }
+      sleep_for_seconds 1
+   }
+   if {[string first "QRSH_COMMAND" $output] < 0} {
+      ts_log_severe "qstat -j qstat_xml_qrsh -xml shows no qrsh job:\n$output"
+   } else {
+      if {[string first "sleep&#xFF;600" $output] < 0} {
+         ts_log_severe "qstat -j qstat_xml_qrsh -xml does not show sleep&#xFF;600:\n$output"
+      }
+      qstat_xml_validate_jobs "qstat_xml_qrsh" "a qrsh job"
+   }
+
+   qstat_xml_delete_jobs
+   close_spawn_process $qrsh_id
 }
