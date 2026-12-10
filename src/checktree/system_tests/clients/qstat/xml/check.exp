@@ -55,6 +55,7 @@ lappend check_functions "qstat_xml_listings"
 lappend check_functions "qstat_xml_alarm"
 lappend check_functions "qstat_xml_finished_jobs"
 lappend check_functions "qstat_xml_messages"
+lappend check_functions "qstat_xml_unknown_jobs"
 
 # -------- local test procedures: initialization------------------------------
 
@@ -474,12 +475,8 @@ proc qstat_xml_messages {} {
          ts_log_severe $msg
       }
 
-      # in 9.2.0 the job number lists of the messages are written as <job ids>, which is not
-      # well-formed XML (CS-3414)
       set sconf(schedd_job_info) "true"
-      if {![is_version_in_range "" "9.2.0"]} {
-         ts_log_fine "skipping qstat -j -xml with schedd_job_info true in this version"
-      } elseif {[set_schedd_config sconf] >= 0} {
+      if {[set_schedd_config sconf] >= 0} {
          # wait for a scheduling run that writes the messages of the job
          set end_time [expr [clock seconds] + [ts_scale_timeout 60]]
          set output ""
@@ -507,4 +504,30 @@ proc qstat_xml_messages {} {
    set sconf(schedd_job_info) $old_sconf(schedd_job_info)
    set_schedd_config sconf
    qstat_xml_delete_jobs
+}
+
+## @brief qstat -j -xml for jobs that do not exist
+#
+proc qstat_xml_unknown_jobs {} {
+   global prg_exit_state
+
+   foreach job_list {"999999" "999999,999998" "qstat_xml_no_such_job*"} {
+      set output [start_sge_bin "qstat" "-j $job_list -xml"]
+      # from 9.2.0 on qstat reports an error for jobs that do not exist
+      if {![is_version_in_range "" "9.2.0"]} {
+         if {$prg_exit_state == 0} {
+            ts_log_severe "qstat -j $job_list -xml for jobs that do not exist exited with 0"
+         }
+         continue
+      }
+      if {$prg_exit_state != 0} {
+         ts_log_severe "qstat -j $job_list -xml failed:\n$output"
+      } elseif {[string first "<unknown_jobs" $output] < 0} {
+         ts_log_severe "qstat -j $job_list -xml shows no unknown_jobs:\n$output"
+      } elseif {![ts_xml_validate $output "qstat/detailed_job_info.xsd" error_text]} {
+         ts_log_severe "qstat -j $job_list -xml does not validate:\n$error_text\n$output"
+      } else {
+         ts_log_fine "qstat -j $job_list -xml validates against qstat/detailed_job_info.xsd"
+      }
+   }
 }
