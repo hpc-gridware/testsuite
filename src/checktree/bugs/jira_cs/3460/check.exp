@@ -91,6 +91,23 @@ proc cs3460_cleanup {} {
 
 # -------- local helper procedures ------------------------------------------
 
+## @brief Is a queue instance name the one of this test, whatever form its host name has?
+#
+# qstat prints the host name as the cluster resolves it, the short or the fully qualified name, so
+# the cluster queues and the short host names are compared.
+#
+# @param name a queue instance name as qstat prints it, cluster_queue@host
+# @return 1 if it names the queue instance of this test, else 0
+proc cs3460_is_queue {name} {
+   global cs3460_queue
+
+   if {![regexp {^([^@]+)@(.+)$} $name match cqueue host]} {
+      return 0
+   }
+   regexp {^([^@]+)@(.+)$} $cs3460_queue match test_cqueue test_host
+   return [expr {$cqueue eq $test_cqueue && [get_short_hostname $host] eq [get_short_hostname $test_host]}]
+}
+
 ## @brief Return the qstat -f output of the queue instance in a format
 #
 # @param fmt "" for the plain output, "xml" or "json"
@@ -128,7 +145,7 @@ proc cs3460_json_queue {json_var} {
    }
    if {[dict exists $object queues]} {
       foreach queue [dict get $object queues] {
-         if {[dict get $queue name] eq $cs3460_queue} {
+         if {[cs3460_is_queue [dict get $queue name]]} {
             return $queue
          }
       }
@@ -207,7 +224,7 @@ proc cs3460_no_load_value {} {
    set plain [cs3460_qstat ""]
    set load ""
    foreach line [split $plain "\n"] {
-      if {[lindex $line 0] eq $cs3460_queue} {
+      if {[cs3460_is_queue [lindex $line 0]]} {
          set load [lindex $line 3]
       }
    }
