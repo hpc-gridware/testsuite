@@ -1,0 +1,222 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3460: qstat -f -fmt json wrote a load average of 0 for a queue instance without a load value.
+#
+# The plain output shows -NA- for such a queue instance and the XML output leaves out load_avg.
+# The JSON output has to leave it out as well, and it has to validate against its schema.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "yes"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3460"
+set check_category        "BUG QSTAT VERIFIED"
+set check_description(0)  "qstat -f -fmt json leaves out load_avg for a queue instance without a\
+                           load value, like the XML output"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3460_setup
+set check_cleanup_function cs3460_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3460_no_load_value"
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Select the execution host to stop and a host that runs ajv
+#
+# @return 0, 99 when no execution host is available
+proc cs3460_setup {} {
+   get_current_cluster_config_array ts_config
+   global cs3460_host cs3460_queue cs3460_ajv_host cs3460_execd_down
+
+   set cs3460_host [host_conf_get_suited_hosts]
+   set cs3460_queue "all.q@$cs3460_host"
+   set cs3460_execd_down 0
+
+   # the schema validation needs ajv, it is done when a cluster host has it
+   set cs3460_ajv_host ""
+   foreach host [lsort -unique [concat $ts_config(master_host) $ts_config(execd_nodes)]] {
+      if {[ts_json_ajv_available $host]} {
+         set cs3460_ajv_host $host
+         break
+      }
+   }
+
+   return 0
+}
+
+## @brief Start the stopped execution daemon again
+proc cs3460_cleanup {} {
+   global cs3460_host cs3460_queue cs3460_ajv_host cs3460_execd_down
+
+   if {$cs3460_execd_down} {
+      startup_execd $cs3460_host
+      wait_for_load_from_all_queues 60
+   }
+
+   unset -nocomplain cs3460_host cs3460_queue cs3460_ajv_host cs3460_execd_down
+}
+
+# -------- local helper procedures ------------------------------------------
+
+## @brief Return the qstat -f output of the queue instance in a format
+#
+# @param fmt "" for the plain output, "xml" or "json"
+# @return the output, "" on error
+proc cs3460_qstat {fmt} {
+   global cs3460_queue
+
+   set args "-f -q $cs3460_queue"
+   if {$fmt ne ""} {
+      append args " -fmt $fmt"
+   }
+   set output [start_sge_bin "qstat" $args]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qstat $args failed:\n$output"
+      return ""
+   }
+   return $output
+}
+
+## @brief Return the attributes of the queue instance in the qstat -f -fmt json output
+#
+# @param json_var name of a variable that gets the JSON output
+# @return a dict of the attributes, "" on error
+proc cs3460_json_queue {json_var} {
+   global cs3460_queue
+   upvar $json_var json
+
+   set json [cs3460_qstat "json"]
+   if {$json eq ""} {
+      return ""
+   }
+   if {[catch {set object [::json::json2dict $json]} err]} {
+      ts_log_severe "cannot parse the qstat -f -fmt json output: $err\n$json"
+      return ""
+   }
+   if {[dict exists $object queues]} {
+      foreach queue [dict get $object queues] {
+         if {[dict get $queue name] eq $cs3460_queue} {
+            return $queue
+         }
+      }
+   }
+   ts_log_severe "qstat -f -fmt json does not list $cs3460_queue:\n$json"
+   return ""
+}
+
+## @brief Compare the load_avg and arch of the queue instance in the XML and the JSON output
+#
+# Both outputs have the same attributes, and the JSON output validates against its schema when a
+# host has ajv.
+#
+# @param ctx text for the error messages, e.g. "with a load value"
+# @return a dict of the attributes in the JSON output, "" on error
+proc cs3460_compare_xml_json {ctx} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER cs3460_queue cs3460_ajv_host
+
+   set xml [cs3460_qstat "xml"]
+   set queue [cs3460_json_queue json]
+   if {$xml eq "" || $queue eq ""} {
+      return ""
+   }
+   foreach attr {load_avg arch} {
+      set in_xml [string match "*<$attr>*" $xml]
+      set in_json [dict exists $queue $attr]
+      if {$in_xml != $in_json} {
+         set xml_state [expr {$in_xml ? "written" : "left out"}]
+         set json_state [expr {$in_json ? "written" : "left out"}]
+         ts_log_severe "$cs3460_queue $ctx: $attr is $xml_state in the XML output, but\
+                        $json_state in the JSON output:\n$xml\n$json"
+      }
+   }
+
+   if {$cs3460_ajv_host ne ""} {
+      set sdir "$ts_config(product_root)/util/resources/json-schemas/v9.2"
+      set tmpfile [ts_json_write_tmpfile $cs3460_ajv_host $json]
+      set args "validate -c ajv-formats --spec=draft2020 -s $sdir/ocs-qstat-full.schema.json"
+      append args " -r $sdir/ocs-qstat-common.schema.json -d $tmpfile"
+      set output [start_remote_prog $cs3460_ajv_host $CHECK_USER "ajv" $args prg_exit_state 60 \
+                                    0 "" "" 0 0 0 0]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "the qstat -f -fmt json output $ctx does not validate:\n$output\n$json"
+      }
+   }
+
+   return $queue
+}
+
+# -------- test procedures --------------------------------------------------
+
+## @brief Compare the plain, XML and JSON output of a queue instance before and after its
+#         execution daemon is stopped
+proc cs3460_no_load_value {} {
+   global cs3460_host cs3460_queue cs3460_ajv_host cs3460_execd_down
+
+   if {$cs3460_ajv_host eq ""} {
+      ts_log_info "no cluster host has ajv, the JSON output is not validated against its schema"
+   }
+
+   # with a load value
+   set queue [cs3460_compare_xml_json "with a load value"]
+   if {$queue eq ""} {
+      return
+   }
+   if {![dict exists $queue load_avg]} {
+      ts_log_severe "qstat -f -fmt json writes no load_avg for $cs3460_queue with a load value"
+   }
+
+   # without a load value
+   set cs3460_execd_down 1
+   if {[soft_execd_shutdown $cs3460_host] != 0} {
+      return
+   }
+   set plain [cs3460_qstat ""]
+   set load ""
+   foreach line [split $plain "\n"] {
+      if {[lindex $line 0] eq $cs3460_queue} {
+         set load [lindex $line 3]
+      }
+   }
+   if {$load ne "-NA-"} {
+      ts_log_severe "qstat -f shows the load \"$load\" for $cs3460_queue without a load value:\n$plain"
+   }
+   set queue [cs3460_compare_xml_json "without a load value"]
+   if {$queue ne "" && [dict exists $queue load_avg]} {
+      ts_log_severe "qstat -f -fmt json writes load_avg [dict get $queue load_avg] for\
+                     $cs3460_queue without a load value"
+   }
+}
