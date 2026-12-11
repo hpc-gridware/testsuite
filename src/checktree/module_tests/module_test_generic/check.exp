@@ -163,6 +163,10 @@ lappend generic_module_tests {test_spool_duplicates "9.2.0" 0 ""}
 # CS-3494: qquota reports a negative resource quota limit as 0 instead of a huge number from an undefined cast;
 # drives the qquota controller over a test model
 lappend generic_module_tests {test_procedure_qquota_controller "9.2.0" 0 ""}
+# CS-3493: further checks of the flatfile spooling format, and the numbers of the JSON spooling (CS-3200); both
+# were built and installed but run by no check, from 9.2.0 on they need no installed cell
+lappend generic_module_tests {test_spool_flatfile2 "9.2.0" 0 ""}
+lappend generic_module_tests {test_spool_json_numbers "9.2.0" 0 ""}
 
 # the levels of binaries which the version of the cluster does not have are left out
 # when the check tree is read, see ocs_module_test_set_version_ranges
@@ -209,6 +213,8 @@ set check_description(34) "test_spool_flatfile"
 set check_description(35) "test_spool_flatfile_read_error"
 set check_description(36) "test_spool_duplicates"
 set check_description(37) "test_procedure_qquota_controller"
+set check_description(38) "test_spool_flatfile2"
+set check_description(39) "test_spool_json_numbers"
 
 set check_functions {}
 lappend check_functions "generic_module_tests_run"
