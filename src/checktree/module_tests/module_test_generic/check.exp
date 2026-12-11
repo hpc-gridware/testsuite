@@ -151,6 +151,8 @@ lappend generic_module_tests {test_sched_messages "9.2.0" 0 ""}
 lappend generic_module_tests {test_clients_qacct_fields "9.2.0" 0 ""}
 # CS-3464: the numbers of the editable name=value sublists of the Python bridge (gcs-extensions)
 lappend generic_module_tests {test_ocs_bridge_nv_number "9.2.0" 1 ""}
+# CS-3487: a '%' in an error text of the shepherd is written as it is, never used as a format
+lappend generic_module_tests {test_common_err_trace "9.2.0" 0 ""}
 
 # the levels of binaries which the version of the cluster does not have are left out
 # when the check tree is read, see ocs_module_test_set_version_ranges
@@ -192,6 +194,7 @@ set check_description(29) "test_qmaster_json_reporting"
 set check_description(30) "test_sched_messages"
 set check_description(31) "test_clients_qacct_fields"
 set check_description(32) "test_ocs_bridge_nv_number"
+set check_description(33) "test_common_err_trace"
 
 set check_functions {}
 lappend check_functions "generic_module_tests_run"
