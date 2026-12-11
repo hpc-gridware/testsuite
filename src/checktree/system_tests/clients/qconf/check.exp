@@ -2037,6 +2037,29 @@ proc qconf_add_show_delete_stnode {} {
 }
 
 
+## @brief Get the id of a registered event client
+#
+# Waits until an event client matching the name is registered, then reads
+# its id from qconf -secl.
+#
+# @param evc_name name of the event client, glob syntax is allowed
+# @return the event client id, or "" (with an error raised) if none was found
+proc qconf_event_client_id {evc_name} {
+   wait_for_event_client $evc_name
+   if {[get_event_client_list "" "" 1 evc_list] == 0} {
+      foreach elem $evc_list {
+         set id [string trim [lindex $elem 0]]
+         set name [string trim [lindex $elem 1]]
+         if {[string is integer -strict $id] && [string match $evc_name $name]} {
+            ts_log_fine "event client \"$name\" has id $id"
+            return $id
+         }
+      }
+   }
+   ts_log_severe "found no id of event client \"$evc_name\""
+   return ""
+}
+
 #                                                             max. column:     |
 #****** qconf/qconf_event_client() ******
 #
@@ -2072,7 +2095,8 @@ proc qconf_event_client {} {
    # start event client on master host
    ts_log_fine "starting event client with -ts option ..."
    set event_client_sid [ open_remote_spawn_process $ts_config(master_host) $CHECK_USER $event_client_bin "-ts"]
-   set event_client_id [lindex $event_client_sid 1]
+   # the spawn id (exp<n>) is no event client id: qconf -kec needs the id that qconf -secl shows
+   set event_client_id [qconf_event_client_id "qevent*"]
 
    # First do a list of event clients
    ts_log_fine "Show event client with -secl option ..."
@@ -2101,7 +2125,7 @@ proc qconf_event_client {} {
    # start event client on master host
    ts_log_fine "Re-starting event client with -ts option ..."
    set event_client_sid1 [ open_remote_spawn_process $ts_config(master_host) $CHECK_USER $event_client_bin "-ts"]
-   set event_client_id1 [lindex $event_client_sid1 1]
+   wait_for_event_client "qevent*"
 
    set result2 [del_event_client_list "all" ""]
 
