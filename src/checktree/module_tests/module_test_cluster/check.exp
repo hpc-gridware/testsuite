@@ -128,6 +128,10 @@ lappend cluster_module_tests {test_qmaster_job_exec_file "9.1.9"}
 # free one - so a client cannot pick the number a script is written under, and a job script qmaster wrote can be
 # read back by qresub. GDI submissions, the way a modified client would send them. Needs a RUNNING qmaster.
 lappend cluster_module_tests {test_qmaster_job_number "9.2.0"}
+# CS-3494: qquota reports a negative resource quota limit as 0, as the scheduler admits nothing for it, instead of
+# a huge number from an undefined cast. Drives the qquota controller over a test model; compares host names, which
+# reads the bootstrap file, so it needs SGE_ROOT.
+lappend cluster_module_tests {test_procedure_qquota_controller "9.2.0"}
 
 # the levels of binaries which the version of the cluster does not have are left out
 # when the check tree is read, see ocs_module_test_set_version_ranges
@@ -152,6 +156,7 @@ set check_description(6) "test_spool_duplicates (needs SGE_ROOT)"
 set check_description(7) "test_qmaster_request_structure (needs a running qmaster)"
 set check_description(8) "test_qmaster_job_exec_file (needs a running qmaster)"
 set check_description(9) "test_qmaster_job_number (needs a running qmaster)"
+set check_description(10) "test_procedure_qquota_controller (needs SGE_ROOT)"
 
 set check_functions {}
 lappend check_functions "cluster_module_tests_run"
