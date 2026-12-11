@@ -86,10 +86,10 @@ set check_needs           "init_core_system"
 # have. The run function checks the version again and checks the feature: it
 # skips the binary with ts_log_info when the cluster lacks the gcs feature.
 #
-# Binaries that need a running cluster do NOT belong here -- check_needs is "".
-# They live in module_test_cluster. The binaries of libs/cull (9.1) or libs/tom (9.2), libs/uti,
-# libs/sgeobj and libs/comm live in module_test_tom, module_test_uti, module_test_sgeobj and
-# module_test_commlib.
+# check_needs is "init_core_system", so an installed cell is there, but a binary must not depend on it: binaries
+# that need a running qmaster do NOT belong here, they live in module_test_cluster. The binaries of libs/cull
+# (9.1) or libs/tom (9.2), libs/uti, libs/sgeobj and libs/comm live in module_test_tom, module_test_uti,
+# module_test_sgeobj and module_test_commlib.
 # ---------------------------------------------------------------------------
 
 # {binary min_version needs_gcs max_version}
@@ -153,9 +153,10 @@ lappend generic_module_tests {test_clients_qacct_fields "9.2.0" 0 ""}
 lappend generic_module_tests {test_ocs_bridge_nv_number "9.2.0" 1 ""}
 # CS-3487: a '%' in an error text of the shepherd is written as it is, never used as a format
 lappend generic_module_tests {test_common_err_trace "9.0.15" 0 ""}
-# CS-3493: these create a private cell of their own and need no installed one; they used to run in
-# module_test_cluster, which runs only binaries that need a running qmaster now
-lappend generic_module_tests {test_spool_flatfile "9.2.0" 0 ""}
+# CS-3493: from 9.2.0 on these create a private cell of their own and need no installed one; they used to run in
+# module_test_cluster, which runs only binaries that need a running qmaster now. test_spool_flatfile runs on every
+# version: before 9.2.0 it reads the bootstrap file of the installed cell
+lappend generic_module_tests {test_spool_flatfile "" 0 ""}
 # CS-2785: a broken classic spool file, read as the qmaster reads its host groups
 lappend generic_module_tests {test_spool_flatfile_read_error "9.2.0" 0 ""}
 # CS-3052: the filter that keeps a spool's second object with a taken key out of the master list
