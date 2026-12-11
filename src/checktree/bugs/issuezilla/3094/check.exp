@@ -114,6 +114,20 @@ proc issue_3094_cleanup {} {
 }
 
 
+## @brief Convert a memory usage value of qstat -j to bytes
+#
+# qstat -j prints N/A for a usage value that was not reported yet; it counts as 0.
+#
+# @param value the usage value, e.g. "2.000G" or "N/A"
+# @return the value in bytes
+proc issue_3094_memory_bytes {value} {
+   if {$value eq "N/A"} {
+      return 0
+   }
+   return [sge_mem_to_bytes $value]
+}
+
+
 proc issue_3094_test {} {
    global ts_config
    global CHECK_ACT_LEVEL
@@ -155,8 +169,8 @@ proc issue_3094_test {} {
    parse_name_value_list usage $usage_list
 
    set online_cpu [transform_cpu $usage(cpu)]
-   set online_maxvmem [transform_memory_value $usage(maxvmem)]
-   set online_maxrss [transform_memory_value $usage(maxrss)]
+   set online_maxvmem [issue_3094_memory_bytes $usage(maxvmem)]
+   set online_maxrss [issue_3094_memory_bytes $usage(maxrss)]
 
    # wait for job_end
    wait_for_jobend $job_id "" $run_time 0
