@@ -74,6 +74,12 @@ set check_needs           "init_core_system"
 #
 # init_core_system gives both: a running cluster, and with it a valid SGE_ROOT.
 #
+# CS-3493 (9.2.0): a test that only reads the bootstrap file creates a private
+# cell of its own (clusterscheduler test/common/ocs_test_cell.h) and runs in a
+# list that needs no cluster. The tests left here carry the ctest label
+# needs_cell, and the ctest check_needs_cell keeps that label and this list
+# equal.
+#
 # One level per binary so the parallel runner can schedule them independently.
 # The level IS the index. An entry that no version runs any more is removed;
 # the levels below it move up.
@@ -93,14 +99,8 @@ set check_needs           "init_core_system"
 # "global cluster_module_tests" finds nothing ("no such variable").
 global cluster_module_tests
 set cluster_module_tests {}
-lappend cluster_module_tests {test_sgeobj_eval_expression ""}
-lappend cluster_module_tests {test_spool_flatfile ""}
 lappend cluster_module_tests {test_qmaster_hgroup_reserved "9.2.0"}
 lappend cluster_module_tests {test_qmaster_hgroup_cache "9.2.0"}
-# CS-2785: reads host group files that the qmaster spools, and resolves the
-# bootstrap first exactly as test_spool_flatfile does -- so it aborts without an
-# installed SGE_ROOT and belongs here rather than in module_test_generic.
-lappend cluster_module_tests {test_spool_flatfile_read_error "9.2.0"}
 # CS-2822/CS-2823: a GDI client that sends the write procedure under the wrong
 # command and the wrong target on purpose, and asserts after each refusal that
 # nothing was written. No command line client can produce a mismatch - qconf
@@ -112,10 +112,6 @@ lappend cluster_module_tests {test_spool_flatfile_read_error "9.2.0"}
 # malformed request is reported by the binary itself; no extra liveness probe is
 # needed here.
 lappend cluster_module_tests {test_qmaster_procedure_mod "9.2.0"}
-# CS-3052: the filter that keeps a spool's second object with a taken key out of
-# the master list. Host keys compare as the hash table does, which reads
-# ignore_fqdn and default_domain from the bootstrap file, so it needs SGE_ROOT.
-lappend cluster_module_tests {test_spool_duplicates "9.2.0"}
 # CS-3125: qmaster's listener thread refuses request data of the wrong type - a list of the wrong type
 # and an empty and a non-empty sublist of the wrong type - and a condition or field selection that does not fit
 # the target's type (one of another type aborted qmaster), and keeps running. Needs a RUNNING qmaster. 9.1 has
@@ -128,10 +124,6 @@ lappend cluster_module_tests {test_qmaster_job_exec_file "9.1.9"}
 # free one - so a client cannot pick the number a script is written under, and a job script qmaster wrote can be
 # read back by qresub. GDI submissions, the way a modified client would send them. Needs a RUNNING qmaster.
 lappend cluster_module_tests {test_qmaster_job_number "9.2.0"}
-# CS-3494: qquota reports a negative resource quota limit as 0, as the scheduler admits nothing for it, instead of
-# a huge number from an undefined cast. Drives the qquota controller over a test model; compares host names, which
-# reads the bootstrap file, so it needs SGE_ROOT.
-lappend cluster_module_tests {test_procedure_qquota_controller "9.2.0"}
 
 # the levels of binaries which the version of the cluster does not have are left out
 # when the check tree is read, see ocs_module_test_set_version_ranges
@@ -144,19 +136,14 @@ ocs_module_test_set_version_ranges $cluster_module_tests
 # scenario can name the catalog case it covers. The others get no extra
 # arguments.
 global cluster_module_tests_with_report
-set cluster_module_tests_with_report {test_qmaster_hgroup_cache test_spool_duplicates}
+set cluster_module_tests_with_report {test_qmaster_hgroup_cache}
 
-set check_description(0) "test_sgeobj_eval_expression (needs SGE_ROOT)"
-set check_description(1) "test_spool_flatfile (needs SGE_ROOT)"
-set check_description(2) "test_qmaster_hgroup_reserved (needs a running qmaster)"
-set check_description(3) "test_qmaster_hgroup_cache (needs a running qmaster)"
-set check_description(4) "test_spool_flatfile_read_error (needs SGE_ROOT)"
-set check_description(5) "test_qmaster_procedure_mod (needs a running qmaster)"
-set check_description(6) "test_spool_duplicates (needs SGE_ROOT)"
-set check_description(7) "test_qmaster_request_structure (needs a running qmaster)"
-set check_description(8) "test_qmaster_job_exec_file (needs a running qmaster)"
-set check_description(9) "test_qmaster_job_number (needs a running qmaster)"
-set check_description(10) "test_procedure_qquota_controller (needs SGE_ROOT)"
+set check_description(0) "test_qmaster_hgroup_reserved (needs a running qmaster)"
+set check_description(1) "test_qmaster_hgroup_cache (needs a running qmaster)"
+set check_description(2) "test_qmaster_procedure_mod (needs a running qmaster)"
+set check_description(3) "test_qmaster_request_structure (needs a running qmaster)"
+set check_description(4) "test_qmaster_job_exec_file (needs a running qmaster)"
+set check_description(5) "test_qmaster_job_number (needs a running qmaster)"
 
 set check_functions {}
 lappend check_functions "cluster_module_tests_run"

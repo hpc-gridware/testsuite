@@ -153,6 +153,16 @@ lappend generic_module_tests {test_clients_qacct_fields "9.2.0" 0 ""}
 lappend generic_module_tests {test_ocs_bridge_nv_number "9.2.0" 1 ""}
 # CS-3487: a '%' in an error text of the shepherd is written as it is, never used as a format
 lappend generic_module_tests {test_common_err_trace "9.0.15" 0 ""}
+# CS-3493: these create a private cell of their own and need no installed one; they used to run in
+# module_test_cluster, which runs only binaries that need a running qmaster now
+lappend generic_module_tests {test_spool_flatfile "9.2.0" 0 ""}
+# CS-2785: a broken classic spool file, read as the qmaster reads its host groups
+lappend generic_module_tests {test_spool_flatfile_read_error "9.2.0" 0 ""}
+# CS-3052: the filter that keeps a spool's second object with a taken key out of the master list
+lappend generic_module_tests {test_spool_duplicates "9.2.0" 0 ""}
+# CS-3494: qquota reports a negative resource quota limit as 0 instead of a huge number from an undefined cast;
+# drives the qquota controller over a test model
+lappend generic_module_tests {test_procedure_qquota_controller "9.2.0" 0 ""}
 
 # the levels of binaries which the version of the cluster does not have are left out
 # when the check tree is read, see ocs_module_test_set_version_ranges
@@ -195,6 +205,10 @@ set check_description(30) "test_sched_messages"
 set check_description(31) "test_clients_qacct_fields"
 set check_description(32) "test_ocs_bridge_nv_number"
 set check_description(33) "test_common_err_trace"
+set check_description(34) "test_spool_flatfile"
+set check_description(35) "test_spool_flatfile_read_error"
+set check_description(36) "test_spool_duplicates"
+set check_description(37) "test_procedure_qquota_controller"
 
 set check_functions {}
 lappend check_functions "generic_module_tests_run"
