@@ -98,6 +98,8 @@ lappend uti_module_tests {test_uti_strerror "9.2.0" 0 ""}
 lappend uti_module_tests {test_uti_parse_number "9.2.0" 0 ""}
 # CS-3463: ocs::uti::sprintf_append(), vsprintf_append() and append_number(), formatting into a std::string
 lappend uti_module_tests {test_uti_string_format "9.2.0" 0 ""}
+# CS-3467: the deferred deletion of TLS contexts from several threads at once
+lappend uti_module_tests {test_uti_openssl_contexts "9.2.0" 0 ""}
 
 # the levels of binaries which the version of the cluster does not have are left out
 # when the check tree is read, see ocs_module_test_set_version_ranges
@@ -144,6 +146,7 @@ set check_description(34) "test_uti_tokenizer"
 set check_description(35) "test_uti_strerror"
 set check_description(36) "test_uti_parse_number"
 set check_description(37) "test_uti_string_format"
+set check_description(38) "test_uti_openssl_contexts"
 
 set check_functions {}
 lappend check_functions "uti_module_tests_run"
