@@ -1,0 +1,276 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3477: qhost -fmt json wrote 0 for host values that are not available.
+#
+# The plain and the XML output show "-" for a value the host does not report, e.g. for the global
+# host or a host whose execution daemon is down. The JSON output has to leave such a value out,
+# and it has to validate against its schema.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "yes"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3477"
+set check_category        "BUG QHOST VERIFIED"
+set check_description(0)  "qhost -fmt json leaves out the host values that the plain and the XML\
+                           output show as -"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3477_setup
+set check_cleanup_function cs3477_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3477_missing_host_values"
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Select the execution host to stop and a host that runs ajv
+#
+# @return 0
+proc cs3477_setup {} {
+   get_current_cluster_config_array ts_config
+   global cs3477_host cs3477_ajv_host cs3477_execd_down cs3477_values
+
+   set cs3477_host [host_conf_get_suited_hosts]
+   set cs3477_execd_down 0
+
+   # the host values in the order of the plain output columns after the host name
+   set cs3477_values {arch_string num_proc m_socket m_core m_thread load_avg mem_total mem_used
+                      swap_total swap_used}
+
+   # the schema validation needs ajv, it is done when a cluster host has it
+   set cs3477_ajv_host ""
+   foreach host [lsort -unique [concat $ts_config(master_host) $ts_config(execd_nodes)]] {
+      if {[ts_json_ajv_available $host]} {
+         set cs3477_ajv_host $host
+         break
+      }
+   }
+
+   return 0
+}
+
+## @brief Start the stopped execution daemon again
+proc cs3477_cleanup {} {
+   global cs3477_host cs3477_ajv_host cs3477_execd_down cs3477_values
+
+   if {$cs3477_execd_down} {
+      startup_execd $cs3477_host
+      wait_for_load_from_all_queues 60
+   }
+
+   unset -nocomplain cs3477_host cs3477_ajv_host cs3477_execd_down cs3477_values
+}
+
+# -------- local helper procedures ------------------------------------------
+
+## @brief Return the key of a host name: the short name, or global for the global host
+#
+# The outputs can write the host names in different forms, e.g. with or without the domain.
+#
+# @param name the host name of an output
+# @return the key
+proc cs3477_host_key {name} {
+   if {$name eq "global"} {
+      return $name
+   }
+   return [resolve_host $name 0]
+}
+
+## @brief Return the qhost output for the global host and the selected host in a format
+#
+# @param fmt "" for the plain output, "xml" or "json"
+# @return the output, "" on error
+proc cs3477_qhost {fmt} {
+   global cs3477_host
+
+   set args "-h $cs3477_host"
+   if {$fmt ne ""} {
+      append args " -fmt $fmt"
+   }
+   set output [start_sge_bin "qhost" $args]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qhost $args failed:\n$output"
+      return ""
+   }
+   return $output
+}
+
+## @brief Read the host values of the plain, the XML and the JSON output
+#
+# Fills the array with the entries <format>,<host>,<value> for the values each output writes,
+# the format is plain, xml or json.
+#
+# @param values_var name of an array that gets the values
+# @param json_var name of a variable that gets the JSON output
+# @return 1 on success, 0 on error
+proc cs3477_read_outputs {values_var json_var} {
+   global cs3477_values
+   upvar $values_var values
+   upvar $json_var json
+
+   unset -nocomplain values
+   set plain [cs3477_qhost ""]
+   set xml [cs3477_qhost "xml"]
+   set json [cs3477_qhost "json"]
+   if {$plain eq "" || $xml eq "" || $json eq ""} {
+      return 0
+   }
+
+   # plain: HOSTNAME ARCH NCPU NSOC NCOR NTHR LOAD MEMTOT MEMUSE SWAPTO SWAPUS
+   foreach line [split $plain "\n"] {
+      set fields [split [regsub -all {\s+} [string trim $line] " "] " "]
+      if {[llength $fields] != [expr {[llength $cs3477_values] + 1}] ||
+          [lindex $fields 0] eq "HOSTNAME"} {
+         continue
+      }
+      foreach name $cs3477_values field [lrange $fields 1 end] {
+         set values(plain,[cs3477_host_key [lindex $fields 0]],$name) $field
+      }
+   }
+
+   # xml: <host name='h'> <hostvalue name='v'>value</hostvalue> ... </host>, one element per line
+   set host ""
+   foreach line [split $xml "\n"] {
+      if {[regexp {<host name='([^']*)'>} $line all name]} {
+         set host [cs3477_host_key $name]
+      } elseif {[regexp {<hostvalue name='([^']*)'>([^<]*)</hostvalue>} $line all name value]} {
+         set values(xml,$host,$name) $value
+      }
+   }
+
+   # json: {"hosts": [{"name": "h", "v": value, ...}, ...]}
+   if {[catch {set object [::json::json2dict $json]} err]} {
+      ts_log_severe "cannot parse the qhost -fmt json output: $err\n$json"
+      return 0
+   }
+   if {[dict exists $object hosts]} {
+      foreach host_object [dict get $object hosts] {
+         set host [cs3477_host_key [dict get $host_object name]]
+         foreach name $cs3477_values {
+            if {[dict exists $host_object $name]} {
+               set values(json,$host,$name) [dict get $host_object $name]
+            }
+         }
+      }
+   }
+   return 1
+}
+
+## @brief Compare the host values of the plain, the XML and the JSON output
+#
+# A value that the plain and the XML output show as "-" is left out in the JSON output, any other
+# value is written. The JSON output validates against its schema when a host has ajv.
+#
+# @param ctx text for the error messages, e.g. "with a running execution daemon"
+# @param values_var name of an array that gets the values, see cs3477_read_outputs
+# @return 1 when the outputs could be read, 0 on error
+proc cs3477_compare {ctx values_var} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER cs3477_host cs3477_ajv_host cs3477_values
+   upvar $values_var values
+
+   if {![cs3477_read_outputs values json]} {
+      return 0
+   }
+
+   foreach host [list "global" [cs3477_host_key $cs3477_host]] {
+      foreach name $cs3477_values {
+         foreach fmt {plain xml} {
+            if {![info exists values($fmt,$host,$name)]} {
+               ts_log_severe "the $fmt output $ctx has no $name for host $host"
+               continue
+            }
+            set missing [expr {$values($fmt,$host,$name) eq "-"}]
+            set in_json [info exists values(json,$host,$name)]
+            if {$missing && $in_json} {
+               ts_log_severe "the JSON output $ctx writes $name $values(json,$host,$name) for host\
+                              $host, the $fmt output shows -:\n$json"
+            } elseif {!$missing && !$in_json} {
+               ts_log_severe "the JSON output $ctx leaves out $name for host $host, the $fmt output\
+                              shows $values($fmt,$host,$name):\n$json"
+            }
+         }
+      }
+   }
+
+   if {$cs3477_ajv_host ne ""} {
+      set sdir "$ts_config(product_root)/util/resources/json-schemas/v9.2"
+      set tmpfile [ts_json_write_tmpfile $cs3477_ajv_host $json]
+      set args "validate -c ajv-formats --spec=draft2020 -s $sdir/ocs-qhost-root.schema.json"
+      append args " -d $tmpfile"
+      set output [start_remote_prog $cs3477_ajv_host $CHECK_USER "ajv" $args prg_exit_state 60 \
+                                    0 "" "" 0 0 0 0]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "the qhost -fmt json output $ctx does not validate:\n$output\n$json"
+      }
+   }
+
+   return 1
+}
+
+# -------- test procedures --------------------------------------------------
+
+## @brief Compare the plain, XML and JSON host values before and after an execution daemon is
+#         stopped
+proc cs3477_missing_host_values {} {
+   global cs3477_host cs3477_ajv_host cs3477_execd_down
+
+   if {$cs3477_ajv_host eq ""} {
+      ts_log_info "no cluster host has ajv, the JSON output is not validated against its schema"
+   }
+
+   # the global host reports no value, the execution host reports its load
+   if {![cs3477_compare "with a running execution daemon" values]} {
+      return
+   }
+   set key [cs3477_host_key $cs3477_host]
+   if {![info exists values(json,$key,load_avg)]} {
+      ts_log_severe "qhost -fmt json writes no load_avg for host $cs3477_host with a running\
+                     execution daemon"
+   }
+
+   # the stopped execution daemon reports no load
+   set cs3477_execd_down 1
+   if {[soft_execd_shutdown $cs3477_host] != 0} {
+      return
+   }
+   if {![cs3477_compare "with a stopped execution daemon" values]} {
+      return
+   }
+   if {[info exists values(json,$key,load_avg)]} {
+      ts_log_severe "qhost -fmt json writes load_avg $values(json,$key,load_avg) for host\
+                     $cs3477_host with a stopped execution daemon"
+   }
+}
