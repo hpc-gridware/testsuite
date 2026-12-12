@@ -67,7 +67,7 @@ proc install_spool_database {} {
 
 proc kill_running_system {} {
    global ts_config
-   global CHECK_USER CORE_INSTALLED CHECK_INSTALL_RC
+   global CHECK_USER CORE_INSTALLED
    global check_use_installed_system
 
    set result [check_all_system_times]
@@ -104,9 +104,8 @@ proc kill_running_system {} {
          }
       }
 
-      if {$CHECK_INSTALL_RC} {
-         remove_cluster_hosts_from_init_system
-      }
+      # also when an earlier installation used install_rc and this one doesn't
+      remove_cluster_hosts_from_init_system
    }
 }
 

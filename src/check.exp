@@ -6789,19 +6789,15 @@ proc get_user_input { what } {
 
 ## @brief Shut the cluster down and leave a clean state behind
 #
-# Stops all daemons of the cluster and of the additional clusters. With the
-# install_rc option the systemd units (rc scripts, smf services) of the
-# cluster hosts are removed as well. Used by menu item 9 and by the kill
-# command line option, with or without check / check_all.
+# Stops all daemons of the cluster and of the additional clusters. The
+# systemd units of the cluster hosts are removed as well, with and without
+# the install_rc option, see remove_from_init_system(). Used by menu item 9
+# and by the kill command line option, with or without check / check_all.
 #
 # @return nothing
 proc shutdown_cluster_and_init_system {} {
-   global CHECK_INSTALL_RC
-
    shutdown_core_system 0 1
-   if {$CHECK_INSTALL_RC} {
-      remove_cluster_hosts_from_init_system
-   }
+   remove_cluster_hosts_from_init_system
 }
 
 #****** check/restart_debug_daemons() ******************************************

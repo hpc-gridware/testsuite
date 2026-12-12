@@ -11731,64 +11731,64 @@ proc systemd_get_unit_path {service_name} {
 ###
 # @brief remove OCS from the init system of a host
 #
-# We shutdown, disable and remove the services for qmaster and execd.
+# Stops, disables and removes all systemd units of the cluster's port on the host
+# (ocs<port>-*.service), including the links in the *.wants directories.
+#
+# This is done with and without the install_rc option: an installation without install_rc
+# creates no units, but the units of an earlier installation with install_rc on the same port
+# would still start the daemons of the cluster at the next boot of the host.
 #
 # @param[in] host - the host to remove the services from
 #
 proc remove_from_init_system {host} {
-   get_current_cluster_config_array ts_config
-   global CHECK_USER
-   global CHECK_INSTALL_RC
+   global CHECK_USER CHECK_INSTALL_RC
 
    # @todo differentiate between the various init systems
-   if {$CHECK_INSTALL_RC && [host_has_systemd $host]} {
-      ts_log_frame
-      ts_log_fine "removing services from init system on host $host"
-      set services "qmaster execd dbwriter"
-      foreach service $services {
-         set service_name [systemd_get_service_name $service]
-         ts_log_fine "   -> $service_name"
-         set output [start_remote_prog $host "root" "systemctl" "--no-pager status $service_name"]
-         ts_log_finer $output
-         # 0 program is running or service is OK
-         # 1 program is dead and /var/run pid file exists
-         # 2 program is dead and /var/lock lock file exists
-         # 3 program is not running
-         # 4 program or service status is unknown
-         # 5-99  reserved for future LSB use
-         # 100-149   reserved for distribution use
-         # 150-199   reserved for application use
-         # 200-254   reserved
-         if {$prg_exit_state != 4} {
-            # service exists - stop it
-            if {[systemd_is_service_active $host $service]} {
-               # service is running
-               systemd_stop_service $host $service
-            }
-            # service is enabled - disable it
-            set output [start_remote_prog $host "root" "systemctl" "is-enabled $service_name"]
-            if {$prg_exit_state == 0} {
-               # service is running
-               set output [start_remote_prog $host "root" "systemctl" "disable $service_name"]
-               ts_log_finer $output
-            }
-            # remove the service
-            set unit_path [systemd_get_unit_path $service_name]
-            set output [start_remote_prog $host "root" "rm" "-f $unit_path"]
-            ts_log_finer $output
-            set output [start_remote_prog $host "root" "systemctl" "daemon-reload"]
-            ts_log_finer $output
-         }
+   # unit files and enable links, a host without systemd has no /etc/systemd/system
+   set pattern [systemd_get_service_name "*"]
+   set output [start_remote_prog $host $CHECK_USER "find" \
+                  "/etc/systemd/system -maxdepth 2 -name '$pattern' 2>/dev/null"]
+   set paths {}
+   set units {}
+   foreach line [split $output "\n"] {
+      set path [string trim $line]
+      if {[string match "/etc/systemd/system/*" $path]} {
+         lappend paths $path
+         lappend units [file tail $path]
       }
    }
+   if {[llength $paths] == 0} {
+      return
+   }
+   set units [lsort -unique $units]
+
+   if {$CHECK_INSTALL_RC} {
+      ts_log_fine "removing services $units from init system on host $host"
+   } else {
+      ts_log_info "removing services $units of an earlier installation with install_rc from\
+                   init system on host $host"
+   }
+
+   foreach unit $units {
+      # stop and disable it, fails for a link whose unit file is already gone
+      set output [start_remote_prog $host "root" "systemctl" "disable --now $unit"]
+      ts_log_finer $output
+   }
+   set output [start_remote_prog $host "root" "rm" "-f [join $paths " "]"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "removing [join $paths " "] on host $host failed:\n$output"
+   }
+   set output [start_remote_prog $host "root" "systemctl" "daemon-reload"]
+   ts_log_finer $output
 }
 
 ###
 # @brief remove all cluster hosts from the init system
 #
 # This function will remove all cluster hosts from the init system.
-# It is called when testsuite was started with option "install_rc"
-# before building/installing new binaries and when exiting testsuite.
+# It is called before building/installing new binaries, when installing the cluster and
+# when exiting testsuite, with and without the option "install_rc", see
+# remove_from_init_system().
 #
 proc remove_cluster_hosts_from_init_system {} {
    get_current_cluster_config_array ts_config
