@@ -1,0 +1,270 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+## @file
+# @brief qmaster stays responsive while the sharelog is written (CS-3509)
+#
+# With reporting=true and a sharelog interval qmaster's timer thread writes the
+# share tree snapshot into the reporting file. Up to CS-3509 it held the
+# reporting writer mutex while it waited for the global lock for the snapshot,
+# and a worker holding the global lock for a write request waited for the
+# writer mutex to write a reporting record: qmaster deadlocked.
+#
+# The check writes a sharelog every second, lets the execds send load reports
+# every second and keeps qmaster busy with write requests (qsub and qdel of
+# held jobs) for a few minutes. A probe submits a job every few seconds; when
+# it does not get an answer within the probe timeout, qmaster hangs.
+#
+# Level 0 uses the classic reporting format, level 1 the JSON format.
+
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+# root kills a hung qmaster and attaches gdb to it
+set check_root_access_needs "yes"
+set check_version_range     "9.0.0"
+
+set check_name              "sharelog_deadlock"
+set check_category          "REPORTING VERIFIED"
+set check_description(0)    "qmaster stays responsive while the sharelog is written (classic reporting format)"
+set check_description(1)    "qmaster stays responsive while the sharelog is written (JSON reporting format)"
+
+set check_needs             "init_core_system"
+
+set check_setup_function       sharelog_deadlock_setup
+set check_setup_level_function sharelog_deadlock_setup_level
+set check_cleanup_level_function sharelog_deadlock_cleanup_level
+set check_cleanup_function     sharelog_deadlock_cleanup
+
+set check_functions {}
+lappend check_functions "sharelog_deadlock_test"
+
+# check.exp is sourced inside a proc, so the settings below must be declared global
+global sharelog_deadlock_duration sharelog_deadlock_parallel sharelog_deadlock_probe_timeout
+
+## @brief How long qmaster is kept busy, in seconds
+set sharelog_deadlock_duration 180
+## @brief How many shells submit and delete jobs in parallel
+set sharelog_deadlock_parallel 6
+## @brief How long the probe waits for qsub before it declares qmaster hung, in seconds
+set sharelog_deadlock_probe_timeout 40
+
+## @brief Save the global configuration and the share tree, remove all jobs
+#
+# @return nothing
+proc sharelog_deadlock_setup {} {
+   global sharelog_deadlock_old_config sharelog_deadlock_had_stree
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+
+   get_config sharelog_deadlock_old_config
+
+   # a share tree, so that the sharelog has content
+   set sharelog_deadlock_had_stree [expr {[get_sharetree_list "" "" "" 0] == 0}]
+   if {!$sharelog_deadlock_had_stree} {
+      stree_buffer_init stree
+      stree_buffer_add_node stree "/default" 100
+      if {[stree_buffer_commit stree] != 0} {
+         ts_log_severe "cannot create the share tree"
+      }
+   }
+}
+
+## @brief Switch on reporting with a sharelog every second and load reports every second
+#
+# Level 0 selects the classic reporting format, level 1 the JSON format.
+#
+# @return nothing
+proc sharelog_deadlock_setup_level {} {
+   global CHECK_ACT_LEVEL
+
+   if {$CHECK_ACT_LEVEL == 0} {
+      set format "old_accounting=true old_reporting=true"
+   } else {
+      set format "old_accounting=false old_reporting=false"
+   }
+   set conf(reporting_params) "accounting=true reporting=true flush_time=00:00:01 joblog=true sharelog=00:00:01 $format"
+   set conf(load_report_time) "00:00:01"
+   set_config_and_propagate conf
+}
+
+## @brief Make sure qmaster runs again after a hang and restore the configuration of the level
+#
+# A hung qmaster does not answer anymore; it is killed and started again.
+#
+# @return nothing
+proc sharelog_deadlock_cleanup_level {} {
+   global sharelog_deadlock_hang sharelog_deadlock_old_config
+   get_current_cluster_config_array ts_config
+
+   if {[info exists sharelog_deadlock_hang] && $sharelog_deadlock_hang} {
+      ts_log_fine "qmaster hung, killing and restarting it"
+      sharelog_deadlock_log_backtrace
+      shutdown_system_daemon $ts_config(master_host) "qmaster"
+      startup_qmaster
+      wait_for_load_from_all_queues 120
+   }
+   unset -nocomplain sharelog_deadlock_hang
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+
+   reset_config_and_propagate sharelog_deadlock_old_config
+}
+
+## @brief Log the stacks of all qmaster threads, for the analysis of a hang
+#
+# Needs gdb on the master host; without it only a note is logged.
+#
+# @return nothing
+proc sharelog_deadlock_log_backtrace {} {
+   get_current_cluster_config_array ts_config
+
+   set host $ts_config(master_host)
+   set pid [get_qmaster_pid]
+   set cmd "if command -v gdb >/dev/null 2>&1; then gdb -batch -p $pid -ex 'thread apply all bt'; "
+   append cmd "else echo 'no gdb on $host, no backtrace'; fi"
+   set output [start_remote_prog $host "root" "/bin/sh" "-c \"$cmd\"" prg_exit_state 120 0 "" "" 1 0 0 0]
+   ts_log_fine "stacks of the hung qmaster (pid $pid):\n$output"
+}
+
+## @brief Restore the share tree
+#
+# @return nothing
+proc sharelog_deadlock_cleanup {} {
+   global sharelog_deadlock_old_config sharelog_deadlock_had_stree
+
+   if {[info exists sharelog_deadlock_had_stree] && !$sharelog_deadlock_had_stree} {
+      del_sharetree
+   }
+   unset -nocomplain sharelog_deadlock_old_config sharelog_deadlock_had_stree
+}
+
+## @brief Write the shell script that loads qmaster and probes it
+#
+# The script runs the submitting shells in the background and probes qmaster
+# with a held job in the foreground. It prints PROBES <n> with the number of
+# answered probes and, when a probe was not answered in time, QMASTER_HANG
+# <seconds> with the time since the start. Without the timeout command it
+# prints NO_TIMEOUT and does nothing else.
+#
+# @param script the path of the script to write
+# @return nothing
+proc sharelog_deadlock_write_script {script} {
+   set f [open $script w]
+   puts $f {#!/bin/sh
+# usage: <script> <duration> <parallel> <probe timeout>
+duration=$1
+parallel=$2
+probe_timeout=$3
+if ! command -v timeout >/dev/null 2>&1; then
+   echo "NO_TIMEOUT"
+   exit 2
+fi
+start=`date +%s`
+end=`expr $start + $duration`
+
+pids=""
+i=0
+while [ $i -lt $parallel ]; do
+   (
+      while [ `date +%s` -lt $end ]; do
+         jid=`qsub -terse -h -b y -o /dev/null -e /dev/null /bin/true 2>/dev/null`
+         if [ -n "$jid" ]; then
+            qdel $jid >/dev/null 2>&1
+         fi
+      done
+   ) >/dev/null 2>&1 </dev/null &
+   pids="$pids $!"
+   i=`expr $i + 1`
+done
+
+probes=0
+hang=0
+while [ `date +%s` -lt $end ]; do
+   before=`date +%s`
+   jid=`timeout $probe_timeout qsub -terse -h -b y -o /dev/null -e /dev/null /bin/true 2>/dev/null`
+   rc=$?
+   after=`date +%s`
+   if [ $rc -eq 124 -o `expr $after - $before` -ge $probe_timeout ]; then
+      hang=1
+      echo "QMASTER_HANG `expr $after - $start`"
+      break
+   fi
+   if [ -n "$jid" ]; then
+      qdel $jid >/dev/null 2>&1
+   fi
+   probes=`expr $probes + 1`
+   sleep 3
+done
+
+kill $pids >/dev/null 2>&1
+echo "PROBES $probes"
+exit $hang
+}
+   close $f
+   file attributes $script -permissions 0755
+}
+
+## @brief Keep qmaster busy while the sharelog is written and check that it keeps answering
+#
+# @return nothing
+proc sharelog_deadlock_test {} {
+   global CHECK_USER
+   global sharelog_deadlock_hang
+   global sharelog_deadlock_duration sharelog_deadlock_parallel sharelog_deadlock_probe_timeout
+   get_current_cluster_config_array ts_config
+
+   set sharelog_deadlock_hang 0
+   set host $ts_config(master_host)
+   set script [get_tmp_file_name $host "sharelog_deadlock" "sh"]
+   sharelog_deadlock_write_script $script
+   wait_for_remote_file $host $CHECK_USER $script
+
+   set timeout [expr {$sharelog_deadlock_duration + $sharelog_deadlock_probe_timeout + 60}]
+   set script_args "$sharelog_deadlock_duration $sharelog_deadlock_parallel $sharelog_deadlock_probe_timeout"
+   set output [start_remote_prog $host $CHECK_USER $script $script_args prg_exit_state $timeout 0 "" "" 1 1 0 0]
+   ts_log_fine $output
+
+   if {[string first "NO_TIMEOUT" $output] >= 0} {
+      ts_log_severe "the timeout command is missing on host $host, qmaster cannot be probed"
+      return
+   }
+   if {[regexp {QMASTER_HANG ([0-9]+)} $output match seconds]} {
+      set sharelog_deadlock_hang 1
+      ts_log_severe "qmaster did not answer a qsub within $sharelog_deadlock_probe_timeout s, $seconds s after the start of the load"
+      return
+   }
+   if {![regexp {PROBES ([0-9]+)} $output match probes]} {
+      ts_log_severe "the load script did not finish properly (exit state $prg_exit_state):\n$output"
+      return
+   }
+   if {$probes == 0} {
+      ts_log_severe "no probe was answered:\n$output"
+      return
+   }
+   ts_log_fine "qmaster answered $probes probes in $sharelog_deadlock_duration s"
+}
