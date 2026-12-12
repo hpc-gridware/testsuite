@@ -1,0 +1,188 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3516: users and projects are separate name spaces. Before a user or project is deleted,
+# sge_qmaster checks that the share tree does not reference it. Before the fix the check
+# accepted any node with the name, whatever object it referred to, so a user "foo" could not be
+# deleted while the share tree held a project node "foo".
+#
+# A share tree node refers to a project when a project of its name exists, otherwise to a user
+# (ocs::ShareTree::set_node_project_flag()).
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_version_range
+
+set check_version_range "9.2.0"
+
+set check_name           "issue_3516"
+set check_category       "BUG SHARETREE VERIFIED"
+set check_description(0) "deleting a user or project only checks share tree nodes referring to the same\
+                          object type (CS-3516)"
+
+set check_needs          "init_core_system"
+
+set check_setup_function issue_3516_setup
+set check_cleanup_function issue_3516_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3516_project_node_same_name"
+lappend check_functions "issue_3516_user_leaf_in_project"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief create the users and projects and a share tree referencing some of them
+#
+# Share tree: project node "cs3516foo" (a leaf, the user of the same name is not referenced)
+# and project node "cs3516prj" with the user leaf "cs3516usr".
+#
+# @return 0 on success, 99 if the cluster runs without share tree support, -1 if the share tree
+#         could not be created
+proc issue_3516_setup {} {
+   global CHECK_PRODUCT_TYPE
+   global issue_3516_users issue_3516_projects
+
+   if {$CHECK_PRODUCT_TYPE != "sgeee"} {
+      ts_log_config "test requires sgeee mode"
+      return 99
+   }
+
+   set issue_3516_users {cs3516foo cs3516usr}
+   set issue_3516_projects {cs3516foo cs3516prj}
+
+   foreach user $issue_3516_users {
+      add_user $user
+   }
+   foreach project $issue_3516_projects {
+      add_project $project
+   }
+
+   del_sharetree "" "" 0
+   stree_buffer_init stree
+   stree_buffer_add_node stree "/cs3516foo" 100
+   stree_buffer_add_node stree "/cs3516prj" 100
+   stree_buffer_add_node stree "/cs3516prj/cs3516usr" 100
+   if {[stree_buffer_commit stree] != 0} {
+      return -1
+   }
+
+   return 0
+}
+
+## @brief remove the share tree and every user and project the check created
+proc issue_3516_cleanup {} {
+   global issue_3516_users issue_3516_projects
+
+   del_sharetree "" "" 0
+   if {[info exists issue_3516_users]} {
+      foreach user $issue_3516_users {
+         issue_3516_delete "user" $user
+      }
+   }
+   if {[info exists issue_3516_projects]} {
+      foreach project $issue_3516_projects {
+         issue_3516_delete "project" $project
+      }
+   }
+
+   unset -nocomplain issue_3516_users issue_3516_projects
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief delete a user or project if it exists
+#
+# @param type "user" or "project"
+# @param name the object name
+# @param expect_ok 1 if the delete has to succeed, 0 if it has to be refused, -1 for no expectation
+# @return 0 if the result matches the expectation, -1 otherwise (an error is raised then)
+proc issue_3516_delete {type name {expect_ok -1}} {
+   if {$type == "user"} {
+      set show_opt "-suser"
+      set del_opt "-duser"
+   } else {
+      set show_opt "-sprj"
+      set del_opt "-dprj"
+   }
+
+   start_sge_bin "qconf" "$show_opt $name"
+   if {$prg_exit_state != 0} {
+      if {$expect_ok == -1} {
+         return 0
+      }
+      ts_log_severe "$type $name does not exist before qconf $del_opt $name"
+      return -1
+   }
+
+   set output [start_sge_bin "qconf" "$del_opt $name"]
+   set del_state $prg_exit_state
+   start_sge_bin "qconf" "$show_opt $name"
+   set exists [expr {$prg_exit_state == 0}]
+
+   if {$expect_ok == 1 && ($del_state != 0 || $exists)} {
+      ts_log_severe "qconf $del_opt $name was refused (exit state $del_state), but the share tree does\
+                     not reference $type $name:\n$output"
+      return -1
+   }
+   if {$expect_ok == 0 && ($del_state == 0 || !$exists)} {
+      ts_log_severe "qconf $del_opt $name succeeded, but the share tree references $type $name:\n$output"
+      return -1
+   }
+   # an expected refusal has to be caused by the share tree reference, not by another one
+   set refused_msg [translate_macro MSG_SGETEXT_CANT_DELETE_UP_IN_SHARE_TREE_SS "*" "*"]
+   if {$expect_ok == 0 && ![string match "*$refused_msg*" $output]} {
+      ts_log_severe "qconf $del_opt $name was refused, but not because of the share tree reference:\n$output"
+      return -1
+   }
+   ts_log_fine "qconf $del_opt $name (exit state $del_state):\n$output"
+   return 0
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief a project node "foo" references project "foo", not user "foo"
+#
+# The user can be deleted, the project is refused.
+proc issue_3516_project_node_same_name {} {
+   if {[issue_3516_delete "project" "cs3516foo" 0] != 0} {
+      return
+   }
+   issue_3516_delete "user" "cs3516foo" 1
+}
+
+## @brief a user leaf below a project node references that user, the project node its project
+#
+# Both deletes are refused.
+proc issue_3516_user_leaf_in_project {} {
+   if {[issue_3516_delete "user" "cs3516usr" 0] != 0} {
+      return
+   }
+   issue_3516_delete "project" "cs3516prj" 0
+}
