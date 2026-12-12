@@ -46,6 +46,10 @@
 # test using these procedures reports a configuration error.
 # ===========================================================================
 
+# objects per bulk request when creating and deleting them
+global sharetree_usage_batch
+set sharetree_usage_batch 5000
+
 ## @brief The usage names the qmaster keeps, those of the usage_weight_list with a weight above 0
 #
 # @return the names, e.g. {cpu} or {wallclock}; empty if none has a weight
@@ -123,6 +127,10 @@ proc sharetree_usage_unbundle {host user bundle} {
 
 ## @brief Create many users and projects with default attributes, by bulk request
 #
+# At most sharetree_usage_batch objects go into one request: a 9.2 Debug qmaster
+# needs about 4 ms per user with the spool on NFS, and 20 000 in one request
+# took longer than qconf waits for the answer (CS-3502).
+#
 # Only for 9.2 and later, where "qconf -Auser" and "-Aprj" take a directory.
 # Before 9.2 sharetree_usage_write_spool() creates the objects in the spool.
 #
@@ -131,13 +139,16 @@ proc sharetree_usage_unbundle {host user bundle} {
 #
 # @return 1 on success, 0 on failure
 proc sharetree_usage_bulk_create {users projects} {
-   global CHECK_USER
+   global CHECK_USER sharetree_usage_batch
 
    set host [config_get_best_suited_admin_host]
-   foreach {opt names defaults} [list "-Auser" $users set_user_defaults "-Aprj" $projects set_project_defaults] {
-      if {[llength $names] == 0} {
-         continue
+   set batches {}
+   foreach {opt list defaults} [list "-Auser" $users set_user_defaults "-Aprj" $projects set_project_defaults] {
+      for {set first 0} {$first < [llength $list]} {incr first $sharetree_usage_batch} {
+         lappend batches $opt [lrange $list $first [expr {$first + $sharetree_usage_batch - 1}]] $defaults
       }
+   }
+   foreach {opt names defaults} $batches {
       set dir [cluster_bulk_open is_local]
       unset -nocomplain attrs data
       $defaults attrs
@@ -165,6 +176,36 @@ proc sharetree_usage_bulk_create {users projects} {
    return 1
 }
 
+## @brief Why the usage cannot be written into the spool of this cluster
+#
+# sharetree_usage_write_spool() edits the files of the classic spooling. A
+# check that uses it asks this in its setup function and, with a reason,
+# leaves the setup with ts_log_config and 99.
+#
+# @return the reason, empty if the spool can be written
+proc sharetree_usage_unsupported {} {
+   get_current_cluster_config_array ts_config
+   if {$ts_config(spooling_method) != "classic"} {
+      return "usage can only be written into a classic spool, the spooling method is $ts_config(spooling_method)"
+   }
+   return ""
+}
+
+## @brief Note the seconds of a phase of sharetree_usage_write_spool()
+#
+# @param name      the phase
+# @param start_var name of the caller's variable with the start of the phase in
+#                  milliseconds; it is set to now for the next phase
+#
+# @return nothing
+proc sharetree_usage_phase {name start_var} {
+   global sharetree_usage_phases
+   upvar $start_var start
+   set now [clock milliseconds]
+   set sharetree_usage_phases($name) [format "%.2f" [expr {($now - $start) / 1000.0}]]
+   set start $now
+}
+
 ## @brief Write usage of users and projects into the spool and restart the qmaster
 #
 # The spec array holds:
@@ -182,15 +223,25 @@ proc sharetree_usage_bulk_create {users projects} {
 # @param stamp    usage_time_stamp: "0" for no decay of the time before the
 #                 load, "now" for the current time, or microseconds since the epoch
 #
-# @return 1 on success, 0 on failure; a spooling method other than classic is
-#         a configuration error
+# The seconds of each phase are left in the global array sharetree_usage_phases:
+# objects (bulk request, or the reference objects before 9.2), data (the data
+# file), stop (qmaster shutdown), spool (the edit of the spool files), start
+# (qmaster startup), ready (until the qmaster answers a first request) and
+# references (deleting the reference objects).
+#
+# @return 1 on success, 0 on failure, also for a spooling method other than
+#         classic: callers check sharetree_usage_unsupported() in their setup
 proc sharetree_usage_write_spool {spec_var {stamp "0"}} {
    upvar $spec_var spec
-   global CHECK_USER
+   global CHECK_USER sharetree_usage_phases
    get_current_cluster_config_array ts_config
 
-   if {$ts_config(spooling_method) != "classic"} {
-      ts_log_config "usage can only be written into a classic spool, the spooling method is $ts_config(spooling_method)"
+   unset -nocomplain sharetree_usage_phases
+   set phase_start [clock milliseconds]
+
+   set reason [sharetree_usage_unsupported]
+   if {$reason != ""} {
+      ts_log_severe $reason
       return 0
    }
    set names [sharetree_usage_weighted_names]
@@ -209,6 +260,7 @@ proc sharetree_usage_write_spool {spec_var {stamp "0"}} {
 
    # the objects: bulk since 9.2, else copies of a reference object in the spool
    set refs {}
+   set phase_start [clock milliseconds]
    if {[ge_has_feature "bulk-object-requests" 1]} {
       if {![sharetree_usage_bulk_create $spec(users) $spec(projects)]} {
          return 0
@@ -224,6 +276,7 @@ proc sharetree_usage_write_spool {spec_var {stamp "0"}} {
       }
    }
 
+   sharetree_usage_phase objects phase_start
    set spool [get_qmaster_spool_dir]
    set data_file [get_tmp_file_name "" "sharetree_usage" "data"]
    set fh [open $data_file "w"]
@@ -297,18 +350,29 @@ proc sharetree_usage_write_spool {spec_var {stamp "0"}} {
       }
    }
 
+   sharetree_usage_phase data phase_start
    shutdown_qmaster $ts_config(master_host) $spool
+   sharetree_usage_phase stop phase_start
    set output [perf_remote_script $ts_config(master_host) $CHECK_USER "write_usage" $body \
                   "$data_file $stamp '$uref' '$pref'" 600 exit_state]
+   sharetree_usage_phase spool phase_start
    startup_qmaster 1
+   sharetree_usage_phase start phase_start
 
+   # with ten thousands of objects the freshly started qmaster can take longer
+   # than the default minute to answer
+   set timeout [expr {60 + ([llength $spec(users)] + [llength $spec(projects)]) / 50}]
+   start_sge_bin "qconf" "-ss" "" $CHECK_USER prg_exit_state $timeout
+   sharetree_usage_phase ready phase_start
    foreach {kind name} $refs {
-      if {$kind == "user"} {
-         del_user $name
-      } else {
-         del_project $name
+      set option [expr {$kind == "user" ? "-duser" : "-dprj"}]
+      set out [start_sge_bin "qconf" "$option $name" "" $CHECK_USER prg_exit_state $timeout]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "the reference object $name could not be deleted:\n$out"
       }
    }
+   sharetree_usage_phase references phase_start
+   ts_log_fine "write_spool phases: [array get sharetree_usage_phases]"
    set expected [expr {[llength $spec(users)] + [llength $spec(projects)]}]
    if {$exit_state != 0 || ![regexp "RESULT written $expected\\M" $output]} {
       ts_log_severe "the usage of $expected objects could not be written into the spool:\n$output"
@@ -324,11 +388,17 @@ proc sharetree_usage_write_spool {spec_var {stamp "0"}} {
 # that is too much for the expect buffer, so it is written to a file in the
 # results directory and read from there.
 #
+# The seconds sge_share_mon took are left in the global sharetree_usage_read_s.
+#
 # @param usage_var name of an array in the caller that receives the usage per
 #                  node path, e.g. usage(/sim-usr-0001) or usage(/prj1/user1)
+# @param timeout   seconds sge_share_mon may take; a run that fails earlier than
+#                  half of it is tried again, up to three times
+# @param raise_error 1 to report a failure with ts_log_severe, 0 to only log it
 #
 # @return the number of nodes read, -1 on failure
-proc sharetree_usage_read {usage_var} {
+proc sharetree_usage_read {usage_var {timeout 300} {raise_error 1}} {
+   global sharetree_usage_read_s
    upvar $usage_var usage
    global CHECK_USER
    get_current_cluster_config_array ts_config
@@ -337,13 +407,31 @@ proc sharetree_usage_read {usage_var} {
    set host $ts_config(master_host)
    set file [get_tmp_file_name "" "sharetree_usage" "mon"]
    set mon "$ts_config(product_root)/utilbin/[resolve_arch $host]/sge_share_mon"
+   # the time limit is enforced in the script, so that a slow sge_share_mon
+   # ends as an exit code (124) and not as a timeout of the remote call
    set body {
-      . "$1"; "$2" -c 1 -n -d '|' > "$3"
+      . "$1"; timeout "$4" "$2" -c 1 -n -d '|' > "$3"
    }
-   set output [perf_remote_script $host $CHECK_USER "share_mon" $body \
-                  "$ts_config(product_root)/$ts_config(cell)/common/settings.sh $mon $file" 300 exit_state]
+   # a qmaster that has just loaded ten thousands of objects may not answer the
+   # first time
+   for {set try 1} {$try <= 3} {incr try} {
+      set start [clock milliseconds]
+      set output [perf_remote_script $host $CHECK_USER "share_mon" $body \
+                     "$ts_config(product_root)/$ts_config(cell)/common/settings.sh $mon $file $timeout" \
+                     [expr {$timeout + 60}] exit_state]
+      set sharetree_usage_read_s [expr {([clock milliseconds] - $start) / 1000.0}]
+      if {$exit_state == 0 || $sharetree_usage_read_s > $timeout / 2} {
+         break
+      }
+      ts_log_fine "sge_share_mon failed (try $try), retrying:\n$output"
+      after 20000
+   }
    if {$exit_state != 0} {
-      ts_log_severe "sge_share_mon failed on $host:\n$output"
+      if {$raise_error} {
+         ts_log_severe "sge_share_mon failed on $host:\n$output"
+      } else {
+         ts_log_fine "sge_share_mon failed on $host:\n$output"
+      }
       return -1
    }
    wait_for_remote_file [gethostname] $CHECK_USER $file
@@ -369,12 +457,14 @@ proc sharetree_usage_read {usage_var} {
 #
 # @param expected_var name of an array in the caller: node path -> expected usage
 # @param tolerance    allowed relative deviation, e.g. 0.05
+# @param timeout      seconds sge_share_mon may take, see sharetree_usage_read()
+# @param raise_error  1 to report a failure of sge_share_mon with ts_log_severe, 0 to only log it
 #
 # @return the number of nodes that deviate, or -1 if the usage could not be read
-proc sharetree_usage_verify {expected_var {tolerance 0.05}} {
+proc sharetree_usage_verify {expected_var {tolerance 0.05} {timeout 300} {raise_error 1}} {
    upvar $expected_var expected
 
-   if {[sharetree_usage_read shown] < 0} {
+   if {[sharetree_usage_read shown $timeout $raise_error] < 0} {
       return -1
    }
    set bad 0
@@ -402,14 +492,38 @@ proc sharetree_usage_verify {expected_var {tolerance 0.05}} {
 # @param users    the user names to delete
 # @param projects the project names to delete
 #
+# The seconds of qconf -clearusage and of deleting the objects are left in the
+# global array sharetree_usage_cleanup_times (clearusage, delete).
+#
 # @return nothing
 proc sharetree_usage_cleanup {users projects} {
-   global CHECK_USER
-   start_sge_bin "qconf" "-clearusage" "" $CHECK_USER
-   if {[llength $users] > 0} {
-      cluster_delete_object_list "-duser" $users "user" "" "" 0
+   global CHECK_USER sharetree_usage_cleanup_times
+   unset -nocomplain sharetree_usage_cleanup_times
+   set start [clock milliseconds]
+   # -clearusage spools every user and project again: 10 000 of them took 42 s
+   # on an idle 9.1 Debug qmaster with the spool on NFS
+   set timeout [expr {60 + ([llength $users] + [llength $projects]) / 50}]
+   # With 20 000 users a 9.1 Debug qmaster needs longer than qconf waits for the
+   # answer ("failed receiving gdi request response"); the qmaster still clears
+   # the usage, and the objects are deleted next anyway, which takes their usage
+   # with them. So a failure here is noted, not an error.
+   set output [start_sge_bin "qconf" "-clearusage" "" $CHECK_USER prg_exit_state $timeout]
+   if {$prg_exit_state != 0} {
+      ts_log_fine "WARNING: qconf -clearusage did not answer in time, the objects are deleted anyway:\n$output"
    }
-   if {[llength $projects] > 0} {
-      cluster_delete_object_list "-dprj" $projects "project" "" "" 0
+   set now [clock milliseconds]
+   set sharetree_usage_cleanup_times(clearusage) [format "%.2f" [expr {($now - $start) / 1000.0}]]
+   set start $now
+   # in batches, for the same reason as sharetree_usage_bulk_create()
+   global sharetree_usage_batch
+   foreach {opt list what} [list "-duser" $users "user" "-dprj" $projects "project"] {
+      for {set first 0} {$first < [llength $list]} {incr first $sharetree_usage_batch} {
+         set names [lrange $list $first [expr {$first + $sharetree_usage_batch - 1}]]
+         if {![cluster_delete_object_list $opt $names $what "" "" 0]} {
+            ts_log_severe "deleting [llength $names] ${what}s with qconf $opt failed"
+         }
+      }
    }
+   set sharetree_usage_cleanup_times(delete) [format "%.2f" [expr {([clock milliseconds] - $start) / 1000.0}]]
+   set sharetree_usage_cleanup_times(objects) [expr {[llength $users] + [llength $projects]}]
 }

@@ -681,7 +681,8 @@ proc perf_missing_threads {host pid names} {
 #
 # @param host    the host, usually the master host
 # @param formats the report formats that will be made, see perf_reports()
-# @param report  1 to report a missing tool with ts_log_config, 0 to only log it
+# @param report  1 to report a missing tool with ts_log_config, which is only
+#                right in a setup function that then returns 99; 0 to only log it
 #
 # @return 1 if everything is there, 0 if not
 proc perf_events_available {host {formats {txt}} {report 1}} {
@@ -924,6 +925,7 @@ proc perf_reports {host data check scenario {filters ""} {formats {txt pdf svg}}
                   "$data '$check $scenario' [join $formats ,] [join $filters " "]" 1800 exit_state]
    if {$exit_state != 0} {
       ts_log_severe "perf reports could not be made on $host: $output"
+      start_remote_prog $host "root" "rm" "-rf -- $data.reports"
       return {}
    }
 
