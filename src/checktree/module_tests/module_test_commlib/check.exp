@@ -59,7 +59,7 @@ lappend commlib_module_tests {test_commlib_issue "" 0 ""}
 lappend commlib_module_tests {test_comm_xml_parse "9.1.4" 0 ""}
 # CS-3287: the long host name compare of the commlib ignored the last character of a name
 lappend commlib_module_tests {test_comm_compare_hosts "9.0.14 9.1.9" 0 ""}
-# CS-3341: three commlib lock paths (error list setup, log list flush, cancelled condition wait)
+# CS-3341: commlib lock paths (cancelled condition wait; the log list flush went with CS-3534)
 lappend commlib_module_tests {test_comm_lock_paths "9.2.0" 0 ""}
 # CS-3347: a new commlib connection that cannot be added to the connection list is closed
 lappend commlib_module_tests {test_comm_open_connection "9.1.9" 0 ""}
@@ -78,10 +78,9 @@ lappend commlib_module_tests {test_cl_endpoint_list "" 0 "" "0 ep_host_a ep_host
 # CS-3262: payloads of any size, many messages and the payload ownership over a real TCP connection
 lappend commlib_module_tests {test_comm_loopback "9.2.0" 0 ""}
 # CS-3262: the commlib lists pinned before their containers are replaced (step 8a of the commlib redesign):
-# string list (test_cl_raw_list until CS-3262 step 3), log list, parameter list, cl_util helpers, thread wrapper,
-# thread list
+# string list (test_cl_raw_list until CS-3262 step 3), parameter list, cl_util helpers, thread wrapper, thread
+# list; the log list and its test test_cl_log_list went with CS-3534
 lappend commlib_module_tests {test_comm_string_list "9.2.0" 0 ""}
-lappend commlib_module_tests {test_cl_log_list "9.2.0" 0 ""}
 lappend commlib_module_tests {test_cl_parameter_list "9.2.0" 0 ""}
 lappend commlib_module_tests {test_cl_util "9.2.0" 0 ""}
 lappend commlib_module_tests {test_cl_thread "9.2.0" 0 ""}
@@ -125,24 +124,23 @@ set check_description(9) "test_cl_hostname_list"
 set check_description(10) "test_cl_endpoint_list"
 set check_description(11) "test_comm_loopback"
 set check_description(12) "test_comm_string_list"
-set check_description(13) "test_cl_log_list"
-set check_description(14) "test_cl_parameter_list"
-set check_description(15) "test_cl_util"
-set check_description(16) "test_cl_thread"
-set check_description(17) "test_cl_thread_list"
-set check_description(18) "test_comm_close_receive"
-set check_description(19) "test_comm_application_error_list"
-set check_description(20) "test_comm_app_message_queue"
-set check_description(21) "test_comm_connection_list"
-set check_description(22) "test_comm_crm_rdata"
-set check_description(23) "test_comm_fd_list"
-set check_description(24) "test_comm_handle_api"
-set check_description(25) "test_comm_handle_list"
-set check_description(26) "test_comm_message_list"
-set check_description(27) "test_comm_ssl_setup"
-set check_description(28) "test_comm_xml_messages"
-set check_description(29) "test_comm_handle_lifecycle"
-set check_description(30) "test_comm_close_ack"
+set check_description(13) "test_cl_parameter_list"
+set check_description(14) "test_cl_util"
+set check_description(15) "test_cl_thread"
+set check_description(16) "test_cl_thread_list"
+set check_description(17) "test_comm_close_receive"
+set check_description(18) "test_comm_application_error_list"
+set check_description(19) "test_comm_app_message_queue"
+set check_description(20) "test_comm_connection_list"
+set check_description(21) "test_comm_crm_rdata"
+set check_description(22) "test_comm_fd_list"
+set check_description(23) "test_comm_handle_api"
+set check_description(24) "test_comm_handle_list"
+set check_description(25) "test_comm_message_list"
+set check_description(26) "test_comm_ssl_setup"
+set check_description(27) "test_comm_xml_messages"
+set check_description(28) "test_comm_handle_lifecycle"
+set check_description(29) "test_comm_close_ack"
 
 set check_functions {}
 lappend check_functions "commlib_module_tests_run"
