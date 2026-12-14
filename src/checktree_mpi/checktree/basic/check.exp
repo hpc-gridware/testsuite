@@ -182,17 +182,30 @@ proc mpi_basic_run_job {mpi version arch dir with_reschedule} {
       set timeout 60
       set done 0
       set rescheduled 0
+      # the job output lines seen so far and the lines in which mpirun reports a failed process
+      # (not output_lines: start_sge_bin sets an array of that name in its caller)
+      set job_output {}
+      set output_started 0
+      set mpi_failures {}
       expect {
          full_buffer {
-            ts_log_severe "full buffer: $expect_out(buffer)"
+            ts_log_severe [mpi_basic_job_error $job_id $mpi $version $master_host \
+                              "the expect buffer is full" $job_output $mpi_failures]
             set ret 0
          }
          eof {
-            ts_log_severe "eof"
+            ts_log_severe [mpi_basic_job_error $job_id $mpi $version $master_host \
+                              "tail -f of the job output ended" $job_output $mpi_failures]
             set ret 0
          }
          timeout {
-            ts_log_severe "timeout"
+            if {[llength $mpi_failures] > 0} {
+               set reason "the MPI application failed"
+            } else {
+               set reason "the job wrote no output for $timeout s"
+            }
+            ts_log_severe [mpi_basic_job_error $job_id $mpi $version $master_host \
+                              $reason $job_output $mpi_failures]
             set ret 0
          }
          "\r * done" {
@@ -214,7 +227,24 @@ proc mpi_basic_run_job {mpi version arch dir with_reschedule} {
          "?*\n" {
             foreach line [split $expect_out(buffer) "\n"] {
                ts_log_fine "output with NL: $line"
+               set line [string trim $line]
+               if {[string first "_start_mark_" $line] >= 0} {
+                  # the lines before are the shell prompt of the remote session
+                  set output_started 1
+               } elseif {$output_started && $line != ""} {
+                  lappend job_output $line
+               }
                switch -glob $line {
+                  "*RUNNING AT*" -
+                  "*KILLED BY SIGNAL*" -
+                  "*EXIT CODE:*" -
+                  "*execvp error*" -
+                  "*error while loading shared libraries*" {
+                     # mpirun reports a failed process, the job ends without "testmpi finished"
+                     # wait shortly for the reports of the other processes
+                     lappend mpi_failures $line
+                     set timeout 10
+                  }
                   "testmpi finished *" {
                      ts_log_fine $line
                      if {$with_reschedule} {
@@ -238,6 +268,42 @@ proc mpi_basic_run_job {mpi version arch dir with_reschedule} {
    close_spawn_process $id
 
    return $ret
+}
+
+###
+# @brief build the error message for an MPI job that did not finish as expected
+#
+# @param job_id       - id of the MPI job
+# @param mpi          - name of the MPI installation
+# @param version      - version of the MPI installation
+# @param master_host  - host the master task of the job runs on
+# @param reason       - why waiting for the job output ended
+# @param job_output   - the non-empty job output lines seen so far
+# @param mpi_failures - the output lines in which mpirun reports a failed process
+# @return the error message
+##
+proc mpi_basic_job_error {job_id mpi version master_host reason job_output mpi_failures} {
+   set msg "job $job_id ($mpi $version, master task on $master_host): $reason"
+
+   if {[get_qstat_j_info $job_id qstat_j_info] == 1} {
+      append msg "\nthe job is still in the cluster"
+   } else {
+      append msg "\nthe job has ended"
+   }
+
+   if {[llength $mpi_failures] > 0} {
+      append msg "\nmpirun reported:\n   [join $mpi_failures "\n   "]"
+   }
+
+   set max_lines 30
+   if {[llength $job_output] == 0} {
+      append msg "\nthe job wrote no output"
+   } else {
+      append msg "\nlast $max_lines lines of the job output:\n   "
+      append msg [join [lrange $job_output end-[expr $max_lines - 1] end] "\n   "]
+   }
+
+   return $msg
 }
 
 proc mpi_basic_check_accounting {job_id dir} {
