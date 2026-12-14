@@ -322,6 +322,10 @@ proc commlib_shutdown_run {} {
          break
       }
 
+      # the case under test: the client closes its connection (ccm) while the server has not read
+      # all of its messages yet; the server answers them (bin) before the close response (ccrm).
+      # The test server pauses after the 10th message to make this happen, the retries are a
+      # safety net only.
       if {[string match "*client*ccm*client*bin*client*ccrm*" $qping_dump_output]} {
          ts_log_fine "there was a bin message between ccm and ccrm of client - good"
          break
@@ -330,13 +334,17 @@ proc commlib_shutdown_run {} {
             if {$CHECK_IS_SANITIZER_RUN} {
                # the instrumented binaries are too slow to get a message between ccm and ccrm,
                # the check says nothing then, see doc/sanitizer_runs.md
-               ts_log_config "error case did not occur in $run_counter runs (sanitizer build)"
+               ts_log_config "client never closed with unread messages in $run_counter runs\
+                              (sanitizer build)"
                break
             }
-            append error_text "max. test retry count reached! Error case did not occur!\n"
+            append error_text "the client never closed its connection while the server had\
+                               unread messages in $run_counter runs, the case under test was\
+                               not provoked\n"
             break
          } else {
-            ts_log_fine "===> rerun test error case did not occur! This was run $run_counter!"
+            set msg "===> rerun, the client did not close with unread messages in run $run_counter"
+            ts_log_fine $msg
          }
       }
    }
