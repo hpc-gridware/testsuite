@@ -215,7 +215,10 @@ proc sharetree_usage_phase {name start_var} {
 #   project,<name>   the usage value of a project
 #   upp,<user>       list of {project value} pairs, the usage of the user
 #                    under each project (UPP), for users in project subtrees
-# Every weighted usage name gets the value, as usage and as long term usage.
+#   create_users     optional: the users that do not exist yet, by default all
+#   create_projects  optional: the projects that do not exist yet, by default all
+# Every weighted usage name gets the value, as usage and as long term usage; a
+# user without upp entry loses the usage under projects it had before.
 # Objects that do not exist yet are created: by bulk request since 9.2, in the
 # spool before. The qmaster is stopped while the spool is written.
 #
@@ -256,21 +259,24 @@ proc sharetree_usage_write_spool {spec_var {stamp "0"}} {
       if {![info exists spec($key)]} {
          set spec($key) {}
       }
+      if {![info exists spec(create_$key)]} {
+         set spec(create_$key) $spec($key)
+      }
    }
 
    # the objects: bulk since 9.2, else copies of a reference object in the spool
    set refs {}
    set phase_start [clock milliseconds]
    if {[ge_has_feature "bulk-object-requests" 1]} {
-      if {![sharetree_usage_bulk_create $spec(users) $spec(projects)]} {
+      if {![sharetree_usage_bulk_create $spec(create_users) $spec(create_projects)]} {
          return 0
       }
    } else {
-      if {[llength $spec(users)] > 0} {
+      if {[llength $spec(create_users)] > 0} {
          add_user "tsusage_ref_user"
          lappend refs user "tsusage_ref_user"
       }
-      if {[llength $spec(projects)] > 0} {
+      if {[llength $spec(create_projects)] > 0} {
          add_project "tsusage_ref_prj"
          lappend refs project "tsusage_ref_prj"
       }
@@ -310,7 +316,8 @@ proc sharetree_usage_write_spool {spec_var {stamp "0"}} {
 
    # one awk process for all files: read the existing file, or the reference
    # object's if there is none yet, and replace name, usage, time stamp, long
-   # term usage and, for users, the projects
+   # term usage and, for users, the projects; a user that keeps its object but
+   # is no longer below a project loses the project line
    set body {
       data=$1; stamp=$2; uref=$3; pref=$4
       awk -F'|' -v stamp="$stamp" -v uref="$uref" -v pref="$pref" '
@@ -330,8 +337,13 @@ proc sharetree_usage_write_spool {spec_var {stamp "0"}} {
             else if (l ~ /^usage /) l = "usage " usage
             else if (l ~ /^usage_time_stamp /) l = "usage_time_stamp " stamp
             else if (l ~ /^long_term_usage /) l = "long_term_usage " usage
-            else if (kind == "U" && l ~ /^project /) { has_project = 1; if (upp != "") l = "project " substr(upp, 9) }
-            else if (kind == "U" && l ~ /^default_project / && !has_project && upp != "") out = out "project " substr(upp, 9) "\n"
+            else if (kind == "U" && l ~ /^project /) {
+               has_project = 1
+               if (upp == "") continue
+               l = "project " substr(upp, 9)
+            }
+            else if (kind == "U" && l ~ /^default_project / && !has_project && upp != "")
+               out = out "project " substr(upp, 9) "\n"
             out = out l "\n"
          }
          printf "%s", out > file
@@ -487,35 +499,66 @@ proc sharetree_usage_verify {expected_var {tolerance 0.05} {timeout 300} {raise_
    return $bad
 }
 
+## @brief The number of users and projects that still have usage
+#
+# Asked after the objects of a test are gone: qconf -clearusage spools every
+# user and project again, which takes minutes with ten thousands of them, and
+# is needed only if an object that stays has usage.
+#
+# @param limit with more remaining objects than this, they are not looked at one by one
+#
+# @return the number of objects with usage, -1 if there are more objects than
+#         limit or they cannot be read
+proc sharetree_usage_left {{limit 200}} {
+   global CHECK_USER
+   get_current_cluster_config_array ts_config
+
+   # a usage list counts when one of its values is not zero, e.g. cpu=12.000000
+   set body {
+      . "$1"; limit=$2
+      users=$(qconf -suserl 2>/dev/null); projects=$(qconf -sprjl 2>/dev/null)
+      if [ $(echo "$users $projects" | wc -w) -gt "$limit" ]; then echo "RESULT many"; exit 0; fi
+      objects=0; used=0
+      for kind in user prj; do
+         list=$users; [ $kind = prj ] && list=$projects
+         for name in $list; do
+            out=$(qconf -s$kind "$name" 2>/dev/null) || continue
+            objects=$((objects + 1))
+            echo "$out" | grep -Eq '^(usage|long_term_usage|project) .*=[0-9]*\.?[0-9]*[1-9]' && used=$((used + 1))
+         done
+      done
+      echo "RESULT objects $objects used $used"
+   }
+   set output [perf_remote_script $ts_config(master_host) $CHECK_USER "usage_left" $body \
+                  "$ts_config(product_root)/$ts_config(cell)/common/settings.sh $limit" [expr {60 + $limit}] exit_state]
+   if {$exit_state == 0 && [regexp {RESULT objects ([0-9]+) used ([0-9]+)} $output match objects used]} {
+      ts_log_fine "$objects remaining users and projects, $used of them with usage"
+      return $used
+   }
+   ts_log_fine "the usage of the remaining users and projects was not looked at:\n$output"
+   return -1
+}
+
 ## @brief Remove the usage and the objects made for a share tree test
+#
+# The objects are deleted first, which takes their usage with them; qconf
+# -clearusage follows only if a remaining user or project has usage
+# (sharetree_usage_left()).
 #
 # @param users    the user names to delete
 # @param projects the project names to delete
 #
-# The seconds of qconf -clearusage and of deleting the objects are left in the
-# global array sharetree_usage_cleanup_times (clearusage, delete).
+# The seconds of deleting the objects and of qconf -clearusage (0 when it was
+# not needed) are left in the global array sharetree_usage_cleanup_times
+# (delete, clearusage), with the number of deleted objects (objects) and
+# whether -clearusage ran (clearusage_run, 0 or 1).
 #
 # @return nothing
 proc sharetree_usage_cleanup {users projects} {
-   global CHECK_USER sharetree_usage_cleanup_times
+   global CHECK_USER sharetree_usage_cleanup_times sharetree_usage_batch
    unset -nocomplain sharetree_usage_cleanup_times
    set start [clock milliseconds]
-   # -clearusage spools every user and project again: 10 000 of them took 42 s
-   # on an idle 9.1 Debug qmaster with the spool on NFS
-   set timeout [expr {60 + ([llength $users] + [llength $projects]) / 50}]
-   # With 20 000 users a 9.1 Debug qmaster needs longer than qconf waits for the
-   # answer ("failed receiving gdi request response"); the qmaster still clears
-   # the usage, and the objects are deleted next anyway, which takes their usage
-   # with them. So a failure here is noted, not an error.
-   set output [start_sge_bin "qconf" "-clearusage" "" $CHECK_USER prg_exit_state $timeout]
-   if {$prg_exit_state != 0} {
-      ts_log_fine "WARNING: qconf -clearusage did not answer in time, the objects are deleted anyway:\n$output"
-   }
-   set now [clock milliseconds]
-   set sharetree_usage_cleanup_times(clearusage) [format "%.2f" [expr {($now - $start) / 1000.0}]]
-   set start $now
    # in batches, for the same reason as sharetree_usage_bulk_create()
-   global sharetree_usage_batch
    foreach {opt list what} [list "-duser" $users "user" "-dprj" $projects "project"] {
       for {set first 0} {$first < [llength $list]} {incr first $sharetree_usage_batch} {
          set names [lrange $list $first [expr {$first + $sharetree_usage_batch - 1}]]
@@ -524,6 +567,20 @@ proc sharetree_usage_cleanup {users projects} {
          }
       }
    }
-   set sharetree_usage_cleanup_times(delete) [format "%.2f" [expr {([clock milliseconds] - $start) / 1000.0}]]
+   set now [clock milliseconds]
+   set sharetree_usage_cleanup_times(delete) [format "%.2f" [expr {($now - $start) / 1000.0}]]
    set sharetree_usage_cleanup_times(objects) [expr {[llength $users] + [llength $projects]}]
+   set start $now
+
+   set sharetree_usage_cleanup_times(clearusage_run) 0
+   if {[sharetree_usage_left] != 0} {
+      set sharetree_usage_cleanup_times(clearusage_run) 1
+      # -clearusage spools every user and project again: 10 000 of them took 42 s
+      # on an idle 9.1 Debug qmaster with the spool on NFS
+      set output [start_sge_bin "qconf" "-clearusage" "" $CHECK_USER prg_exit_state 300]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "qconf -clearusage failed:\n$output"
+      }
+   }
+   set sharetree_usage_cleanup_times(clearusage) [format "%.2f" [expr {([clock milliseconds] - $start) / 1000.0}]]
 }
