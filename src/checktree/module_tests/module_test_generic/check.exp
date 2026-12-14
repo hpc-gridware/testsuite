@@ -171,6 +171,8 @@ lappend generic_module_tests {test_spool_json_numbers "9.2.0" 0 ""}
 # CS-3486: the reader and writer of resource map values in the flatfile spooling, also the linear time of large id
 # ranges; built and installed but run by no check before
 lappend generic_module_tests {test_spool_flatfile_rsmap "9.2.0" 0 ""}
+# CS-3542: a job path starting with ~ is expanded without overflowing a stack buffer of sge_execd
+lappend generic_module_tests {test_execd_expand_path "9.2.0" 0 ""}
 
 # the levels of binaries which the version of the cluster does not have are left out
 # when the check tree is read, see ocs_module_test_set_version_ranges
@@ -220,6 +222,7 @@ set check_description(37) "test_procedure_qquota_controller"
 set check_description(38) "test_spool_flatfile2"
 set check_description(39) "test_spool_json_numbers"
 set check_description(40) "test_spool_flatfile_rsmap"
+set check_description(41) "test_execd_expand_path"
 
 set check_functions {}
 lappend check_functions "generic_module_tests_run"
