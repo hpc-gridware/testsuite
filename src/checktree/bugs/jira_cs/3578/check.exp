@@ -1,0 +1,179 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3578: qstat -explain a shows all alarm reasons of a queue with many load thresholds.
+#
+# The alarm reasons of a queue instance were appended with strncat() into a buffer of 2048 bytes,
+# limited by the size of the buffer instead of the space left in it. A queue in load alarm with
+# many or long load thresholds wrote beyond the buffer, in qstat or - with qstat rendered by
+# sge_qmaster, the default - on the stack of sge_qmaster.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+# 9.0.15 and 9.1.9 got the fix as well
+set check_version_range "9.0.15 9.1.9"
+
+# define test's name and run level descriptions
+set check_name            "cs3578"
+set check_category        "BUG QMASTER QSTAT VERIFIED"
+set check_description(0)  "qstat -explain a shows all alarm reasons of a queue with many load thresholds"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3578_setup
+set check_cleanup_function cs3578_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3578_explain_all_alarm_reasons"
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief The names of the attributes used as load thresholds
+#
+# Each name is 100 characters long, the longest the message about a missing attribute prints in
+# full. 25 of them give a reason text of about 3600 bytes.
+#
+# @return the list of attribute names
+proc cs3578_attribute_names {} {
+   set names {}
+   for {set i 0} {$i < 25} {incr i} {
+      set name [format "cs3578_%02d_" $i]
+      append name [string repeat "x" [expr 100 - [string length $name]]]
+      lappend names $name
+   }
+   return $names
+}
+
+## @brief Add the attributes and a queue in load alarm whose thresholds name all of them
+#
+# The attributes have no value on any host, so each threshold gets a line about the missing
+# attribute. The threshold np_load_avg=0 puts the queue into load alarm.
+#
+# @return 0 on success, 99 if the cluster could not be prepared
+proc cs3578_setup {} {
+   global cs3578_host cs3578_complex_backup cs3578_queue_added
+
+   set cs3578_host [host_conf_get_suited_hosts]
+
+   get_complex cs3578_complex_backup
+   foreach name [cs3578_attribute_names] {
+      set complex($name) "$name INT <= YES NO 0 0"
+   }
+   if {[set_complex complex] < 0} {
+      ts_log_config "cannot add the attributes of the load thresholds"
+      # the cleanup function is not called when the setup returns 99
+      cs3578_cleanup
+      return 99
+   }
+
+   set thresholds "np_load_avg=0"
+   foreach name [cs3578_attribute_names] {
+      append thresholds ",$name=1"
+   }
+   set queue(load_thresholds) $thresholds
+   set queue(slots) 1
+   if {[add_queue "cs3578.q" $cs3578_host queue] < 0} {
+      ts_log_config "cannot add the queue cs3578.q"
+      cs3578_cleanup
+      return 99
+   }
+   set cs3578_queue_added 1
+
+   return 0
+}
+
+## @brief Remove the queue and the attributes
+#
+# @return nothing
+proc cs3578_cleanup {} {
+   global cs3578_host cs3578_complex_backup cs3578_queue_added
+
+   if {[info exists cs3578_queue_added]} {
+      del_queue "cs3578.q" "" 1 1
+   }
+   if {[info exists cs3578_complex_backup]} {
+      reset_complex cs3578_complex_backup
+   }
+
+   unset -nocomplain cs3578_host cs3578_complex_backup cs3578_queue_added
+}
+
+# -------- test procedures ---------------------------------------------------
+
+## @brief qstat -explain a, rendered by qstat and by sge_qmaster, shows the alarm reasons of all thresholds
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3578_explain_all_alarm_reasons {} {
+   global cs3578_host
+   get_current_cluster_config_array ts_config
+
+   if {[wait_for_queue_state "cs3578.q@$cs3578_host" "a" 120] == -1} {
+      return
+   }
+
+   # the client side first: there a failure kills only qstat; 9.0 has no -ectx, qstat renders itself there
+   if {[is_version_in_range "9.0.0" "9.0.99"]} {
+      set contexts {""}
+   } else {
+      set contexts {client server}
+   }
+   foreach ectx $contexts {
+      if {$ectx eq ""} {
+         set output [start_sge_bin "qstat" "-f -q cs3578.q -explain a"]
+      } else {
+         set output [start_sge_bin "qstat" "-ectx $ectx -f -q cs3578.q -explain a"]
+      }
+      ts_log_fine "qstat -ectx $ectx -f -q cs3578.q -explain a (exit $prg_exit_state):\n$output"
+      if {$prg_exit_state != 0} {
+         ts_log_severe "qstat -ectx $ectx -explain a failed with exit state $prg_exit_state:\n$output"
+         return
+      }
+      if {![is_qmaster_alive $ts_config(master_host) [get_qmaster_spool_dir]]} {
+         ts_log_severe "sge_qmaster is gone after qstat -ectx $ectx -explain a:\n$output"
+         return
+      }
+      if {[string first "np_load_avg=" $output] < 0} {
+         ts_log_severe "qstat -ectx $ectx -explain a does not show the alarm of np_load_avg:\n$output"
+         return
+      }
+      # 9.0 cuts the reasons at the size of its buffer (CS-3578), the first threshold has to be there
+      set names [cs3578_attribute_names]
+      if {$ectx eq ""} {
+         set names [lrange $names 0 0]
+      }
+      foreach name $names {
+         if {[string first $name $output] < 0} {
+            ts_log_severe "qstat -ectx $ectx -explain a does not show the threshold $name:\n$output"
+            return
+         }
+      }
+   }
+}
