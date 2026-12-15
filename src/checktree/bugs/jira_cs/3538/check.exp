@@ -1,0 +1,207 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3538: the systemd OOM kill of a job scope is sometimes not detected, the accounting record
+# has no deleted_by.
+# With OOMPolicy=kill the OOM killer kills the whole job scope, and systemd is expected to leave
+# the scope in the failed state with Result=oom-kill, which sge_execd reads after the job has
+# ended. Sometimes systemd handles "cgroup empty" of the scope before the OOM event: the scope
+# ends with Result=success and is unloaded, and the OOM kill is lost. In the lab this happens with
+# systemd 259 and 261 for most of the jobs, with systemd 255 it was never seen.
+# The check runs a number of OOM jobs on every execution host where OOMPolicy can be set on the
+# job scope (cgroup v2, systemd 252 or newer), and reports every OOM-killed job without deleted_by.
+# The jobs are the ones of the check systemd_deleted_by.
+#
+# The check is not VERIFIED: it does not run in a full testsuite run, only when started by name.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "yes"
+set check_version_range "9.1.8"
+
+set check_name           "issue_3538"
+set check_category       "BUG ACCOUNTING EXECD SYSTEMD"
+set check_description(0) "every job ended by the systemd OOM killer has deleted_by\
+                          oom-killer@<hostname> in its accounting record (CS-3538)"
+
+set check_needs          "init_core_system"
+
+set check_setup_function issue_3538_setup
+set check_cleanup_function issue_3538_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3538_oom_kills_detected"
+
+# ---------------------------------------------------------------------------
+
+## @brief Selects the execution hosts where OOMPolicy can be set on the job scope
+#
+# @return 0 on success, 99 if there is no such host
+proc issue_3538_setup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+   global issue_3538_hosts issue_3538_systemd_version issue_3538_kernel_version
+   global issue_3538_jobs_per_host
+
+   # the number of OOM jobs per host, in the lab most of 20 jobs show the bug with systemd 259
+   set issue_3538_jobs_per_host 20
+
+   set issue_3538_hosts {}
+   foreach host $ts_config(execd_nodes) {
+      set version [systemd_get_version $host]
+      if {$version >= 252 && [systemd_get_cgroup_version $host] == 2} {
+         lappend issue_3538_hosts $host
+         set issue_3538_systemd_version($host) $version
+         set kernel [string trim [start_remote_prog $host $CHECK_USER "uname" "-r"]]
+         if {$prg_exit_state != 0} {
+            set kernel "unknown"
+         }
+         set issue_3538_kernel_version($host) $kernel
+         ts_log_fine "host $host runs systemd $version with cgroup v2, kernel $kernel"
+      }
+   }
+   if {[llength $issue_3538_hosts] == 0} {
+      ts_log_config "no execution host with cgroup v2 and systemd 252 or newer"
+      return 99
+   }
+
+   return 0
+}
+
+## @brief Deletes the jobs of the check
+proc issue_3538_cleanup {} {
+   global issue_3538_hosts issue_3538_systemd_version issue_3538_kernel_version
+   global issue_3538_jobs_per_host
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs 60
+
+   unset -nocomplain issue_3538_hosts issue_3538_systemd_version issue_3538_kernel_version
+   unset -nocomplain issue_3538_jobs_per_host
+}
+
+## @brief Every OOM-killed job has deleted_by oom-killer@<hostname>
+#
+# Submits the OOM jobs to all selected hosts at once, waits for their end and reads their
+# accounting records. A killed job without deleted_by is an OOM kill that sge_execd did not
+# detect. A killed job has exit status 137, or 143 when systemd stopped the rest of the scope
+# with SIGTERM. A job which was not killed cannot show the bug, it is only counted.
+proc issue_3538_oom_kills_detected {} {
+   get_current_cluster_config_array ts_config
+   global issue_3538_hosts issue_3538_systemd_version issue_3538_kernel_version
+   global issue_3538_jobs_per_host
+
+   set oom_job "$ts_config(testsuite_root_dir)/checktree/functional/systemd/deleted_by/oom_job.sh"
+
+   set first_job_id 0
+   set last_job_id 0
+   foreach host $issue_3538_hosts {
+      set arch [resolve_arch $host]
+      set work "$ts_config(product_root)/examples/jobsbin/$arch/work"
+      # the child of the job writes 300 MB, MemoryMax of the job scope is 100 MB
+      set job_args "-l h=$host,h_rss=100M -v SGE_DEBUG_MEMORY_SWAP_MAX=0 -o /dev/null -j y"
+      append job_args " $oom_job 5 $work 300 5"
+      for {set i 0} {$i < $issue_3538_jobs_per_host} {incr i} {
+         set job_id [submit_job $job_args 1 60 "" "" "" 0]
+         if {$job_id <= 0} {
+            return
+         }
+         set job_host($job_id) $host
+         if {$first_job_id == 0} {
+            set first_job_id $job_id
+         }
+         set last_job_id $job_id
+      }
+   }
+   ts_log_fine "submitted jobs $first_job_id to $last_job_id"
+
+   if {[wait_for_end_of_all_jobs 900] != 0} {
+      return
+   }
+
+   # wait for all accounting records
+   set expected [array size job_host]
+   set timeout [expr [clock seconds] + 60]
+   while 1 {
+      if {[get_qacct_multi $first_job_id $last_job_id qacct_info "" "" 1 \
+              {exit_status deleted_by}] != 0} {
+         return
+      }
+      set records [llength $qacct_info(index)]
+      if {$records >= $expected || [clock seconds] > $timeout} {
+         break
+      }
+      sleep_for_seconds 2
+   }
+   if {$records < $expected} {
+      ts_log_severe "found $records accounting records of the jobs $first_job_id to\
+                     $last_job_id, expected $expected"
+      return
+   }
+
+   foreach host $issue_3538_hosts {
+      set oom_killed($host) 0
+      set missed($host) {}
+   }
+   foreach key $qacct_info(index) {
+      set job_id [lindex [split $key ","] 0]
+      if {![info exists job_host($job_id)]} {
+         continue
+      }
+      set host $job_host($job_id)
+      set exit_status $qacct_info($key,exit_status)
+      if {$exit_status != 137 && $exit_status != 143} {
+         continue
+      }
+      incr oom_killed($host)
+      if {![info exists qacct_info($key,deleted_by)] || $qacct_info($key,deleted_by) == "" ||
+          $qacct_info($key,deleted_by) == "NONE"} {
+         lappend missed($host) $job_id
+      }
+   }
+
+   # one row per host
+   set columns {"kernel" "systemd" "jobs killed" "without deleted_by"}
+   set errors ""
+   foreach host $issue_3538_hosts {
+      set table(kernel,$host) $issue_3538_kernel_version($host)
+      set table(systemd,$host) $issue_3538_systemd_version($host)
+      set table(jobs\ killed,$host) "$oom_killed($host) of $issue_3538_jobs_per_host"
+      set table(without\ deleted_by,$host) [llength $missed($host)]
+      if {[llength $missed($host)] > 0} {
+         append errors "host $host: jobs [join $missed($host) ,] have no deleted_by\n"
+      }
+      if {$oom_killed($host) == 0} {
+         append errors "host $host: no job was killed, the host cannot show the bug\n"
+      }
+   }
+   ts_log_info "OOM-killed jobs per host:\n[print_xy_array $columns $issue_3538_hosts table]"
+
+   if {$errors != ""} {
+      ts_log_severe "OOM kills without deleted_by in the accounting record:\n$errors"
+   }
+}
