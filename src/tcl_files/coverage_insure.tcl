@@ -143,10 +143,13 @@ proc insure_join_dirs {} {
    ts_log_fine " done"
 }
 
+## @brief Compute the Insure++ coverage - not implemented, the body only notes the tca calls for it.
+#
+# @return none
 proc insure_compute_coverage {} {
 # source code with coverage for a certain file:
-# tca -ds -ct -fF sge_dstring.c /cod_home/joga/sys/tca/*/*/tca*.log
+# tca -ds -ct -fF sge_string.cc /cod_home/joga/sys/tca/*/*/tca*.log
 #
 # coverage summary per file
-# tca -dS -fF sge_dstring.c /cod_home/joga/sys/tca/*/*/tca*.log
+# tca -dS -fF sge_string.cc /cod_home/joga/sys/tca/*/*/tca*.log
 }
