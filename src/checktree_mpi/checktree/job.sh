@@ -54,6 +54,12 @@ echo "taskset output: $taskset"
 echo "Starting in $PWD: mpirun $TASK_SCRIPT $@"
 
 MPIRUN_OPTIONS=""
+echo $MPIR_HOME | grep openmpi > /dev/null 2>&1
+if [ $? -eq 0 ]; then
+    # Open MPI binds every process to a core by default and refuses to start if a host gets
+    # more processes than it has cores. Binding is not tested here, so switch it off.
+    MPIRUN_OPTIONS="$MPIRUN_OPTIONS --bind-to none"
+fi
 #echo $MPIR_HOME | grep openmpi > /dev/null 2>&1
 #if [ $? -eq 0 ]; then
 #    MPIRUN_OPTIONS="$MPIRUN_OPTIONS --oversubscribe"
