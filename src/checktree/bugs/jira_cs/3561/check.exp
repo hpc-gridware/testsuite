@@ -1,0 +1,135 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3561: the suspend and continue mails (qsub -m s) carry the job information in their body.
+#
+# sge_execd builds the body from MSG_MAIL_BODY_SSSSS (subject, master queue, owner, submission and
+# start time) and then overwrote it with a lone newline, so the mail arrived without any text.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3561"
+set check_category        "BUG EXECD MAIL VERIFIED"
+set check_description(0)  "the suspend and continue mails carry the job information"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3561_setup
+set check_cleanup_function cs3561_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3561_suspend_mail_body"
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Capture the mails of the cluster
+#
+# @return 0 on success, 99 if the mails cannot be captured
+proc cs3561_setup {} {
+   if {[ocs_mail_capture_enable] == ""} {
+      ts_log_config "cannot capture the mails of the cluster"
+      return 99
+   }
+   return 0
+}
+
+## @brief Remove the jobs and restore the mailer
+#
+# @return nothing
+proc cs3561_cleanup {} {
+   delete_all_jobs
+   wait_for_end_of_all_jobs 60
+   ocs_mail_capture_disable
+}
+
+# -------- test procedures ---------------------------------------------------
+
+## @brief Wait for the mail of a job whose subject matches a pattern and check its body
+#
+# @param job_id the job
+# @param what "suspend" or "continue", for the messages
+# @param action_pattern glob pattern the subject has to match after "Job <id>"
+# @param owner the owner of the job, which the body names
+# @return nothing; failures are reported through ts_log_severe
+proc cs3561_check_mail {job_id what action_pattern owner} {
+   set mail ""
+   set end [expr {[clock seconds] + [ts_scale_timeout 60]}]
+   while {$mail == "" && [clock seconds] < $end} {
+      if {[ocs_mail_capture_get mails 1 10 0] > 0} {
+         foreach m $mails {
+            if {[string match "*$job_id*$action_pattern*" [dict get $m subject]]} {
+               set mail $m
+               break
+            }
+         }
+      }
+   }
+   if {$mail == ""} {
+      ts_log_severe "no $what mail for job $job_id was sent"
+      return
+   }
+   set body [dict get $mail body]
+   # the body repeats the subject (with the job id) and names the owner of the job
+   if {[string first $job_id $body] < 0 || [string first $owner $body] < 0} {
+      ts_log_severe "the $what mail of job $job_id does not carry the job information, its body is:\n\"$body\""
+   } else {
+      ts_log_fine "the $what mail of job $job_id carries the job information"
+   }
+}
+
+## @brief Suspend and continue a job submitted with -m s and check the bodies of both mails
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3561_suspend_mail_body {} {
+   global CHECK_USER
+
+   ocs_mail_capture_clear
+
+   set job_id [submit_job "-m s -M cs3561@localhost -o /dev/null -j y -b y sleep 1000"]
+   if {$job_id <= 0} {
+      return
+   }
+   if {[wait_for_jobstart $job_id "" 60] != 0} {
+      return
+   }
+
+   suspend_job $job_id
+   cs3561_check_mail $job_id "suspend" "Suspended" $CHECK_USER
+
+   ocs_mail_capture_clear
+   unsuspend_job $job_id
+   cs3561_check_mail $job_id "continue" "Continued" $CHECK_USER
+
+   delete_job $job_id 1
+}
