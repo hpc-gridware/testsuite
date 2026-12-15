@@ -208,11 +208,22 @@ proc mpi_basic_run_job {mpi version arch dir with_reschedule} {
                               $reason $job_output $mpi_failures]
             set ret 0
          }
-         "\r * done" {
-            foreach line [split $expect_out(buffer) "\r"] {
-               #ts_log_fine "output with CR: $line"
-               if {[string first " done" $line] > 0} {
-                  set work_done [lindex [string trim $line] 0]
+         "?*\[\r\n\]" {
+            # testmpi ends its progress lines with a newline, before 9.1.9 with a carriage return
+            # only, so split at both
+            foreach line [split $expect_out(buffer) "\r\n"] {
+               set line [string trim $line]
+               if {$line == ""} {
+                  continue
+               }
+               ts_log_fine "output: $line"
+               if {[string first "_start_mark_" $line] >= 0} {
+                  # the lines before are the shell prompt of the remote session
+                  set output_started 1
+                  continue
+               }
+               if {[regexp {^([0-9]+) done$} $line match work_done]} {
+                  # progress, not kept for the error message
                   ts_log_fine "$work_done:$work_total work_packages done"
                   if {$work_done > 30 && $with_reschedule && !$rescheduled} {
                      # reschedule the job
@@ -220,18 +231,9 @@ proc mpi_basic_run_job {mpi version arch dir with_reschedule} {
                      start_sge_bin "qmod" "-s $job_id"
                      set rescheduled 1
                   }
+                  continue
                }
-            }
-            exp_continue
-         }
-         "?*\n" {
-            foreach line [split $expect_out(buffer) "\n"] {
-               ts_log_fine "output with NL: $line"
-               set line [string trim $line]
-               if {[string first "_start_mark_" $line] >= 0} {
-                  # the lines before are the shell prompt of the remote session
-                  set output_started 1
-               } elseif {$output_started && $line != ""} {
+               if {$output_started} {
                   lappend job_output $line
                }
                switch -glob $line {
