@@ -1,0 +1,105 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3566: a rejected qalter -N leaves the job with its old name.
+#
+# sge_qmaster kept a pointer to the old job name, stored the new name (which frees the old one) and
+# restored the old name through that pointer when the new name was rejected - a copy from freed
+# memory. The restored name was then whatever the allocator had left in that memory.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3566"
+set check_category        "BUG QMASTER QALTER VERIFIED"
+set check_description(0)  "a rejected qalter -N leaves the job name unchanged"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3566_setup
+set check_cleanup_function cs3566_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3566_rejected_name_keeps_old_name"
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Nothing to prepare
+#
+# @return 0
+proc cs3566_setup {} {
+   return 0
+}
+
+## @brief Remove the job
+#
+# @return nothing
+proc cs3566_cleanup {} {
+   delete_all_jobs
+   wait_for_end_of_all_jobs 60
+}
+
+# -------- test procedures ---------------------------------------------------
+
+## @brief Submit a held job, try to give it an invalid name and check that its name is unchanged
+#
+# The old name is longer than the allocator's bookkeeping at the start of a freed block, so a copy
+# from freed memory shows up as a changed name.
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3566_rejected_name_keeps_old_name {} {
+   set old_name "cs3566_original_job_name_long_enough"
+   set job_id [submit_job "-h -N $old_name -o /dev/null -j y -b y sleep 1000"]
+   if {$job_id <= 0} {
+      return
+   }
+
+   foreach bad_name {"bad/name" "bad:name"} {
+      set output [start_sge_bin "qalter" "-N $bad_name $job_id"]
+      ts_log_fine "qalter -N $bad_name $job_id (exit $prg_exit_state):\n$output"
+      if {$prg_exit_state == 0} {
+         ts_log_severe "qalter -N $bad_name was accepted:\n$output"
+         return
+      }
+      if {[get_qstat_j_info $job_id qstat_j_info] != 1} {
+         ts_log_severe "qstat -j $job_id failed"
+         return
+      }
+      if {$qstat_j_info(job_name) != $old_name} {
+         ts_log_severe "after the rejected qalter -N $bad_name job $job_id is named\
+                        \"$qstat_j_info(job_name)\" instead of \"$old_name\""
+         return
+      }
+   }
+   ts_log_fine "job $job_id kept its name $old_name"
+}
