@@ -21,12 +21,14 @@
 
 # Pe task of the tightly integrated job of the check ckpt_migration_pe_tasks.
 #
-# Creates the file "task.started" in the work directory and runs until it is killed.
+# Writes its pid into the file "task.pid" and creates the file "task.started" in the work directory,
+# then runs until it is killed. The check also runs it as a plain batch job.
 #
 # usage: pe_tasks_task.sh <work_dir>
 
 dir="$1"
 
+echo $$ > "$dir/task.pid"
 touch "$dir/task.started"
 while true; do
    sleep 1

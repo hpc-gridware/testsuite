@@ -36,6 +36,10 @@
 # CS-3552: the exception was taken from the "when" bits, not from the reason of the migration, so
 # qconf -kej skipped the pe tasks of a job with "sx", on a slave host it signalled nothing at all.
 #
+# Found with the check: do_signal_queue() turned the SGE_SIGSTOP of a queue suspend into SGE_MIGRATE
+# for a job that migrates on suspend and kept SGE_MIGRATE for all further jobs of the queue, so they
+# were killed instead of suspended.
+#
 # The checkpointing environments of the check use the application-level interface: on SGE_MIGRATE
 # the shepherd of each task starts the migr_command, which logs the job_pid of the task into a log
 # on its host, so the logs tell which tasks were asked to migrate.
@@ -72,6 +76,7 @@ lappend check_functions "ckpt_pet_shutdown_migrates_pe_tasks"
 lappend check_functions "ckpt_pet_shutdown_migrates_pe_tasks_also_on_suspend"
 lappend check_functions "ckpt_pet_shutdown_migrates_slave_pe_tasks"
 lappend check_functions "ckpt_pet_suspend_migrates_master_task_only"
+lappend check_functions "ckpt_pet_queue_suspend_suspends_other_jobs"
 
 # -------- local test procedures: initialization------------------------------
 
@@ -97,7 +102,7 @@ proc ckpt_pet_setup {} {
 
    foreach host $ckpt_pet_hosts {
       start_remote_prog $host $CHECK_USER "rm" "-rf $ckpt_pet_dir"
-      set output [start_remote_prog $host $CHECK_USER "mkdir" "-p $ckpt_pet_dir"]
+      set output [start_remote_prog $host $CHECK_USER "mkdir" "-p $ckpt_pet_dir/ckpt $ckpt_pet_dir/plain"]
       if {$prg_exit_state != 0} {
          ts_log_severe "cannot create the work directory $ckpt_pet_dir on $host:\n$output"
          return 99
@@ -244,7 +249,8 @@ proc ckpt_pet_submit_job {ckpt task_host} {
    global ckpt_pet_hosts ckpt_pet_dir
 
    foreach host $ckpt_pet_hosts {
-      start_remote_prog $host $CHECK_USER "rm" "-f $ckpt_pet_dir/migr.log $ckpt_pet_dir/task.started"
+      start_remote_prog $host $CHECK_USER "rm" "-f $ckpt_pet_dir/migr.log $ckpt_pet_dir/task.started\
+                                                $ckpt_pet_dir/task.pid"
    }
 
    set master_host [lindex $ckpt_pet_hosts 0]
@@ -420,5 +426,69 @@ proc ckpt_pet_suspend_migrates_master_task_only {} {
    if {$tasks != 1} {
       ts_log_severe "suspending job $job_id asked $tasks task(s) to migrate instead of the master task\
                      only:\n[join $lines "\n"]"
+   }
+}
+
+## @brief A queue suspend suspends the jobs after a job that migrates on suspend
+#
+# Two jobs run in the same queue instance: first one whose checkpointing environment migrates on
+# suspend, then a plain one. Suspending the queue instance migrates the first job and suspends the
+# second one. do_signal_queue() turned the signal into SGE_MIGRATE for the first job and kept it for
+# the second one, whose shepherd then killed it instead of stopping it.
+#
+# @return nothing; reports a failure through ts_log_severe
+proc ckpt_pet_queue_suspend_suspends_other_jobs {} {
+   global CHECK_ACTUAL_TEST_PATH CHECK_USER
+   global ckpt_pet_hosts ckpt_pet_dir
+
+   set host [lindex $ckpt_pet_hosts 0]
+   set queue "ckpt_pet.q@$host"
+   set task "$CHECK_ACTUAL_TEST_PATH/pe_tasks_task.sh"
+   start_remote_prog $host $CHECK_USER "rm" "-f $ckpt_pet_dir/migr.log $ckpt_pet_dir/ckpt/task.started\
+                                            $ckpt_pet_dir/plain/task.started $ckpt_pet_dir/plain/task.pid"
+
+   # the job that migrates first, it gets the lower job id
+   set jobs {}
+   foreach {kind args} [list ckpt "-ckpt ckpt_pet_x" plain ""] {
+      set job_id [submit_job "$args -q $queue -o /dev/null -j y $task $ckpt_pet_dir/$kind"]
+      if {$job_id <= 0} {
+         foreach job_id $jobs {
+            delete_job $job_id 1
+         }
+         return
+      }
+      lappend jobs $job_id
+      if {[wait_for_remote_file $host $CHECK_USER "$ckpt_pet_dir/$kind/task.started" 120] != 0} {
+         foreach job_id $jobs {
+            delete_job $job_id 1
+         }
+         return
+      }
+   }
+   set pid [string trim [start_remote_prog $host $CHECK_USER "cat" "$ckpt_pet_dir/plain/task.pid"]]
+
+   suspend_queue $queue
+   set lines [ckpt_pet_wait_for_migrated_tasks $host 1 60]
+
+   # the plain job has to be stopped, not gone
+   set state ""
+   set end [expr {[clock seconds] + [ts_scale_timeout 30]}]
+   while {[clock seconds] <= $end} {
+      set state [string trim [start_remote_prog $host $CHECK_USER "ps" "-o stat= -p $pid" \
+                              prg_exit_state 60 0 "" "" 0 0 0 0]]
+      if {[string match "T*" $state] || $state eq ""} {
+         break
+      }
+      after 1000
+   }
+   unsuspend_queue $queue
+   delete_job [lindex $jobs 0] 1
+   delete_job [lindex $jobs 1] 1
+
+   if {[ckpt_pet_migrated_tasks $lines] != 1} {
+      ts_log_severe "suspending $queue did not migrate job [lindex $jobs 0]:\n[join $lines "\n"]"
+   }
+   if {![string match "T*" $state]} {
+      ts_log_severe "suspending $queue did not stop job [lindex $jobs 1] (process $pid, state \"$state\")"
    }
 }
