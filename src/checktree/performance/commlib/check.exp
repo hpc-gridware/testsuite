@@ -509,6 +509,11 @@ if {0} {
 }
 }
 
+## @brief Run the virtual qmaster against virtual gdi and event clients and save the parsed status lines
+#
+# The output of test_virtual_qmaster is logged as its line count and last status line only (CS-3579).
+#
+# @return none; failures are reported through ts_log_severe
 proc cl_throughput_run {} {
    global ts_config  CHECK_USER cl_throughput_prot_output_dir
    global CHECK_ACT_LEVEL commlib_host_list step_list
@@ -584,7 +589,11 @@ proc cl_throughput_run {} {
          set has_errors 1
          break
       }
-      ts_log_fine "output:\n$result"
+      # CS-3579: the output is not logged in full, a binary printing a line per loop pass made it millions of lines
+      set output_lines [split [string trimright $result "\n"] "\n"]
+      ts_log_fine "output: [llength $output_lines] lines, last status line:"
+      ts_log_fine [lindex [lsearch -all -inline -glob $output_lines "|*"] end]
+      unset output_lines
       cl_throughput_parse_result $host_count result data
       set data(test_hostlist) "$used_hosts"
       set data(test_host) "$vqmaster_host"
