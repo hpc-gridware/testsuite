@@ -182,6 +182,10 @@ proc hgroup_reserved_name_collision_check {} {
       foreach group {@admin_hosts @submit_hosts @exec_hosts} {
          set bckp_dir [get_tmp_directory_name $host]
          copy_directory $fixture $bckp_dir
+         # should the guard be missing, the backup gets loaded: with this cluster's spool paths
+         if {[installer_adapt_backup_to_cluster $bckp_dir] eq "-1"} {
+            return
+         }
 
          if {![hgroup_collision_write_group $host $CHECK_USER "$bckp_dir/hostgroups/$group" $group]} {
             ts_log_severe "cannot create the colliding host group fixture $group in $bckp_dir"
@@ -223,6 +227,10 @@ proc hgroup_reserved_name_collision_check {} {
       # own host group un-upgradable.
       set bckp_dir [get_tmp_directory_name $host]
       copy_directory $fixture $bckp_dir
+      # this level loads the backup, with this cluster's spool paths
+      if {[installer_adapt_backup_to_cluster $bckp_dir] eq "-1"} {
+         return
+      }
 
       foreach group {@admin_host @my_admin_hosts @admin_hosts2 @submit_hosts_old} {
          if {![hgroup_collision_write_group $host $CHECK_USER "$bckp_dir/hostgroups/$group" $group]} {

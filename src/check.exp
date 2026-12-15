@@ -5654,6 +5654,12 @@ proc check_if_test_cleaned_up {{test_failed 0}} {
    set ret 1
 
    # noticed, that some test leaves a load_report_time in a local configuration, need to detect which test
+   #
+   # execd_spool_dir stays allowed: the execd installation writes it into the local configuration
+   # of every execution host, it is not left behind by a check. Shown on 2026-12-14 (CS-2500) by
+   # "qconf -sconf <host>" right after a fresh installation of a 9.2.0 cluster (port 8066, 4
+   # execution hosts): each of the four local configurations held exactly execd_spool_dir
+   # /usr/local/testsuite/8066/execd, mailer and xterm.
    set allowed_attribs "mailer xterm execd_spool_dir"
    if {$CHECK_INTERACTIVE_TRANSPORT != "default"} {
       append allowed_attribs " qlogin_command qlogin_daemon"

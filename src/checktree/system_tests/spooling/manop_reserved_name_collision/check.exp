@@ -77,6 +77,10 @@ proc manop_reserved_name_collision_check {} {
    }
    set bckp_dir [get_tmp_directory_name $host]
    copy_directory $fixture $bckp_dir
+   # should the guard be missing, the backup gets loaded: with this cluster's spool paths
+   if {[installer_adapt_backup_to_cluster $bckp_dir] eq "-1"} {
+      return
+   }
 
    # a pre-9.2 cluster with a user-defined access list named "manager"
    set acl_file "$bckp_dir/usersets/manager"

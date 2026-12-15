@@ -222,11 +222,26 @@ proc installer_get_hostname {} {
    return $ts_config(master_host)
 }
 
+## @brief get the directory of a reference backup
+#
+# Without a version this is the cluster's own reference of the current version, below its
+# results directory. save_config writes it from the cluster's live configuration, so it carries
+# this cluster's execd_spool_dir and gid_range and is never read by another cluster (CS-2500).
+# It used to live in the testsuite checkout, shared by every cluster that runs tests from it:
+# a second cluster loading it started its execds in the first cluster's spool directory.
+#
+# With a version this is the reference of that version which is checked into the testsuite
+# repository (resources/backups, or resources/backups_local outside the HPC-Gridware lab). It
+# was taken on another cluster; installer_adapt_backup_to_cluster makes a copy of it loadable.
+#
+# @param cs_version version of the checked-in reference, "" for the own reference
+# @return path of the backup directory
+#
 proc installer_get_backup_dir {{cs_version ""}} {
    get_current_cluster_config_array ts_config
    if {$cs_version == ""} {
       get_version_info version_array 1
-      set cs_version $version_array(detected_version)
+      return "$ts_config(results_dir)/backups/$version_array(detected_version)"
    }
 
    if {[is_executed_in_hpc_gridware_lab_environment]} {
@@ -291,41 +306,44 @@ proc installer_backup_matches_exec_hosts {hostname user backup_dir} {
    return 1
 }
 
-## @brief check whether a directory is tracked in the git repository of the testsuite
+## @brief check whether the own reference backup still describes the installed cluster
 #
-# The shared references of released versions are committed to the testsuite repository as
-# upgrade fixtures and must never be replaced. A directory outside a git work tree, like
-# resources/backups_local, is not tracked. If git cannot answer for a directory inside a work
-# tree, the directory counts as tracked, so nothing is removed on a guess.
+# The reference is taken from the live configuration, so it is outdated once the cluster was
+# installed again: a new installation writes the cell's bootstrap file, which is then newer
+# than the backup_date file save_config.sh writes. Without that check the reference would keep
+# the configuration of an older build, and a product change would make every comparison
+# against it fail. A reference from a cluster with other execution hosts is outdated as well;
+# loading it would remove the current cluster's hosts.
 #
-# @param path directory to check
-# @return 1 if the directory holds tracked files or git cannot tell, 0 otherwise
+# @param hostname host where the backup directory is read
+# @param user user who reads the backup directory
+# @param backup_dir own reference backup to check
+# @return 1 if the reference can be used as it is, 0 if it has to be taken again
 #
-proc installer_is_git_tracked {path} {
-   set parent [file dirname $path]
-   if {[catch {exec git -C $parent rev-parse --is-inside-work-tree}]} {
+proc installer_own_reference_is_current {hostname user backup_dir} {
+   get_current_cluster_config_array ts_config
+
+   set bootstrap "$ts_config(product_root)/$ts_config(cell)/common/bootstrap"
+   set output [start_remote_prog $hostname $user "sh" \
+               "-c \"test -f $backup_dir/backup_date -a ! $bootstrap -nt $backup_dir/backup_date\"" \
+               prg_exit_state 60 0 "" "" 0 0]
+   if {$prg_exit_state != 0} {
+      ts_log_fine "the reference backup $backup_dir is older than the installation ($bootstrap)"
       return 0
    }
-   if {[catch {exec git -C $parent ls-files -- [file tail $path]} files]} {
-      ts_log_fine "cannot ask git whether $path is tracked, keeping it:\n$files"
-      return 1
-   }
-   if {$files != ""} {
-      return 1
-   }
-   return 0
+   return [installer_backup_matches_exec_hosts $hostname $user $backup_dir]
 }
 
 ## @brief backup current cluster configuration
 #
-# Without a backup_dir the backup becomes the shared reference returned by
-# installer_get_backup_dir. An existing reference is reused if it was taken from a cluster
-# with the same execution hosts. A reference from a cluster with other execution hosts is
-# replaced unless it is tracked in git; loading it would remove the current cluster's hosts.
+# Without a backup_dir the backup becomes the cluster's own reference returned by
+# installer_get_backup_dir. An existing reference is reused while it is current, see
+# installer_own_reference_is_current, and taken again otherwise. A backup_dir given by the
+# caller is never overwritten: if it exists, nothing is done.
 #
-# @param backup_dir directory where to store the backup, default is the path returned by installer_get_backup_dir.
-# @return exit code of the backup script, or -1 if the shared reference belongs to other
-#         execution hosts and cannot be replaced
+# @param backup_dir directory where to store the backup, default is the own reference returned by
+#                   installer_get_backup_dir
+# @return exit code of the backup script, -1 if the own reference could not be put in place
 #
 proc installer_save_config {{backup_dir ""}} {
    get_current_cluster_config_array ts_config
@@ -347,84 +365,61 @@ proc installer_save_config {{backup_dir ""}} {
    installer_set_env_for_upgrade env_array
 
    # default backup destination
-   set shared_reference 0
+   set own_reference 0
    if {$backup_dir == ""} {
       set backup_dir [installer_get_backup_dir]
-      set shared_reference 1
+      set own_reference 1
    }
    set arguments $backup_dir
 
-   # if backup dir does exist skip to avoid overwriting an existing backup, unless it is a
-   # shared reference taken from a cluster with other execution hosts
+   # an existing backup is kept, unless it is an outdated own reference
    set replace_reference 0
    if {[is_remote_path $hostname $admin_user $backup_dir]} {
-      if {!$shared_reference ||
-          [installer_backup_matches_exec_hosts $hostname $admin_user $backup_dir]} {
+      if {!$own_reference ||
+          [installer_own_reference_is_current $hostname $admin_user $backup_dir]} {
          return 0
       }
-      if {[installer_is_git_tracked $backup_dir]} {
-         ts_log_config "the reference backup $backup_dir is tracked in git and was taken\
-                        from a cluster with other execution hosts, it cannot be used here"
-         return -1
-      }
-      ts_log_info "the reference backup $backup_dir was taken from a cluster with other\
-                   execution hosts, replacing it"
+      ts_log_info "the reference backup $backup_dir is outdated, taking it again"
       set replace_reference 1
    }
 
-   # The reference below resources/backups is shared by every cluster that runs
-   # tests from this checkout. Several of them may find it missing at the same
-   # moment and start writing into the same directory - the check above is a
-   # time-of-check-to-time-of-use window, not a lock.
-   #
-   # So build it under a name of our own and move it into place in one step.
-   # The temporary directory is a SIBLING of the target on purpose: same parent
-   # means same filesystem, which is what makes the move atomic. results/ or
-   # /tmp would be an assumption about the mount layout (/tmp is a tmpfs here),
-   # and the move would fail with EXDEV where it does not hold. The pid keeps
-   # two clusters apart while they are still building.
-   if {$shared_reference} {
-      set arguments "[file dirname $backup_dir]/.tmp.[pid].[file tail $backup_dir]"
+   # The reference is built under a name of its own and moved into place afterwards, so that
+   # an interrupted backup never leaves a partial reference behind which the next check would
+   # take for complete. The temporary directory is a sibling of the target: same parent means
+   # same filesystem, which is what makes the move atomic.
+   if {$own_reference} {
+      set parent [file dirname $backup_dir]
+      start_remote_prog $hostname $admin_user "mkdir" "-p $parent"
+      set arguments "$parent/.tmp.[pid].[file tail $backup_dir]"
    }
 
    # start the backup
    set result [start_remote_prog $hostname $admin_user $backup_script $arguments prg_exit_state 60 0 $working_dir env_array]
-   if {$prg_exit_state == 0 && $replace_reference} {
-      # Move the old reference aside instead of deleting it first, so that the reference
-      # is missing only between the two moves, not while it is deleted. If another cluster
-      # replaces it at the same time, either move may fail; whichever copy ends up in place
-      # stays, and the leftovers are removed.
+   if {$prg_exit_state == 0 && $own_reference} {
+      # Move the old reference aside instead of deleting it first, so that the reference is
+      # missing only between the two moves, not while it is deleted.
       set old_reference "[file dirname $backup_dir]/.old.[pid].[file tail $backup_dir]"
-      start_remote_prog $hostname $admin_user "mv" "-T $backup_dir $old_reference"
+      if {$replace_reference} {
+         start_remote_prog $hostname $admin_user "mv" "-T $backup_dir $old_reference"
+      }
       start_remote_prog $hostname $admin_user "mv" "-T $arguments $backup_dir"
       start_remote_prog $hostname $admin_user "rm" "-rf $old_reference $arguments"
       if {![is_remote_path $hostname $admin_user $backup_dir]} {
-         ts_log_severe "could not replace the reference backup $backup_dir"
+         ts_log_severe "could not put the reference backup $backup_dir in place"
          return -1
       }
-      set prg_exit_state 0
-   } elseif {$prg_exit_state == 0 && $shared_reference} {
-      # Loser of the race: someone else was faster, our copy is redundant.
-      # "mv -T" would replace their directory, "mv" without it would nest ours
-      # inside theirs - so ask first and throw ours away.
-      if {[is_remote_path $hostname $admin_user $backup_dir]} {
-         ts_log_fine "another cluster created $backup_dir first, dropping our copy"
-         start_remote_prog $hostname $admin_user "rm" "-rf $arguments"
-      } else {
-         start_remote_prog $hostname $admin_user "mv" "-T $arguments $backup_dir"
-         if {$prg_exit_state != 0} {
-            # Lost the race between the check and the move: also fine, but our
-            # copy has to go.
-            ts_log_fine "could not move $arguments to $backup_dir, dropping our copy"
-            start_remote_prog $hostname $admin_user "rm" "-rf $arguments"
-         }
-      }
+      ts_log_fine "reference backup of this cluster written to $backup_dir"
       set prg_exit_state 0
    }
-   if {$prg_exit_state != 0} {
+   set exit_state $prg_exit_state
+   if {$exit_state != 0} {
       ts_log_severe "Save config script failed:\n$result"
+      if {$own_reference} {
+         # a partial backup must not stay behind
+         start_remote_prog $hostname $admin_user "rm" "-rf $arguments"
+      }
    }
-   return $prg_exit_state
+   return $exit_state
 }
 
 ## @brief Get a backup whose auto users the qmaster does not delete right after loading it
@@ -473,9 +468,95 @@ proc installer_renew_auto_users {backup_dir} {
    return $copy_dir
 }
 
+## @brief give a backup taken on another cluster the values that belong to this cluster
+#
+# A backup carries the execd_spool_dir and gid_range of the cluster it was taken on, in the
+# global configuration and in the local configurations. Loaded as stored, the execds of this
+# cluster would spool into the other cluster's directory and overwrite its execd.pid, and the
+# damage surfaces later in an unrelated test on the other cluster (CS-2500). load_config.sh
+# has options for both values but does not apply them (CS-3547), so the backup is changed:
+#
+# - global: both attributes get the values of this cluster's global configuration
+# - local configuration of an execution host or a host with a local configuration of this
+#   cluster: an attribute this cluster sets locally gets its value, one it does not set is
+#   removed, so that the global value applies as it does here
+#
+# Local configurations of other hosts are left as they are, no execd of this cluster reads them.
+# Only a copy may be changed, never a reference that is tracked in git.
+#
+# @param backup_dir the backup to change in place
+# @param dry_run 1 to report the changes without making them
+# @return the changes, one per line ("" if the backup already fits), or -1 on error
+#
+proc installer_adapt_backup_to_cluster {backup_dir {dry_run 0}} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   set attribs {execd_spool_dir gid_range}
+   set changes {}
+
+   if {[get_config global_conf "global"] != 0} {
+      return -1
+   }
+   foreach attrib $attribs {
+      if {![info exists global_conf($attrib)]} {
+         ts_log_severe "the global configuration of this cluster has no $attrib"
+         return -1
+      }
+      lappend changes "set" "global" $attrib [string trim $global_conf($attrib)]
+   }
+
+   # every host whose configuration an execd of this cluster reads
+   if {[get_exechost_list hosts] != 0} {
+      return -1
+   }
+   if {[get_queue_config_list conf_list "" "" "" 0] == 0} {
+      foreach name $conf_list {
+         lappend hosts $name
+      }
+   }
+   foreach host [lsort -unique $hosts] {
+      if {$host eq "" || $host eq "global"} {
+         continue
+      }
+      if {[get_config local_conf $host 60 0] != 0} {
+         unset -nocomplain local_conf
+      }
+      foreach attrib $attribs {
+         if {[info exists local_conf($attrib)]} {
+            lappend changes "set" $host $attrib [string trim $local_conf($attrib)]
+         } else {
+            lappend changes "unset" $host $attrib
+         }
+      }
+   }
+
+   set script "$ts_config(testsuite_root_dir)/scripts/adapt_backup_to_cluster.sh"
+   set arguments ""
+   if {$dry_run} {
+      set arguments "-n "
+   }
+   append arguments "$backup_dir [join $changes { }]"
+   set output [start_remote_prog [installer_get_hostname] $CHECK_USER $script $arguments]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "$script failed on $backup_dir:\n$output"
+      return -1
+   }
+   set output [string trim $output]
+   if {$output ne "" && !$dry_run} {
+      ts_log_fine "adapted $backup_dir to this cluster:\n$output"
+   }
+   return $output
+}
+
 ## @brief load cluster configuration from backup
 #
-# @param backup_dir directory where the backup is stored, default is the path returned by installer_get_backup_dir.
+# A backup other than the cluster's own reference is loaded from a copy that carries this
+# cluster's execd_spool_dir and gid_range, see installer_adapt_backup_to_cluster. The backup
+# itself is never changed.
+#
+# @param backup_dir directory where the backup is stored, default is the own reference returned by
+#                   installer_get_backup_dir
 # @param on_error behavior in case of errors:
 #        "cont_if_exist" (default) - continue only for errors that indicate
 #                                    that an object to be created already exists
@@ -504,15 +585,36 @@ proc installer_load_config {{backup_dir ""} {on_error "cont_if_exist"}} {
    installer_set_env_for_upgrade env_array
 
    # backup destination
+   set own_reference [installer_get_backup_dir]
    if {$backup_dir == ""} {
-      get_version_info version_array 1
-      set cs_version $version_array(detected_version)
-      set backup_dir [installer_get_backup_dir $cs_version]
+      set backup_dir $own_reference
    }
    # the expired delete_time of an auto user would get it deleted right after the load
    set load_dir [installer_renew_auto_users $backup_dir]
    if {$load_dir eq ""} {
       return 1
+   }
+
+   # A backup taken on another cluster - a checked-in reference or a copy of one - carries that
+   # cluster's execd_spool_dir and gid_range. The own reference fits by construction, and it is
+   # left alone: a check may have deleted the local configurations before loading it, and the
+   # adaption would then remove the execd_spool_dir the reference rightly carries.
+   if {$backup_dir ne $own_reference} {
+      set changes [installer_adapt_backup_to_cluster $load_dir 1]
+      if {$changes ne "" && $changes ne "-1" && $load_dir eq $backup_dir} {
+         # never change the caller's backup, it may be a reference tracked in git
+         set load_dir [get_tmp_directory_name $hostname "adapt_backup"]
+         copy_directory $backup_dir $load_dir
+      }
+      if {$changes ne "" && $changes ne "-1"} {
+         set changes [installer_adapt_backup_to_cluster $load_dir]
+      }
+      if {$changes eq "-1"} {
+         if {$load_dir ne $backup_dir} {
+            delete_directory $load_dir
+         }
+         return 1
+      }
    }
 
    set log_file [get_tmp_file_name]
