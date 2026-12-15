@@ -1,0 +1,140 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3564: a job whose staged output path does not fit into the buffer of sge_shepherd fails with an
+# error instead of staging its output to a cut path.
+#
+# With delegated file staging the shepherd keeps the original output path in a buffer of SGE_PATH_MAX
+# (1024) bytes. A path of 1024 characters, which qmaster accepts, was cut silently, and the output
+# was copied back to whatever the cut path named. Now the shepherd ends the job with "the stdout
+# path ... is too long for file staging", which reaches the administrator mail.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3564"
+set check_category        "BUG SHEPHERD DRMAA TESTBIN MAIL VERIFIED"
+set check_description(0)  "a staged output path too long for the shepherd fails the job with an error"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3564_setup
+set check_cleanup_function cs3564_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3564_long_staged_output_path"
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Switch on delegated file staging and administrator mails, and capture the mails
+#
+# @return 0 on success, 99 if the setup failed
+proc cs3564_setup {} {
+   get_current_cluster_config_array ts_config
+   global cs3564_config cs3564_host
+
+   set cs3564_host [lindex $ts_config(execd_nodes) 0]
+   if {[get_config cs3564_config] != 0} {
+      return 99
+   }
+   set new_config(delegated_file_staging) "true"
+   set new_config(administrator_mail) "cs3564@localhost"
+   set_config new_config
+   if {[ocs_mail_capture_enable] == ""} {
+      ts_log_config "cannot capture the mails of the cluster"
+      reset_config cs3564_config
+      return 99
+   }
+   return 0
+}
+
+## @brief Restore the configuration and the mailer
+#
+# @return nothing
+proc cs3564_cleanup {} {
+   global cs3564_config cs3564_host
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs 60
+   ocs_mail_capture_disable
+   reset_config cs3564_config
+   unset -nocomplain cs3564_config cs3564_host
+}
+
+# -------- test procedures ---------------------------------------------------
+
+## @brief Run a DRMAA job with file staging and an output path of more than 1023 characters
+#
+# The job must not run with a cut path: the shepherd ends it, and the administrator mail names the
+# reason.
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3564_long_staged_output_path {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER cs3564_host
+
+   ocs_mail_capture_clear
+
+   # exactly 1024 characters: the longest path qmaster accepts (SGE_PATH_MAX), one more than the buffer of the
+   # shepherd holds; "/." keeps it naming /tmp
+   set path "/tmp"
+   while {[string length $path] < 1000} {
+      append path "/."
+   }
+   append path "/cs3564"
+   while {[string length $path] < 1024} {
+      append path "o"
+   }
+
+   set job "$ts_config(product_root)/examples/jobs/sleeper.sh"
+   set arguments "ST_TRANSFER_FILES_RUN_JOB $job o y nullptr :$path nullptr"
+   # the failed job is held in an error state and test_drmaa would wait for it forever: timeout ends it
+   set test_drmaa [get_test_path "test_drmaa" $cs3564_host]
+   set output [start_remote_prog $cs3564_host $CHECK_USER "timeout" "120 $test_drmaa $arguments" prg_exit_state 180 \
+                  0 "" "" 1 1 1]
+   ts_log_fine "test_drmaa exit state $prg_exit_state\n$output"
+
+   set expected "is too long for file staging"
+   set found 0
+   if {[ocs_mail_capture_get mails 1 60 0] > 0} {
+      foreach mail $mails {
+         if {[string first $expected [dict get $mail body]] >= 0} {
+            set found 1
+         }
+      }
+   }
+   if {!$found} {
+      ts_log_severe "a job with a staged output path of [string length $path] characters did not fail with\
+                     \"$expected\" (test_drmaa exit state $prg_exit_state):\n$output"
+   }
+}
