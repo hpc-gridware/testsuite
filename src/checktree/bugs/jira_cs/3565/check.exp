@@ -75,13 +75,15 @@ proc cs3565_setup {} {
    return 0
 }
 
-## @brief Restore the configuration of the host and the complex
+## @brief Restore the configuration of the host, wait until it no longer reports test1, restore the complex
 #
 # @return nothing
 proc cs3565_cleanup {} {
    global cs3565_host cs3565_complex_backup cs3565_host_backup
 
    set_config cs3565_host_backup $cs3565_host 0 1 1
+   # the host keeps the reported value for a while, and a complex referenced by a host cannot be removed
+   wait_for_load_values_trashed "test1" $cs3565_host
    set_complex cs3565_complex_backup 1 1 1
    unset -nocomplain cs3565_host cs3565_complex_backup cs3565_host_backup
 }
