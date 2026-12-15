@@ -19,18 +19,26 @@
 #___INFO__MARK_END_NEW__
 
 # CS-3548: execd never signalled the pe tasks of a job on SGE_MIGRATE.
+# CS-3552: qconf -kej did not signal the pe tasks of a job whose checkpointing environment also
+#          migrates on suspend.
 #
 # When sge_execd delivers a signal to a job, it signals the master task and every pe task of a
-# tightly integrated job. The one exception is SGE_MIGRATE for a job whose checkpointing environment
-# migrates the job when it is suspended ("x" in "when"): the master task does the migration, the
-# pe tasks are not signalled one by one. The test for that exception or-ed the "when" bits with
-# CHECKPOINT_SUSPEND instead of testing for it, which is always true, so sge_execd never signalled
-# the pe tasks on SGE_MIGRATE.
+# tightly integrated job. The one exception is a suspend of a job whose checkpointing environment
+# migrates the job when it is suspended ("x" in "when"): the suspend becomes SGE_MIGRATE for the
+# master task, which does the migration, the pe tasks are not signalled one by one.
 #
-# Besides a suspend with "x", SGE_MIGRATE is sent when the execd is shut down with qconf -kej and
-# the checkpointing environment contains "s". The checkpointing environments of the check use the
-# application-level interface: on SGE_MIGRATE the shepherd of each task starts the migr_command,
-# which logs the job_pid of the task, so the log tells which tasks were asked to migrate.
+# SGE_MIGRATE is also sent when the execd is shut down with qconf -kej and the checkpointing
+# environment contains "s". Then every task on the host has to migrate: the master task and the pe
+# tasks on the master host, and the pe tasks on a slave host.
+#
+# CS-3548: the test for the exception or-ed the "when" bits with CHECKPOINT_SUSPEND, which is always
+# true, so sge_execd never signalled the pe tasks on SGE_MIGRATE.
+# CS-3552: the exception was taken from the "when" bits, not from the reason of the migration, so
+# qconf -kej skipped the pe tasks of a job with "sx", on a slave host it signalled nothing at all.
+#
+# The checkpointing environments of the check use the application-level interface: on SGE_MIGRATE
+# the shepherd of each task starts the migr_command, which logs the job_pid of the task into a log
+# on its host, so the logs tell which tasks were asked to migrate.
 
 # define global variable in this namespace
 global check_name
@@ -49,7 +57,7 @@ set check_version_range "9.2.0"
 set check_name            "ckpt_migration_pe_tasks"
 set check_category        "EXECD PARALLEL VERIFIED"
 set check_description(0)  "on SGE_MIGRATE sge_execd signals the pe tasks of a tightly integrated job,\
-                           unless the checkpointing environment migrates the job on suspend"
+                           unless the migration comes from a suspend of a job that migrates on suspend"
 
 # define test's dependencies
 set check_needs           "init_core_system"
@@ -61,38 +69,49 @@ set check_cleanup_function ckpt_pet_cleanup
 # define test's procedure order
 set check_functions {}
 lappend check_functions "ckpt_pet_shutdown_migrates_pe_tasks"
+lappend check_functions "ckpt_pet_shutdown_migrates_pe_tasks_also_on_suspend"
+lappend check_functions "ckpt_pet_shutdown_migrates_slave_pe_tasks"
 lappend check_functions "ckpt_pet_suspend_migrates_master_task_only"
 
 # -------- local test procedures: initialization------------------------------
 
-## @brief Create the work directory, the parallel environment, the checkpointing environments and
-#         the queue
+## @brief Create the work directories, the parallel environments, the checkpointing environments and
+#         the queue on two execution hosts
 #
-# The work directory is below /tmp on the execution host, per cluster port so parallel runners do
-# not share it. The pe task and the migr_command write into it.
+# The work directory is below /tmp on both execution hosts, per cluster port so parallel runners do
+# not share it. The pe task and the migr_command write into the one on their host.
 #
-# @return 0 on success, 99 if the work directory cannot be created
+# @return 0 on success, 99 if there are less than two execution hosts or a work directory cannot
+#         be created
 proc ckpt_pet_setup {} {
    get_current_cluster_config_array ts_config
    global CHECK_ACTUAL_TEST_PATH CHECK_USER
-   global ckpt_pet_host ckpt_pet_dir ckpt_pet_execd_down
+   global ckpt_pet_hosts ckpt_pet_dir ckpt_pet_execd_down
 
-   set ckpt_pet_host [lindex $ts_config(execd_nodes) 0]
-   set ckpt_pet_dir "/tmp/ckpt_pet_$ts_config(commd_port)"
-   set ckpt_pet_execd_down 0
-
-   start_remote_prog $ckpt_pet_host $CHECK_USER "rm" "-rf $ckpt_pet_dir"
-   set output [start_remote_prog $ckpt_pet_host $CHECK_USER "mkdir" "-p $ckpt_pet_dir"]
-   if {$prg_exit_state != 0} {
-      ts_log_severe "cannot create the work directory $ckpt_pet_dir on $ckpt_pet_host:\n$output"
+   if {[llength $ts_config(execd_nodes)] < 2} {
+      ts_log_config "need 2 execution hosts for a pe task on a slave host"
       return 99
    }
+   set ckpt_pet_hosts [lrange $ts_config(execd_nodes) 0 1]
+   set ckpt_pet_dir "/tmp/ckpt_pet_$ts_config(commd_port)"
 
-   set pe(slots)             4
-   set pe(allocation_rule)   "\$pe_slots"
+   foreach host $ckpt_pet_hosts {
+      start_remote_prog $host $CHECK_USER "rm" "-rf $ckpt_pet_dir"
+      set output [start_remote_prog $host $CHECK_USER "mkdir" "-p $ckpt_pet_dir"]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "cannot create the work directory $ckpt_pet_dir on $host:\n$output"
+         return 99
+      }
+   }
+
+   # all tasks on one host, and one task per host
+   set pe(slots)             8
    set pe(control_slaves)    "TRUE"
    set pe(job_is_first_task) "FALSE"
+   set pe(allocation_rule)   "\$pe_slots"
    add_pe "ckpt_pet.pe" pe
+   set pe(allocation_rule)   "1"
+   add_pe "ckpt_pet_rr.pe" pe
 
    set ckpt(interface)    "application-level"
    set ckpt(ckpt_dir)     "/tmp"
@@ -103,29 +122,40 @@ proc ckpt_pet_setup {} {
    # migrate when the job is suspended
    set ckpt(when)         "x"
    add_ckpt "ckpt_pet_x" ckpt
+   # both
+   set ckpt(when)         "sx"
+   add_ckpt "ckpt_pet_sx" ckpt
 
    set queue(slots)     4
-   set queue(pe_list)   "ckpt_pet.pe"
-   set queue(ckpt_list) "ckpt_pet_s ckpt_pet_x"
-   add_queue "ckpt_pet.q" $ckpt_pet_host queue
+   set queue(pe_list)   "ckpt_pet.pe ckpt_pet_rr.pe"
+   set queue(ckpt_list) "ckpt_pet_s ckpt_pet_x ckpt_pet_sx"
+   add_queue "ckpt_pet.q" $ckpt_pet_hosts queue
 
+   # from here on the cleanup has something to clean up
+   set ckpt_pet_execd_down ""
    return 0
 }
 
 ## @brief Start a stopped execd again, delete the jobs, the queue, the checkpointing environments,
-#         the parallel environment and the work directory
+#         the parallel environments and the work directories
 #
 # @return nothing
 proc ckpt_pet_cleanup {} {
    global CHECK_USER
-   global ckpt_pet_host ckpt_pet_dir ckpt_pet_execd_down
+   global ckpt_pet_hosts ckpt_pet_dir ckpt_pet_execd_down
 
-   # the setup may not have run, e.g. when the qmaster was down
-   if {![info exists ckpt_pet_host]} {
+   # the setup may not have run to its end, e.g. when the qmaster was down or there is only one host
+   if {![info exists ckpt_pet_execd_down]} {
+      if {[info exists ckpt_pet_hosts] && [info exists ckpt_pet_dir]} {
+         foreach host $ckpt_pet_hosts {
+            start_remote_prog $host $CHECK_USER "rm" "-rf $ckpt_pet_dir"
+         }
+      }
+      unset -nocomplain ckpt_pet_hosts ckpt_pet_dir
       return
    }
-   if {$ckpt_pet_execd_down} {
-      ckpt_pet_start_execd
+   if {$ckpt_pet_execd_down ne ""} {
+      ckpt_pet_start_execd $ckpt_pet_execd_down
    }
 
    delete_all_jobs
@@ -134,23 +164,28 @@ proc ckpt_pet_cleanup {} {
    del_queue "ckpt_pet.q" "" 1 1
    del_ckpt "ckpt_pet_s"
    del_ckpt "ckpt_pet_x"
+   del_ckpt "ckpt_pet_sx"
    del_pe "ckpt_pet.pe"
+   del_pe "ckpt_pet_rr.pe"
 
-   start_remote_prog $ckpt_pet_host $CHECK_USER "rm" "-rf $ckpt_pet_dir"
+   foreach host $ckpt_pet_hosts {
+      start_remote_prog $host $CHECK_USER "rm" "-rf $ckpt_pet_dir"
+   }
 
-   unset -nocomplain ckpt_pet_host ckpt_pet_dir ckpt_pet_execd_down
+   unset -nocomplain ckpt_pet_hosts ckpt_pet_dir ckpt_pet_execd_down
 }
 
 # -------- local helper procedures ------------------------------------------
 
-## @brief Read the migr_command log from the execution host
+## @brief Read the migr_command log of an execution host
 #
+# @param host the execution host
 # @return the "migr <job_pid> <pe_task_id>" lines of the log, an empty list if it does not exist yet
-proc ckpt_pet_read_log {} {
-   global CHECK_USER ckpt_pet_host ckpt_pet_dir
+proc ckpt_pet_read_log {host} {
+   global CHECK_USER ckpt_pet_dir
 
    # no error if the log does not exist yet
-   set output [start_remote_prog $ckpt_pet_host $CHECK_USER "cat" "$ckpt_pet_dir/migr.log" \
+   set output [start_remote_prog $host $CHECK_USER "cat" "$ckpt_pet_dir/migr.log" \
                prg_exit_state 60 0 "" "" 0 0 0 0]
    if {$prg_exit_state != 0} {
       return {}
@@ -167,7 +202,7 @@ proc ckpt_pet_read_log {} {
 
 ## @brief Count the tasks that started the migr_command
 #
-# @param lines the lines of the migr_command log
+# @param lines the lines of a migr_command log
 # @return the number of different job_pids in the lines
 proc ckpt_pet_migrated_tasks {lines} {
    set pids {}
@@ -177,17 +212,18 @@ proc ckpt_pet_migrated_tasks {lines} {
    return [llength [lsort -unique $pids]]
 }
 
-## @brief Wait until the migr_command was started by a number of tasks
+## @brief Wait until the migr_command was started by a number of tasks on an execution host
 #
+# @param host    the execution host
 # @param count   the number of tasks to wait for
 # @param timeout the timeout in seconds, scaled with the timeout factor
 # @return the lines of the log, also after a timeout
-proc ckpt_pet_wait_for_migrated_tasks {count timeout} {
+proc ckpt_pet_wait_for_migrated_tasks {host count timeout} {
    set end [expr {[clock seconds] + [ts_scale_timeout $timeout]}]
    while {1} {
-      set lines [ckpt_pet_read_log]
+      set lines [ckpt_pet_read_log $host]
       if {[ckpt_pet_migrated_tasks $lines] >= $count || [clock seconds] > $end} {
-         ts_log_fine "migr.log:\n[join $lines "\n"]"
+         ts_log_fine "migr.log on $host:\n[join $lines "\n"]"
          return $lines
       }
       after 1000
@@ -196,39 +232,119 @@ proc ckpt_pet_wait_for_migrated_tasks {count timeout} {
 
 ## @brief Submit the tightly integrated job and wait until its pe task runs
 #
-# @param ckpt the checkpointing environment of the job
+# The master task runs on the first host of the check. The pe task runs on the given host: on the
+# first one the job gets all its slots there, on the second one it gets one slot on each host.
+#
+# @param ckpt      the checkpointing environment of the job
+# @param task_host the host of the pe task
 # @return the job id, or 0 if the job could not be submitted or its pe task did not start
-proc ckpt_pet_submit_job {ckpt} {
+proc ckpt_pet_submit_job {ckpt task_host} {
    get_current_cluster_config_array ts_config
    global CHECK_ACTUAL_TEST_PATH CHECK_USER
-   global ckpt_pet_host ckpt_pet_dir
+   global ckpt_pet_hosts ckpt_pet_dir
 
-   start_remote_prog $ckpt_pet_host $CHECK_USER "rm" "-f $ckpt_pet_dir/migr.log $ckpt_pet_dir/task.started"
+   foreach host $ckpt_pet_hosts {
+      start_remote_prog $host $CHECK_USER "rm" "-f $ckpt_pet_dir/migr.log $ckpt_pet_dir/task.started"
+   }
 
-   set qrsh "$ts_config(product_root)/bin/[resolve_arch $ckpt_pet_host]/qrsh"
-   set args "-pe ckpt_pet.pe 2 -q ckpt_pet.q -ckpt $ckpt -wd $ckpt_pet_dir -o /dev/null -j y"
+   set master_host [lindex $ckpt_pet_hosts 0]
+   set qrsh "$ts_config(product_root)/bin/[resolve_arch $master_host]/qrsh"
+   if {$task_host eq $master_host} {
+      set args "-pe ckpt_pet.pe 2 -q ckpt_pet.q@$master_host"
+   } else {
+      set args "-pe ckpt_pet_rr.pe 2 -q ckpt_pet.q -masterq ckpt_pet.q@$master_host"
+   }
+   append args " -ckpt $ckpt -wd $ckpt_pet_dir -o /dev/null -j y"
    append args " $CHECK_ACTUAL_TEST_PATH/pe_tasks_job.sh $qrsh $CHECK_ACTUAL_TEST_PATH/pe_tasks_task.sh"
-   append args " $ckpt_pet_dir"
+   append args " $ckpt_pet_dir $task_host"
    set job_id [submit_job $args]
    if {$job_id <= 0} {
       return 0
    }
-   if {[wait_for_remote_file $ckpt_pet_host $CHECK_USER "$ckpt_pet_dir/task.started" 120] != 0} {
+   if {[wait_for_remote_file $task_host $CHECK_USER "$ckpt_pet_dir/task.started" 120] != 0} {
       delete_job $job_id 1
       return 0
    }
    return $job_id
 }
 
-## @brief Start the execd of the test host again and wait for its load
+## @brief Start the stopped execd of a host again and wait for its load
 #
+# @param host the host of the execd
 # @return nothing
-proc ckpt_pet_start_execd {} {
-   global ckpt_pet_host ckpt_pet_execd_down
+proc ckpt_pet_start_execd {host} {
+   global ckpt_pet_execd_down
 
-   if {[startup_execd $ckpt_pet_host] == 0} {
+   if {[startup_execd $host] == 0} {
       wait_for_load_from_all_queues 60
-      set ckpt_pet_execd_down 0
+      set ckpt_pet_execd_down ""
+   } else {
+      ts_log_severe "cannot start the execd on $host again, the following check functions will fail"
+   }
+}
+
+## @brief Shut an execd down with qconf -kej and check how many tasks on its host migrate
+#
+# Submits the job, shuts down the execd of the given host with qconf -kej, waits until the given
+# number of tasks on that host started the migr_command, starts the execd again and deletes the job.
+# No task on another host may migrate.
+#
+# @param ckpt      the checkpointing environment of the job
+# @param task_host the host of the pe task
+# @param kej_host  the host whose execd is shut down
+# @param expected  the number of tasks on kej_host that have to migrate
+# @param what      the tasks that have to migrate, for the error message
+# @return nothing; reports a failure through ts_log_severe
+proc ckpt_pet_shutdown_migration {ckpt task_host kej_host expected what} {
+   global ckpt_pet_hosts ckpt_pet_execd_down
+
+   set job_id [ckpt_pet_submit_job $ckpt $task_host]
+   if {$job_id <= 0} {
+      return
+   }
+
+   set execd_pid [get_execd_pid $kej_host]
+   if {![string is integer -strict $execd_pid] || $execd_pid <= 0} {
+      ts_log_severe "cannot get the pid of the execd on $kej_host: \"$execd_pid\""
+      delete_job $job_id 1
+      return
+   }
+   set output [start_sge_bin "qconf" "-kej $kej_host"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qconf -kej $kej_host failed:\n$output"
+      delete_job $job_id 1
+      return
+   }
+   set ckpt_pet_execd_down $kej_host
+
+   # the execd signals the tasks before it goes down
+   set lines [ckpt_pet_wait_for_migrated_tasks $kej_host $expected 60]
+
+   set end [expr {[clock seconds] + [ts_scale_timeout 120]}]
+   while {[is_pid_with_name_existing $kej_host $execd_pid "sge_execd"] == 0} {
+      if {[clock seconds] > $end} {
+         ts_log_severe "the execd $execd_pid on $kej_host did not go down after qconf -kej"
+         delete_job $job_id 1
+         return
+      }
+      after 1000
+   }
+   ckpt_pet_start_execd $kej_host
+   delete_job $job_id 1
+
+   set tasks [ckpt_pet_migrated_tasks $lines]
+   if {$tasks != $expected} {
+      ts_log_severe "qconf -kej $kej_host asked $tasks task(s) of job $job_id ($ckpt) to migrate instead\
+                     of $what:\n[join $lines "\n"]"
+   }
+   foreach host $ckpt_pet_hosts {
+      if {$host ne $kej_host} {
+         set other [ckpt_pet_read_log $host]
+         if {[llength $other] > 0} {
+            ts_log_severe "qconf -kej $kej_host asked tasks of job $job_id ($ckpt) on $host to\
+                           migrate:\n[join $other "\n"]"
+         }
+      }
    }
 }
 
@@ -236,78 +352,67 @@ proc ckpt_pet_start_execd {} {
 
 ## @brief qconf -kej migrates the master task and the pe task of a job with "s" in "when"
 #
-# The checkpointing environment migrates on shutdown only, so sge_execd sends SGE_MIGRATE to the
-# master task and to the pe task when it is shut down with qconf -kej, and both shepherds start
-# the migr_command. Without the fix only the master task was signalled.
+# Without the fix of CS-3548 only the master task was signalled.
 #
 # @return nothing; reports a failure through ts_log_severe
 proc ckpt_pet_shutdown_migrates_pe_tasks {} {
-   global CHECK_USER
-   global ckpt_pet_host ckpt_pet_execd_down
+   global ckpt_pet_hosts
 
-   set job_id [ckpt_pet_submit_job "ckpt_pet_s"]
-   if {$job_id <= 0} {
-      return
-   }
+   set host [lindex $ckpt_pet_hosts 0]
+   ckpt_pet_shutdown_migration "ckpt_pet_s" $host $host 2 "the master task and the pe task"
+}
 
-   set execd_pid [get_execd_pid $ckpt_pet_host]
-   if {![string is integer -strict $execd_pid] || $execd_pid <= 0} {
-      ts_log_severe "cannot get the pid of the execd on $ckpt_pet_host: \"$execd_pid\""
-      delete_job $job_id 1
-      return
-   }
-   set output [start_sge_bin "qconf" "-kej $ckpt_pet_host"]
-   if {$prg_exit_state != 0} {
-      ts_log_severe "qconf -kej $ckpt_pet_host failed:\n$output"
-      delete_job $job_id 1
-      return
-   }
-   set ckpt_pet_execd_down 1
+## @brief qconf -kej migrates the master task and the pe task of a job with "sx" in "when"
+#
+# The job also migrates on suspend, but the migration comes from the shutdown, so the pe task has
+# to migrate as well. Without the fix of CS-3552 only the master task was signalled.
+#
+# @return nothing; reports a failure through ts_log_severe
+proc ckpt_pet_shutdown_migrates_pe_tasks_also_on_suspend {} {
+   global ckpt_pet_hosts
 
-   # the execd signals the tasks before it goes down
-   set lines [ckpt_pet_wait_for_migrated_tasks 2 60]
+   set host [lindex $ckpt_pet_hosts 0]
+   ckpt_pet_shutdown_migration "ckpt_pet_sx" $host $host 2 "the master task and the pe task"
+}
 
-   set end [expr {[clock seconds] + [ts_scale_timeout 120]}]
-   while {[is_pid_with_name_existing $ckpt_pet_host $execd_pid "sge_execd"] == 0} {
-      if {[clock seconds] > $end} {
-         ts_log_severe "the execd $execd_pid on $ckpt_pet_host did not go down after qconf -kej"
-         delete_job $job_id 1
-         return
-      }
-      after 1000
-   }
-   ckpt_pet_start_execd
-   delete_job $job_id 1
+## @brief qconf -kej on a slave host migrates the pe task there, for a job with "sx" in "when"
+#
+# The slave host has no master task, its execd only knows the pe task. Without the fix of CS-3552
+# it signalled nothing at all, the pe task went on running after the execd had gone.
+#
+# @return nothing; reports a failure through ts_log_severe
+proc ckpt_pet_shutdown_migrates_slave_pe_tasks {} {
+   global ckpt_pet_hosts
 
-   set tasks [ckpt_pet_migrated_tasks $lines]
-   if {$tasks != 2} {
-      ts_log_severe "qconf -kej asked $tasks task(s) of job $job_id to migrate instead of the master task\
-                     and the pe task:\n[join $lines "\n"]"
-   }
+   set host [lindex $ckpt_pet_hosts 1]
+   ckpt_pet_shutdown_migration "ckpt_pet_sx" $host $host 1 "the pe task"
 }
 
 ## @brief Suspending a job with "x" in "when" migrates the master task only
 #
 # The checkpointing environment migrates on suspend, so sge_execd turns the suspend into
 # SGE_MIGRATE for the master task and does not signal the pe task: only the shepherd of the
-# master task starts the migr_command. Before the fix the pe tasks were never signalled on
-# SGE_MIGRATE, so this case passed as well: it guards the exception against a fix that signals the
-# pe tasks always.
+# master task starts the migr_command. Before the fix of CS-3548 the pe tasks were never signalled
+# on SGE_MIGRATE, so this case passed as well: it guards the exception against a fix that signals
+# the pe tasks always.
 #
 # @return nothing; reports a failure through ts_log_severe
 proc ckpt_pet_suspend_migrates_master_task_only {} {
-   set job_id [ckpt_pet_submit_job "ckpt_pet_x"]
+   global ckpt_pet_hosts
+
+   set host [lindex $ckpt_pet_hosts 0]
+   set job_id [ckpt_pet_submit_job "ckpt_pet_x" $host]
    if {$job_id <= 0} {
       return
    }
 
    suspend_job $job_id
-   set lines [ckpt_pet_wait_for_migrated_tasks 1 60]
+   set lines [ckpt_pet_wait_for_migrated_tasks $host 1 60]
    if {[ckpt_pet_migrated_tasks $lines] == 1} {
       # give a wrongly signalled pe task the time to start the migr_command as well
       after [expr {[ts_scale_timeout 10] * 1000}]
-      set lines [ckpt_pet_read_log]
-      ts_log_fine "migr.log:\n[join $lines "\n"]"
+      set lines [ckpt_pet_read_log $host]
+      ts_log_fine "migr.log on $host:\n[join $lines "\n"]"
    }
    delete_job $job_id 1
 

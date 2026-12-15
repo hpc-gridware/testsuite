@@ -21,16 +21,16 @@
 
 # Master task of the tightly integrated job of the check ckpt_migration_pe_tasks.
 #
-# Starts one pe task with qrsh -inherit on the first host of the job and waits for it. The pe task
-# runs until it is killed.
+# Starts one pe task with qrsh -inherit on the given host and waits for it. The pe task runs until
+# it is killed.
 #
-# usage: pe_tasks_job.sh <qrsh_binary> <pe_task_script> <work_dir>
+# usage: pe_tasks_job.sh <qrsh_binary> <pe_task_script> <work_dir> <pe_task_host>
 
 qrsh="$1"
 task="$2"
 dir="$3"
+host="$4"
 
-host=`head -1 "$PE_HOSTFILE" | cut -d" " -f1`
 echo "master $$ starts a pe task on $host"
 "$qrsh" -inherit -nostdin "$host" /bin/sh "$task" "$dir" < /dev/null &
 wait
