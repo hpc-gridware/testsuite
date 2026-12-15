@@ -779,37 +779,29 @@ proc user_config_userlist_set_portlist { array_name user value } {
    return $had_error
 }
 
-#****** config_user/get_gid_range_width() **************************************
-#  NAME
-#     get_gid_range_width() -- width of a per-user/port gid_range block
+## @brief Width of a per-user/port gid_range block.
 #
-#  SYNOPSIS
-#     get_gid_range_width { }
+# Returns the number of gids reserved per user/port combination. Each running
+# job or PE task on a host consumes one unique supplementary add_grp_id from
+# this range, so the value is the hard upper bound on the number of jobs and
+# tasks running concurrently on a single host.
 #
-#  FUNCTION
-#     Returns the number of gids reserved per user/port combination. Each
-#     running job/task on a host consumes one unique supplementary
-#     add_grp_id from this range, so this value is the hard upper bound on
-#     the number of jobs that can run concurrently on a single host.
+# 256 covers the highest concurrency the checks create on one host:
+# scheduler/resource_quota starts 2 * num_proc jobs, which fits up to 128
+# logical CPUs; all.q is capped at 100 slots per host in init_cluster.tcl.
 #
-#     Sized for modern many-core hosts: a concurrency test running
-#     2 * num_proc jobs on a high-thread-count server (e.g. dual-socket, or
-#     a 128-thread workstation) must still fit -- 512 covers a 256-thread
-#     host at that ratio.
+# The width is a trade against the number of clusters the shared user
+# configuration can hold: blocks live between the floor (12800) and the gid
+# ceiling below nogroup (65534), so at 256 there is room for 205 (user,port)
+# blocks; at the previous 512 there were ~103.
 #
-#     The width is a trade against the number of clusters the shared user
-#     configuration can hold: blocks live between the floor (12800) and the
-#     16-bit gid ceiling (65536), so the width divides that space. At 512
-#     there is room for ~103 (user,port) blocks; at the previous 2000 there
-#     were ~26, which a lab with many users and several test installations
-#     each ran out of.
+# This is the single source of truth for the block width. It is used both
+# here (allocation) and in init_cluster.tcl (all.q slot cap, which must never
+# exceed this width).
 #
-#     This is the single source of truth for the block width. It is used
-#     both here (allocation) and in init_cluster.tcl (all.q slot cap, which
-#     must never exceed this width).
-#*******************************************************************************
+# @return the number of gids per (user,port) block
 proc get_gid_range_width { } {
-   return 512
+   return 256
 }
 
 #****** config_user/get_gid_range_floor() *************************************
@@ -934,12 +926,13 @@ proc user_config_userlist_create_gid_port { array_name port user } {
    }
    set gid_end [expr {$gid_start + $gid_width - 1}]
 
-   # Guard the 16-bit gid ceiling. Supplementary group ids at/above 65536 wrap
-   # or collide with real system gids, so refuse rather than vend an unsafe
-   # range. Exhaustion means the shared user config has accumulated more
-   # (user,port) blocks than the address space holds at this width.
-   if { $gid_end >= 65536 } {
-      ts_log_severe "gid_range allocation exhausted: next block $gid_start-$gid_end for user $user (port $port) would exceed 65535. Shrink get_gid_range_width or prune unused ports/users from the user configuration."
+   # Guard the gid ceiling. Supplementary group ids at/above 65536 wrap, and
+   # 65534/65535 are nogroup and the invalid id (gid_t)-1 on Linux, so a block
+   # must end below 65534. Refuse rather than vend an unsafe range. Exhaustion
+   # means the shared user config has accumulated more (user,port) blocks than
+   # the address space holds at this width.
+   if { $gid_end >= 65534 } {
+      ts_log_severe "gid_range allocation exhausted: next block $gid_start-$gid_end for user $user (port $port) would reach 65534 (nogroup). Shrink get_gid_range_width or prune unused ports/users from the user configuration."
       return ""
    }
 
