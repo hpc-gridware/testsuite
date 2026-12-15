@@ -1,0 +1,148 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3550: qmaster waits for the initial lists of its event mirror threads before it starts its
+# other threads. A mirror whose initial event list had one failing callback - an ADD event for a
+# calendar its total update already held, sent while the mirror registered - never marked its data
+# store ready, no further events arrived before qmaster started its other threads, and the start
+# hung forever.
+#
+# The race that produced the failing callback cannot be forced from outside. The failure itself
+# can: SGE_PRODUCE_MIRROR_CALLBACK_ERROR=1 makes the first callback of every mirror thread fail,
+# which is the first event of its initial lists. qmaster has to come up anyway: the mirror
+# registers again and the total update of the new registration makes its data store ready.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range "9.2.0"
+
+set check_name           "issue_3550"
+set check_category       "BUG EVENTCLIENT VERIFIED"
+set check_description(0) "qmaster starts although a callback of the initial lists of its mirror threads\
+                          fails (CS-3550)"
+
+set check_needs          "init_core_system"
+# the check restarts qmaster, which runs as root
+set check_root_access_needs "yes"
+
+set check_setup_function   issue_3550_setup
+set check_cleanup_function issue_3550_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3550_start_with_failing_initial_callback"
+
+global issue_3550_failed_msg issue_3550_resync_msg issue_3550_restarted
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief Translate the messages the check looks for
+#
+# @return 0, or 99 if the message cannot be translated without source code
+proc issue_3550_setup {} {
+   get_current_cluster_config_array ts_config
+   global issue_3550_failed_msg issue_3550_resync_msg issue_3550_restarted
+
+   # translate_macro parses the source code for the message texts this check matches on
+   if {$ts_config(source_dir) == "none"} {
+      ts_log_config "source directory is set to \"none\" - cannot translate the mirror messages"
+      return 99
+   }
+
+   set issue_3550_failed_msg [translate_macro MSG_MIRROR_CALLBACKFAILED_S "*"]
+   set issue_3550_resync_msg [translate_macro MSG_MIRROR_INITIALEVENTSFAILED_S "*"]
+   set issue_3550_restarted 0
+
+   return 0
+}
+
+## @brief Restart qmaster without the forced callback failure
+#
+# A qmaster that hangs in its start is still running; shutdown_qmaster kills it when qconf -km
+# cannot reach it.
+#
+# @return nothing
+proc issue_3550_cleanup {} {
+   get_current_cluster_config_array ts_config
+   global issue_3550_failed_msg issue_3550_resync_msg issue_3550_restarted
+
+   if {$issue_3550_restarted} {
+      if {[is_qmaster_alive $ts_config(master_host) [get_qmaster_spool_dir]]} {
+         shutdown_qmaster
+      }
+      startup_qmaster
+      wait_for_load_from_all_queues 60
+   }
+
+   unset -nocomplain issue_3550_failed_msg issue_3550_resync_msg issue_3550_restarted
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief qmaster comes up although the first callback of every mirror thread fails
+#
+# startup_qmaster waits 60 seconds for qstat to answer and reports a qmaster that does not as
+# severe, with a capture of its threads. Before CS-3550 the qmaster hung in
+# block_till_initial_events_handled() and never answered.
+#
+# @return nothing
+proc issue_3550_start_with_failing_initial_callback {} {
+   get_current_cluster_config_array ts_config
+   global issue_3550_failed_msg issue_3550_resync_msg issue_3550_restarted
+
+   shutdown_qmaster
+   set issue_3550_restarted 1
+
+   init_logfile_wait $ts_config(master_host) [get_qmaster_messages_file]
+
+   set envlist(SGE_PRODUCE_MIRROR_CALLBACK_ERROR) 1
+   if {[startup_qmaster 0 envlist] != 0} {
+      close_logfile_wait
+      ts_log_severe "qmaster did not start when the first callback of its mirror threads failed (CS-3550)"
+      return
+   }
+   ts_log_fine "qmaster started although the first callback of its mirror threads failed"
+
+   # without a failed callback the check proved nothing; the mirror has to have registered again
+   set output [logfile_wait "" 30 1 0 logfile_wait_error [list $issue_3550_failed_msg $issue_3550_resync_msg]]
+   if {$logfile_wait_error != 0} {
+      ts_log_severe "the messages file does not show a failed mirror callback followed by a new registration\
+                     of the mirror although SGE_PRODUCE_MIRROR_CALLBACK_ERROR was set, the check cannot tell\
+                     how the start got past the failed initial lists"
+      return
+   }
+   ts_log_fine "a mirror callback failed as asked for and the mirror registered again:\n$output"
+
+   # qmaster answers requests that the reader and listener data stores serve
+   set output [start_sge_bin "qconf" "-sql"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qconf -sql failed after the start:\n$output"
+   }
+}
