@@ -1,0 +1,128 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3565: sge_execd starts the load sensors of a load_sensor list longer than MAX_STRING_SIZE - 1.
+#
+# sge_ls_start() refused a list of 2048 characters or more and started none of its load sensors,
+# without a message. The check configures a list longer than that, three spellings of one load
+# sensor made long with "/." segments, and waits for the value they report.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3565"
+set check_category        "BUG EXECD LOADSENSOR VERIFIED"
+set check_description(0)  "a load_sensor list longer than 2047 characters is started"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3565_setup
+set check_cleanup_function cs3565_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3565_long_load_sensor_list"
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Create the complex the load sensor reports and remember the configurations
+#
+# @return 0 on success, 99 if the setup failed
+proc cs3565_setup {} {
+   get_current_cluster_config_array ts_config
+   global cs3565_host cs3565_complex_backup cs3565_host_backup
+
+   set cs3565_host [lindex $ts_config(execd_nodes) 0]
+   if {[get_complex cs3565_complex_backup] != 0} {
+      return 99
+   }
+   if {[get_config cs3565_host_backup $cs3565_host] != 0} {
+      return 99
+   }
+   set complex(test1) "t1 INT <= YES YES 0 1000"
+   set_complex complex
+   set conf(load_report_time) "00:00:05"
+   set_config conf $cs3565_host
+   return 0
+}
+
+## @brief Restore the configuration of the host and the complex
+#
+# @return nothing
+proc cs3565_cleanup {} {
+   global cs3565_host cs3565_complex_backup cs3565_host_backup
+
+   set_config cs3565_host_backup $cs3565_host 0 1 1
+   set_complex cs3565_complex_backup 1 1 1
+   unset -nocomplain cs3565_host cs3565_complex_backup cs3565_host_backup
+}
+
+# -------- test procedures ---------------------------------------------------
+
+## @brief Configure a load_sensor list of more than 2047 characters and wait for the load value
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3565_long_load_sensor_list {} {
+   get_current_cluster_config_array ts_config
+   global cs3565_host
+
+   # three spellings of the same load sensor, each made longer with "/." segments; a single path may not exceed
+   # 1024 characters (qconf), the list of the three is longer than MAX_STRING_SIZE - 1
+   set paths {}
+   foreach length {800 850 900} {
+      set one "$ts_config(testsuite_root_dir)/scripts"
+      while {[string length $one] < $length} {
+         append one "/."
+      }
+      lappend paths "$one/resource_test1_6_loadsensor.sh"
+   }
+   set path [join $paths ","]
+   ts_log_fine "load_sensor has [string length $path] characters"
+
+   set conf(load_sensor) $path
+   if {[set_config conf $cs3565_host] < 0} {
+      return
+   }
+
+   set end [expr {[clock seconds] + [ts_scale_timeout 90]}]
+   set value ""
+   while {[clock seconds] < $end} {
+      set value [start_sge_bin "qstat" "-l h=$cs3565_host -F test1"]
+      if {[string match "*test1=6*" $value]} {
+         ts_log_fine "the load sensor of the long list reports test1=6:\n$value"
+         return
+      }
+      after 5000
+   }
+   ts_log_severe "the load sensor of a load_sensor list of [string length $path] characters does not report,\
+                  qstat -F shows:\n$value"
+}
