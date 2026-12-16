@@ -353,7 +353,8 @@ proc jsv_issues_cmdargs {} {
    global jsv_base_path
 
    # First case: Submit job with more options. Expect any more than 5 to be removed
-   set qsub_args "-jsv ${jsv_base_path}/jsv_cmdargs.sh $ts_config(product_root)/examples/jobs/sleeper.sh 5 6 7 8 9 10 11"
+   set qsub_args "-o /dev/null -j y -jsv ${jsv_base_path}/jsv_cmdargs.sh"
+   append qsub_args " $ts_config(product_root)/examples/jobs/sleeper.sh 5 6 7 8 9 10 11"
    set qsub_host $ts_config(master_host)
    set qsub_out [start_sge_bin "qsub" $qsub_args $qsub_host $CHECK_USER]
    set job_id [lindex $qsub_out 2]
@@ -369,7 +370,8 @@ proc jsv_issues_cmdargs {} {
    }
 
    # Second case: Submit job with less options. Expect added parameters to be NONE
-   set qsub_args "-jsv ${jsv_base_path}/jsv_cmdargs.sh $ts_config(product_root)/examples/jobs/sleeper.sh 5 6"
+   set qsub_args "-o /dev/null -j y -jsv ${jsv_base_path}/jsv_cmdargs.sh"
+   append qsub_args " $ts_config(product_root)/examples/jobs/sleeper.sh 5 6"
    set qsub_out [start_sge_bin qsub $qsub_args $qsub_host $CHECK_USER]
    set job_id [lindex $qsub_out 2]
 
@@ -384,7 +386,8 @@ proc jsv_issues_cmdargs {} {
    }
 
    # Third case: Submit job with exactly 5 options. Expect no change in parameters
-   set qsub_args "-jsv ${jsv_base_path}/jsv_cmdargs.sh $ts_config(product_root)/examples/jobs/sleeper.sh 5 6 7 8 9"
+   set qsub_args "-o /dev/null -j y -jsv ${jsv_base_path}/jsv_cmdargs.sh"
+   append qsub_args " $ts_config(product_root)/examples/jobs/sleeper.sh 5 6 7 8 9"
    set qsub_out [start_sge_bin qsub $qsub_args $qsub_host $CHECK_USER]
    set job_id [lindex $qsub_out 2]
 
@@ -399,7 +402,8 @@ proc jsv_issues_cmdargs {} {
    }
 
    # Fourth case: Submit job with 4 parameters, and change the value of the 3rd parameter
-   set qsub_args "-jsv ${jsv_base_path}/jsv_cmdarg0.sh $ts_config(product_root)/examples/jobs/sleeper.sh 5 6 7 8"
+   set qsub_args "-o /dev/null -j y -jsv ${jsv_base_path}/jsv_cmdarg0.sh"
+   append qsub_args " $ts_config(product_root)/examples/jobs/sleeper.sh 5 6 7 8"
    set qsub_out [start_sge_bin qsub $qsub_args $qsub_host $CHECK_USER]
    set job_id [lindex $qsub_out 2]
 
@@ -414,7 +418,8 @@ proc jsv_issues_cmdargs {} {
    }
 
    # Fifth case: Submit job with 2 parameters and change the 5th parameter. Additional parameters should be added
-   set qsub_args "-jsv ${jsv_base_path}/jsv_cmdarg1.sh $ts_config(product_root)/examples/jobs/sleeper.sh 5 6"
+   set qsub_args "-o /dev/null -j y -jsv ${jsv_base_path}/jsv_cmdarg1.sh"
+   append qsub_args " $ts_config(product_root)/examples/jobs/sleeper.sh 5 6"
    set qsub_out [start_sge_bin qsub $qsub_args $qsub_host $CHECK_USER]
    set job_id [lindex $qsub_out 2]
 

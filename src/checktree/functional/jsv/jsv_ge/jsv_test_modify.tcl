@@ -199,6 +199,10 @@ proc jsv_on_verify {} {
    lappend par_list "e"
    lappend val_list ""
    append res "1"
+   # the job runs, its output must not end up in the home directory
+   lappend par_list "e"
+   lappend val_list "/dev/null"
+   append res "1"
 
    # -h
    lappend par_list "h"
@@ -402,6 +406,10 @@ proc jsv_on_verify {} {
    append res "1"
    lappend par_list "o"
    lappend val_list ""
+   append res "1"
+   # the job runs, its output must not end up in the home directory
+   lappend par_list "o"
+   lappend val_list "/dev/null"
    append res "1"
 
    # -P
