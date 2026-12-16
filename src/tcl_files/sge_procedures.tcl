@@ -6779,53 +6779,29 @@ proc get_qacct_error {result job_id raise_error} {
 }
 
 #                                                             max. column:     |
-#****** sge_procedures/get_qacct() ******
+## @brief get the accounting information of a job or task
 #
-#  NAME
-#     get_qacct -- get job or task accounting information
+# Runs qacct -j until a complete record is there (or the expected number of records) and parses it
+# into an array: see parser/parse_qacct() for its elements. A record that qacct read while sge_qmaster
+# was still writing it lacks fields; it counts only once exit_status and failed are there.
 #
-#  SYNOPSIS
-#     get_qacct {job_id {variable qacct_info} {on_host ""} {as_user ""} {raise_error 1}}
+# Example:
+#    if {[get_qacct $job_id] == 0} {
+#       set cpu [expr $qacct_info(ru_utime) + $qacct_info(ru_stime)]
+#    }
 #
-#  FUNCTION
-#     This procedure will parse the qacct output for the given job id and fill
-#     up the given variable name with information.
-#
-#  INPUTS
-#     job_task_spec           - job identification number, if format is job.task only the
-#                               record(s) for the selected task is/are returned
-#                               a pe task id can be appended separated by a space, e.g.
-#                               "123.1 1.rocky-8-amd64-1" to get a specific pe task of a parallel job, or
-#                               "123.1 NONE" to get only the master task of a parallel job
-#     {variable qacct_info}   - name of variable to save the results
-#     {on_host ""}            - execute qacct on this host
-#     {as_user ""}            - execute qacct as this user
-#     {raise_error 1}         - do add_proc error, or only output error messages
-#     {expected_amount -1}    - expected amount of records (tasks)
-#     {atimeout_value 0}      - timeout waiting for accounting info
-#     {sum_up_tasks 1}        - generate the sum of all task related accounting values
-#
-#  RESULT
-#     0, if job was found
-#     < 0, on error - see get_qacct_error for a description of possible error codes
-#
-#  EXAMPLE
-#
-#     if { [get_qacct $job_id] == 0 } {
-#        set cpu [expr $qacct_info(ru_utime) + $qacct_info(ru_stime)]
-#        if { $cpu < 30 } {
-#           ts_log_severe "cpu entry in accounting ($qacct_info(cpu)) seems
-#                                     to be wrong for job $job_id on host $host"
-#        }
-#     }
-#
-#  NOTES
-#     look at parser/parse_qacct() for more information
-#
-#  SEE ALSO
-#     parser/parse_qacct()
-#     sge_procedures/get_qacct_error()
-#*******************************
+# @param job_task_spec job id, or job.task for the records of that task only; a pe task id can be
+#                      appended separated by a space, e.g. "123.1 1.rocky-8-amd64-1" for one pe task
+#                      or "123.1 NONE" for the master task of a parallel job only
+# @param my_variable name of the array to fill (default qacct_info)
+# @param on_host host to run qacct on ("" for the default host)
+# @param as_user user to run qacct as ("" for the default user)
+# @param raise_error 1 to raise an error on failure, 0 to only log it
+# @param expected_amount number of records to wait for, -1 for any complete record
+# @param atimeout_value seconds to wait for the record(s), 0 for the default; scaled with ts_scale_timeout
+# @param sum_up_tasks 1 to sum up the task related accounting values
+# @param qacct_output_var name of the variable receiving the raw qacct output
+# @return 0 if the record(s) were found, -1 on a timeout, < 0 on other errors (see get_qacct_error())
 proc get_qacct {job_task_spec {my_variable "qacct_info"} {on_host ""} {as_user ""} {raise_error 1} {expected_amount -1} {atimeout_value 0} {sum_up_tasks 1} {qacct_output_var qacct_output}} {
    get_current_cluster_config_array ts_config
 
@@ -6903,9 +6879,14 @@ proc get_qacct {job_task_spec {my_variable "qacct_info"} {on_host ""} {as_user "
       set qacct_output [start_sge_bin "qacct" "$qacct_args" $on_host $as_user]
       if {$prg_exit_state == 0} {
          if {$expected_amount == -1} {
-            # we have the qacct info without errors
+            # we have the qacct info without errors - but qacct may have read a record that
+            # sge_qmaster was still writing, then fields are missing: keep polling until the
+            # record is complete or the timeout below is reached
             parse_qacct qacct_output qacctinfo $job_id $sum_up_tasks $pe_task_id
-            break
+            if {[info exists qacctinfo(exit_status)] && [info exists qacctinfo(failed)]} {
+               break
+            }
+            ts_log_finer "accounting record of job $job_id is incomplete, polling again"
          } else {
             # we want to have $expected_amount accounting data sets
             parse_qacct qacct_output qacctinfo $job_id $sum_up_tasks $pe_task_id
@@ -6922,10 +6903,12 @@ proc get_qacct {job_task_spec {my_variable "qacct_info"} {on_host ""} {as_user "
       # check timeout
       if {[clock seconds] > $my_timeout} {
          if {$expected_amount == -1} {
-            ts_log_severe "timeout while waiting for qacct info for job $job_id! Timeout was $timeout_value" $raise_error
+            ts_log_severe "timeout while waiting for a complete qacct info for job $job_id! Timeout was $timeout_value" $raise_error
          } else {
             ts_log_severe "timeout while waiting for $expected_amount accounting records for job $job_id! Timeout was $timeout_value" $raise_error
          }
+         # a timeout is a failure, also when the last qacct call itself exited with 0
+         set ret -1
          break
       }
       ts_log_finer "timeout in [expr $my_timeout - [clock seconds]] seconds!"
