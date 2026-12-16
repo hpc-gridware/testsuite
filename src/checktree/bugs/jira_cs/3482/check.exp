@@ -25,6 +25,11 @@
 # queued the connection close message (CCM), but stopped the commlib threads and closed the
 # socket without waiting until the CCM was written. Mostly the CCM was lost, sge_qmaster saw an
 # abrupt close and set the host to unknown only after max_unheard.
+#
+# A host which is rebooted comes back before max_unheard: without the CCM sge_qmaster never sets
+# it to unknown. issue_3482_simultaneous_stop stops the sge_execds of all execution hosts at
+# about the same time, with disabled queues, like a reboot of several hosts: each queue has to go
+# from d to du (adu) and back to d.
 
 # define global variable in this namespace
 global check_name
@@ -49,6 +54,7 @@ set check_cleanup_function issue_3482_cleanup
 
 set check_functions {}
 lappend check_functions "issue_3482_sigterm_unknown"
+lappend check_functions "issue_3482_simultaneous_stop"
 
 # ---------------------------------------------------------------------------
 # setup / cleanup
@@ -56,14 +62,26 @@ lappend check_functions "issue_3482_sigterm_unknown"
 
 proc issue_3482_setup {} {
    global issue_3482_host issue_3482_global_backup issue_3482_stops issue_3482_max_wait
+   global issue_3482_rounds issue_3482_disabled_hosts
 
-   set issue_3482_host [host_conf_get_suited_hosts]
+   # not the sge_qmaster host: over its local connection the CCM got through also before the fix
+   set issue_3482_host [host_conf_get_suited_hosts 1 {} {} {} 1 1]
+   if {$issue_3482_host == ""} {
+      # host_conf_get_suited_hosts did the ts_log_config
+      return 99
+   }
 
    # number of stops: before the fix the CCM got lost in most stops
    set issue_3482_stops 5
 
    # the host has to be unknown within this time (seconds), max_unheard is far beyond it
    set issue_3482_max_wait 60
+
+   # rounds of stopping the sge_execds of all execution hosts at the same time
+   set issue_3482_rounds 3
+
+   # hosts whose queues the check disabled
+   set issue_3482_disabled_hosts {}
 
    # sge_qmaster sets a host which closed its connection in an orderly way to unknown within
    # about 15 seconds, any other host only after max_unheard
@@ -76,48 +94,56 @@ proc issue_3482_setup {} {
 }
 
 proc issue_3482_cleanup {} {
+   get_current_cluster_config_array ts_config
    global issue_3482_host issue_3482_global_backup issue_3482_stops issue_3482_max_wait
+   global issue_3482_rounds issue_3482_disabled_hosts
 
-   # a failed check may leave the sge_execd stopped, its pid file stays after a stop
-   if {[info exists issue_3482_host]} {
-      set pid [get_execd_pid $issue_3482_host]
-      if {$pid == 0 || [is_pid_with_name_existing $issue_3482_host $pid "sge_execd"] != 0} {
-         if {[startup_execd $issue_3482_host] == 0} {
-            wait_for_load_from_all_queues 60
-         }
-      }
+   issue_3482_start_stopped_execds $ts_config(execd_nodes)
+   if {[info exists issue_3482_disabled_hosts] && [llength $issue_3482_disabled_hosts] > 0} {
+      enable_queue [issue_3482_queue_patterns $issue_3482_disabled_hosts]
    }
    if {[info exists issue_3482_global_backup]} {
       reset_config_and_propagate issue_3482_global_backup
    }
 
    unset -nocomplain issue_3482_host issue_3482_global_backup issue_3482_stops
-   unset -nocomplain issue_3482_max_wait
+   unset -nocomplain issue_3482_max_wait issue_3482_rounds issue_3482_disabled_hosts
 }
 
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
 
-## @brief stop the sge_execd of a host with SIGTERM and wait until the process is gone
+## @brief the queue instance patterns of hosts
+#
+# @param hosts the hosts
+# @return a list with *@<host> for each host
+proc issue_3482_queue_patterns {hosts} {
+   set patterns {}
+   foreach host $hosts {
+      lappend patterns "*@$host"
+   }
+   return $patterns
+}
+
+## @brief send SIGTERM to the sge_execd of a host, without waiting for its end
 #
 # An sge_execd started by systemd is stopped with systemctl stop, like at a host shutdown,
 # any other one gets SIGTERM with kill.
 #
 # @param host the host
+# @param pid the pid of the sge_execd
 # @return 0 on success, -1 on error
-proc issue_3482_sigterm_execd {host} {
+proc issue_3482_send_sigterm {host pid} {
    global CHECK_INSTALL_RC CHECK_ADMIN_USER_SYSTEM CHECK_USER
-
-   set pid [get_execd_pid $host]
-   if {$pid == 0} {
-      ts_log_severe "no sge_execd pid for host $host"
-      return -1
-   }
 
    if {$CHECK_INSTALL_RC && [ge_has_feature "systemd"] && [host_has_systemd $host] &&
        [systemd_is_service_active $host "execd"]} {
-      if {![systemd_stop_service $host "execd"]} {
+      # --no-block: several sge_execds are stopped at the same time
+      set service_name [systemd_get_service_name "execd"]
+      set output [start_remote_prog $host "root" "systemctl" "stop --no-block $service_name"]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "systemctl stop $service_name on host $host failed:\n$output"
          return -1
       }
    } else {
@@ -133,6 +159,15 @@ proc issue_3482_sigterm_execd {host} {
       }
    }
 
+   return 0
+}
+
+## @brief wait until an sge_execd which got SIGTERM has ended
+#
+# @param host the host
+# @param pid the pid of the sge_execd
+# @return 0 on success, -1 on error
+proc issue_3482_wait_execd_end {host pid} {
    set timeout [ts_scale_timeout 60]
    set end_time [expr {[clock seconds] + $timeout}]
    while {[is_pid_with_name_existing $host $pid "sge_execd"] == 0} {
@@ -142,6 +177,81 @@ proc issue_3482_sigterm_execd {host} {
          return -1
       }
       sleep_for_seconds 1
+   }
+
+   return 0
+}
+
+## @brief stop the sge_execd of a host with SIGTERM and wait until the process is gone
+#
+# @param host the host
+# @return 0 on success, -1 on error
+proc issue_3482_sigterm_execd {host} {
+   set pid [get_execd_pid $host]
+   if {$pid == 0} {
+      ts_log_severe "no sge_execd pid for host $host"
+      return -1
+   }
+   if {[issue_3482_send_sigterm $host $pid] != 0} {
+      return -1
+   }
+
+   return [issue_3482_wait_execd_end $host $pid]
+}
+
+## @brief start the sge_execds which are not running
+#
+# A failed check function may leave sge_execds stopped, the pid file stays after a stop.
+#
+# @param hosts the hosts
+# @return 0 on success, -1 on error
+proc issue_3482_start_stopped_execds {hosts} {
+   set started 0
+   foreach host $hosts {
+      set pid [get_execd_pid $host]
+      if {$pid == 0 || [is_pid_with_name_existing $host $pid "sge_execd"] != 0} {
+         if {[startup_execd $host] != 0} {
+            return -1
+         }
+         set started 1
+      }
+   }
+   if {$started && [wait_for_load_from_all_queues 60] != 0} {
+      return -1
+   }
+
+   return 0
+}
+
+## @brief the states of the queue instances on hosts
+#
+# @param hosts the hosts
+# @param states_var name of an array which gets the state of each queue instance on the hosts
+# @return 0 on success, -1 on error
+proc issue_3482_get_queue_states {hosts states_var} {
+   upvar $states_var states
+   unset -nocomplain states
+
+   set qstat_env(SGE_LONG_QNAMES) 100
+   set output [start_sge_bin "qstat" "-f" "" "" prg_exit_state 60 "" "bin" output_lines qstat_env]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qstat -f failed:\n$output"
+      return -1
+   }
+   foreach line [split $output "\n"] {
+      set queue [lindex $line 0]
+      foreach host $hosts {
+         if {[string match "*@$host" $queue]} {
+            # an empty state column leaves the 6th field empty
+            set states($queue) [lindex $line 5]
+         }
+      }
+   }
+   foreach host $hosts {
+      if {[llength [array names states "*@$host"]] == 0} {
+         ts_log_severe "no queue instance on host $host in qstat -f:\n$output"
+         return -1
+      }
    }
 
    return 0
@@ -181,5 +291,103 @@ proc issue_3482_sigterm_unknown {} {
       if {[wait_for_load_from_all_queues 60] != 0} {
          return
       }
+   }
+}
+
+## @brief the sge_execds of all execution hosts are stopped at the same time
+#
+# Like a reboot of several hosts with disabled queues: the sge_execds get SIGTERM one right after
+# the other, every queue has to get unknown and, after the sge_execds were started again, has
+# to be back in the state d. Before the fix only some of the hosts, often none, got unknown.
+proc issue_3482_simultaneous_stop {} {
+   get_current_cluster_config_array ts_config
+   global issue_3482_rounds issue_3482_max_wait issue_3482_disabled_hosts
+
+   set hosts $ts_config(execd_nodes)
+   if {[llength $hosts] < 2} {
+      ts_log_config "this check needs at least 2 execution hosts, there are: $hosts"
+      return
+   }
+   set patterns [issue_3482_queue_patterns $hosts]
+
+   if {[issue_3482_start_stopped_execds $hosts] != 0} {
+      return
+   }
+   if {[disable_queue $patterns] != 0} {
+      return
+   }
+   set issue_3482_disabled_hosts $hosts
+
+   for {set round 1} {$round <= $issue_3482_rounds} {incr round} {
+      ts_log_fine "round $round of $issue_3482_rounds: stop the sge_execds on $hosts"
+      foreach host $hosts {
+         set pid($host) [get_execd_pid $host]
+         if {$pid($host) == 0} {
+            ts_log_severe "no sge_execd pid for host $host"
+            return
+         }
+      }
+      set start_time [clock seconds]
+      foreach host $hosts {
+         if {[issue_3482_send_sigterm $host $pid($host)] != 0} {
+            return
+         }
+      }
+      foreach host $hosts {
+         if {[issue_3482_wait_execd_end $host $pid($host)] != 0} {
+            return
+         }
+      }
+
+      # wait_for_unknown_load scales the timeout with the timeout_factor
+      set ret [wait_for_unknown_load $issue_3482_max_wait $patterns 0]
+      set elapsed [expr {[clock seconds] - $start_time}]
+      if {[issue_3482_get_queue_states $hosts states] != 0} {
+         return
+      }
+      set not_unknown {}
+      foreach queue [lsort [array names states]] {
+         ts_log_fine "round $round: $queue has the state \"$states($queue)\""
+         if {[string first "u" $states($queue)] < 0 || [string first "d" $states($queue)] < 0} {
+            lappend not_unknown "$queue ($states($queue))"
+         }
+      }
+      if {$ret != 0 || [llength $not_unknown] > 0} {
+         set qhost_output [start_sge_bin "qhost" "-q -h [join $hosts ,]"]
+         ts_log_severe "round $round: $elapsed seconds after SIGTERM to the sge_execds on all\
+                        execution hosts these queues were not in the state du:\
+                        [join $not_unknown {, }]\n$qhost_output"
+         return
+      }
+      ts_log_fine "round $round: all queues unknown after $elapsed seconds"
+
+      foreach host $hosts {
+         if {[startup_execd $host] != 0} {
+            return
+         }
+      }
+      if {[wait_for_load_from_all_queues 60] != 0} {
+         return
+      }
+
+      # the queues are back in the state d, without u
+      if {[issue_3482_get_queue_states $hosts states] != 0} {
+         return
+      }
+      set still_unknown {}
+      foreach queue [lsort [array names states]] {
+         if {[string first "u" $states($queue)] >= 0 || [string first "d" $states($queue)] < 0} {
+            lappend still_unknown "$queue ($states($queue))"
+         }
+      }
+      if {[llength $still_unknown] > 0} {
+         ts_log_severe "round $round: after the start of the sge_execds these queues were not\
+                        in the state d: [join $still_unknown {, }]"
+         return
+      }
+   }
+
+   if {[enable_queue $patterns] == 0} {
+      set issue_3482_disabled_hosts {}
    }
 }
