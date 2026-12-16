@@ -225,6 +225,9 @@ proc issue_3482_start_stopped_execds {hosts} {
 
 ## @brief the states of the queue instances on hosts
 #
+# The queue instances are matched by the short host name, qstat prints them with the
+# domain when the cluster resolves host names fully qualified.
+#
 # @param hosts the hosts
 # @param states_var name of an array which gets the state of each queue instance on the hosts
 # @return 0 on success, -1 on error
@@ -240,15 +243,16 @@ proc issue_3482_get_queue_states {hosts states_var} {
    }
    foreach line [split $output "\n"] {
       set queue [lindex $line 0]
+      set queue_host [lindex [split [lindex [split $queue "@"] 1] "."] 0]
       foreach host $hosts {
-         if {[string match "*@$host" $queue]} {
+         if {[string first "@" $queue] >= 0 && $queue_host eq [lindex [split $host "."] 0]} {
             # an empty state column leaves the 6th field empty
             set states($queue) [lindex $line 5]
          }
       }
    }
    foreach host $hosts {
-      if {[llength [array names states "*@$host"]] == 0} {
+      if {[llength [array names states "*@$host"]] == 0 && [llength [array names states "*@$host.*"]] == 0} {
          ts_log_severe "no queue instance on host $host in qstat -f:\n$output"
          return -1
       }
