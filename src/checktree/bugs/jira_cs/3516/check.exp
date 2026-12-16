@@ -115,6 +115,31 @@ proc issue_3516_cleanup {} {
 # helpers
 # ---------------------------------------------------------------------------
 
+## @brief tell whether a user or project exists
+#
+# Looks the name up in the object list (qconf -suserl / -sprjl) instead of trusting the exit state of
+# qconf -suser / -sprj: before 9.2.0 these exit with 0 for an unknown name.
+#
+# @param type "user" or "project"
+# @param name the object name
+# @return 1 if the object exists, 0 otherwise
+proc issue_3516_exists {type name} {
+   if {$type == "user"} {
+      set list_opt "-suserl"
+   } else {
+      set list_opt "-sprjl"
+   }
+   set output [start_sge_bin "qconf" $list_opt]
+   if {$prg_exit_state != 0} {
+      return 0
+   }
+   set names {}
+   foreach line [split $output "\n"] {
+      lappend names [string trim $line]
+   }
+   return [expr {[lsearch -exact $names $name] >= 0}]
+}
+
 ## @brief delete a user or project if it exists
 #
 # @param type "user" or "project"
@@ -123,15 +148,12 @@ proc issue_3516_cleanup {} {
 # @return 0 if the result matches the expectation, -1 otherwise (an error is raised then)
 proc issue_3516_delete {type name {expect_ok -1}} {
    if {$type == "user"} {
-      set show_opt "-suser"
       set del_opt "-duser"
    } else {
-      set show_opt "-sprj"
       set del_opt "-dprj"
    }
 
-   start_sge_bin "qconf" "$show_opt $name"
-   if {$prg_exit_state != 0} {
+   if {![issue_3516_exists $type $name]} {
       if {$expect_ok == -1} {
          return 0
       }
@@ -141,8 +163,7 @@ proc issue_3516_delete {type name {expect_ok -1}} {
 
    set output [start_sge_bin "qconf" "$del_opt $name"]
    set del_state $prg_exit_state
-   start_sge_bin "qconf" "$show_opt $name"
-   set exists [expr {$prg_exit_state == 0}]
+   set exists [issue_3516_exists $type $name]
 
    if {$expect_ok == 1 && ($del_state != 0 || $exists)} {
       ts_log_severe "qconf $del_opt $name was refused (exit state $del_state), but the share tree does\
