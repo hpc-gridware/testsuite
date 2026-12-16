@@ -126,6 +126,22 @@ proc issue_3482_queue_patterns {hosts} {
    return $patterns
 }
 
+## @brief the qstat -f queue name patterns of hosts, for wait_for_unknown_load
+#
+# wait_for_unknown_load matches the patterns against the queue names qstat -f prints, which carry the
+# domain when the cluster resolves host names fully qualified: *@<host> matches nothing there, the wait
+# then returns at once and the states are read before the qmaster saw the sge_execd go.
+#
+# @param hosts the hosts
+# @return a list with *@<host> and *@<host>.* for each host
+proc issue_3482_wait_patterns {hosts} {
+   set patterns {}
+   foreach host $hosts {
+      lappend patterns "*@$host" "*@$host.*"
+   }
+   return $patterns
+}
+
 ## @brief send SIGTERM to the sge_execd of a host, without waiting for its end
 #
 # An sge_execd started by systemd is stopped with systemctl stop, like at a host shutdown,
@@ -269,7 +285,7 @@ proc issue_3482_get_queue_states {hosts states_var} {
 proc issue_3482_sigterm_unknown {} {
    global issue_3482_host issue_3482_stops issue_3482_max_wait
 
-   set queue "*@$issue_3482_host"
+   set queue [issue_3482_wait_patterns $issue_3482_host]
    for {set i 1} {$i <= $issue_3482_stops} {incr i} {
       ts_log_fine "stop $i of $issue_3482_stops of the sge_execd on host $issue_3482_host"
       set start_time [clock seconds]
@@ -344,7 +360,7 @@ proc issue_3482_simultaneous_stop {} {
       }
 
       # wait_for_unknown_load scales the timeout with the timeout_factor
-      set ret [wait_for_unknown_load $issue_3482_max_wait $patterns 0]
+      set ret [wait_for_unknown_load $issue_3482_max_wait [issue_3482_wait_patterns $hosts] 0]
       set elapsed [expr {[clock seconds] - $start_time}]
       if {[issue_3482_get_queue_states $hosts states] != 0} {
          return
