@@ -518,6 +518,17 @@ proc setup_conf {} {
   set params(projects) "none"
   set params(xprojects) "none"
 
+  # mail_application SEND-TO-RESULTS: the cluster stores its mails below the
+  # results directory instead of sending them (CS-3581)
+  set mail_capture 0
+  if {[ocs_mail_capture_cluster_configured]} {
+     set mailer [ocs_mail_capture_cluster_setup]
+     if {$mailer ne ""} {
+        set params(mailer) $mailer
+        set mail_capture 1
+     }
+  }
+
   set_config params
 
   get_config new_config
@@ -534,6 +545,9 @@ proc setup_conf {} {
           set name_list [list "reschedule_unknown" "load_report_time" "loglevel" "execd_params" "max_unheard" "reporting_params" "mail_tag"]
           if {[is_version_in_range "" "9.2.0"]} {
              lappend name_list "finished_jobs"
+          }
+          if {$mail_capture} {
+             lappend name_list "mailer"
           }
           if {[lsearch -exact $name_list $param] != -1} {
              continue
@@ -566,9 +580,12 @@ proc setup_conf {} {
       if {$xterm != "xterm"} {
          set add_params(xterm) $xterm
       }
-      set mailer [get_binary_path $ts_config(master_host) "mailx"]
-      if {$mailer != "mailx"} {
-         set add_params(mailer) $mailer
+      # the cluster-wide mail capture set the mailer already (CS-3581)
+      if {![ocs_mail_capture_cluster_configured]} {
+         set mailer [get_binary_path $ts_config(master_host) "mailx"]
+         if {$mailer != "mailx"} {
+            set add_params(mailer) $mailer
+         }
       }
       set execd_spooldir [get_local_spool_dir $ts_config(master_host) execd 0]
       if {$execd_spooldir != ""} {
@@ -591,33 +608,16 @@ proc setup_conf {} {
    }
 }
 
-#****** check/setup_execd_conf() ***********************************************
-#  NAME
-#     setup_execd_conf() -- ???
+## @brief Set up the local configurations of the execution and shadowd hosts
 #
-#  SYNOPSIS
-#     setup_execd_conf { }
+# Creates or corrects the local configuration of every execution and shadowd
+# host: keeps mailer, libjvm_path and additional_jvm_args, sets xterm, the
+# execd spool directory and the interactive transport, and removes everything
+# else. With mail_application SEND-TO-RESULTS a local mailer is replaced by the
+# cluster capture wrapper (CS-3581), as a local value hides the global one.
+# With --no_local_config the local configurations are deleted instead.
 #
-#  FUNCTION
-#     ???
-#
-#  INPUTS
-#
-#  RESULT
-#     ???
-#
-#  EXAMPLE
-#     ???
-#
-#  NOTES
-#     ???
-#
-#  BUGS
-#     ???
-#
-#  SEE ALSO
-#     ???/???
-#*******************************************************************************
+# @return nothing, a failure is reported with ts_log_severe
 proc setup_execd_conf {} {
    global CHECK_DEFAULT_DOMAIN
    global CHECK_INTERACTIVE_TRANSPORT check_use_installed_system
@@ -653,6 +653,18 @@ proc setup_execd_conf {} {
    if {$use_bulk} {
       set bulk_dir [cluster_bulk_open bulk_local]
       set bulk_count 0
+   }
+
+   # the cluster-wide mail capture has to replace a local mailer as well (CS-3581),
+   # but only if setup_conf() could set it up - otherwise the local mailer stays
+   global ocs_mail_capture_cluster_mailer
+   set mail_capture_mailer ""
+   if {[ocs_mail_capture_cluster_configured]} {
+      if {[info exists ocs_mail_capture_cluster_mailer] && $ocs_mail_capture_cluster_mailer ne ""} {
+         set mail_capture_mailer $ocs_mail_capture_cluster_mailer
+      } else {
+         ts_log_severe "the cluster-wide mail capture is not set up, the local mailers are kept"
+      }
    }
 
    foreach host $host_list {
@@ -701,7 +713,11 @@ proc setup_execd_conf {} {
          }
          incr counter 1
          switch $elem {
-            "mailer" -
+            "mailer" {
+               if {$mail_capture_mailer ne ""} {
+                  set tmp_config($elem) $mail_capture_mailer
+               }
+            }
             "libjvm_path" -
             "additional_jvm_args" { continue }
             "qlogin_command" -

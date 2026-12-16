@@ -890,36 +890,23 @@ proc start_remote_prog { hostname
    return $output
 }
 
-#****** remote_procedures/sendmail() *******************************************
-#  NAME
-#     sendmail() -- sendmail in mime format
+## @brief Send a mail in MIME format via the sendmail application
 #
-#  SYNOPSIS
-#     sendmail { to subject thebody { send_html 0 } { cc "" } { bcc "" } 
-#     { from "" } { replyto "" } { organisation "" } { force_mail 0 } } 
+# HTML is supported. With mail_application SEND-TO-RESULTS the mail is not sent
+# but stored below the results directory (CS-3581).
 #
-#  FUNCTION
-#     Send a mail in mime format via sendmail application. HTML is supported.
-#
-#  INPUTS
-#     to                  - receiver e-mail address
-#     subject             - mail subject (is enhanced by version info) 
-#     thebody             - mail body
-#     { send_html 0 }     - if 0    use Content-Type: text/plain ; charset=ISO-8859-1
-#                           if != 0 use Content-Type: text/html ; charset=ISO-8859-1
-#                           if 2    use Content-Type: text/html ; charset=ISO-8859-1 
-#                                   AND
-#                                   auto-wrap thebody into HTML <pre><code> tags
-#     { cc "" }           - cc e-mail address
-#     { bcc "" }          - bcc e-mail address
-#     { from "" }         - from e-mail address
-#     { replyto "" }      - reply to e-mail address
-#     { organisation "" } - organisation
-#     { force_mail 0 }    - force sending the mail, even when mail is switched off
-#
-#  RESULT
-#     0 on success, -1 if mail was not sent
-#*******************************************************************************
+# @param to           receiver e-mail address
+# @param subject      mail subject (is enhanced by version info)
+# @param thebody      mail body
+# @param send_html    0: Content-Type text/plain; != 0: Content-Type text/html;
+#                     2: text/html and the body wrapped into HTML <pre><code> tags
+# @param cc           cc e-mail address
+# @param bcc          bcc e-mail address
+# @param from         from e-mail address
+# @param replyto      reply-to e-mail address
+# @param organisation organisation
+# @param force_mail   send the mail even when mail is switched off
+# @return 0 on success, -1 if the mail was not sent
 proc sendmail { to subject thebody { send_html 0 } { cc "" } { bcc "" } { from "" } { replyto "" } { organisation "" } { force_mail 0 } } {
    global CHECK_USER CHECK_ENABLE_MAIL CHECK_MAILS_SENT CHECK_MAX_ERROR_MAILS
    global CHECK_USE_HUDSON
@@ -940,6 +927,9 @@ proc sendmail { to subject thebody { send_html 0 } { cc "" } { bcc "" } { from "
      return -1
    }
    set new_subject "[get_version_info] ($ts_config(cell)) - $subject"
+   if {[ocs_mail_capture_cluster_configured]} {
+      return [ocs_mail_store_testsuite_mail $to $cc $new_subject $thebody]
+   }
    ts_log_fine "--> sending mail \"$new_subject\" to $to from host $ts_config(mailx_host) ...\n"
 
    if {$send_html == 2} {
@@ -1015,10 +1005,30 @@ proc sendmail { to subject thebody { send_html 0 } { cc "" } { bcc "" } { from "
 }
 
 
+## @brief Send a testsuite mail with the configured mail_application
+#
+# mailx is left to the caller, sendmail and a mail script are run here. With
+# the pseudo value SEND-TO-RESULTS the mail is stored below the results
+# directory instead of being sent (CS-3581).
+#
+# @param address receiver e-mail address
+# @param cc      cc e-mail address
+# @param subject mail subject
+# @param body    mail body
+# @return 1 if the caller has to send the mail with mailx, 0 if it was handled here
+#         (or dropped because sending mails is disabled)
 proc sendmail_wrapper { address cc subject body } {
-   global CHECK_USER
+   global CHECK_USER CHECK_ENABLE_MAIL
    get_current_cluster_config_array ts_config
 
+   if {[ocs_mail_capture_cluster_configured]} {
+      if {$CHECK_ENABLE_MAIL == 1} {
+         ocs_mail_store_testsuite_mail $address $cc "[get_mail_tag] - $subject" $body
+      } else {
+         ts_log_fine "mail sending disabled, not storing mail \"$subject\""
+      }
+      return 0
+   }
 
    if { $ts_config(mail_application) == "mailx" } {
       ts_log_fine "using mailx to send mail ..."

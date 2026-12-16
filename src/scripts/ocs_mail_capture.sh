@@ -49,9 +49,21 @@
 # carries the shepherd trace and error files, which is more than a pipe holds.
 # The script always exits 0 - a failing mailer must not change what the daemon
 # does next.
+#
+# Cluster-wide capture (mail_application SEND-TO-RESULTS, CS-3581): the capture
+# directory of the cluster holds a file "target". When its first line names an
+# existing directory, the mail is stored there instead - this is how a check
+# gets the mails into a directory of its own without changing the mailer.
 
 dir=$1
 shift
+
+if [ -f "$dir/target" ]; then
+   target=`head -n 1 "$dir/target" 2>/dev/null`
+   if [ -n "$target" ] && [ -d "$target" ]; then
+      dir=$target
+   fi
+fi
 
 host=`uname -n`
 user=`id -un 2>/dev/null || id | sed -e 's/^[^(]*(\([^)]*\)).*/\1/'`

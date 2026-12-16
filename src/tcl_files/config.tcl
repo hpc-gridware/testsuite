@@ -3577,26 +3577,18 @@ proc config_dns_for_install_script { only_check name config_array } {
    return $value
 }
 
-#****** config/config_mail_application() ***************************************
-#  NAME
-#     config_mail_application() -- ???
+## @brief Testsuite configuration setup of mail_application - called from verify_config()
 #
-#  SYNOPSIS
-#     config_mail_application { only_check name config_array }
+# Besides mailx, sendmail and the path of a mail script the pseudo value
+# SEND-TO-RESULTS is accepted (CS-3581): no mail is sent at all, neither by the
+# test cluster, whose mailer becomes the capturing mailer ocs_mail_capture.sh
+# storing the mails below <results_dir>/mails/<commd_port>, nor by the testsuite,
+# whose report mails are stored below <results_dir>/mails/testsuite.
 #
-#  FUNCTION
-#     Testsuite configuration setup - called from verify_config()
-#
-#  INPUTS
-#     only_check   - 0: expect user input
-#                    1: just verify user input
-#     name         - option name (in ts_config array)
-#     config_array - config array name (ts_config)
-#
-#  SEE ALSO
-#     check/setup2()
-#     check/verify_config()
-#*******************************************************************************
+# @param only_check   0: expect user input, 1: just verify user input
+# @param name         option name (in ts_config array)
+# @param config_array config array name (ts_config)
+# @return the value of the parameter, -1 on error
 proc config_mail_application { only_check name config_array } {
 
    upvar $config_array config
@@ -3605,32 +3597,26 @@ proc config_mail_application { only_check name config_array } {
                    "e-mails to the testsuite starter. The testsuite supports"
                    "mailx, sendmail and a path to a mail script. (see mail_application.sh"
                    "in testsuite/scripts directory for a mail wrapper script template)\n"
+                   "The pseudo value SEND-TO-RESULTS sends no mails at all: the test"
+                   "cluster's mailer stores every mail as a file below"
+                   "<results_dir>/mails/<commd_port> (one directory per cluster), the"
+                   "testsuite's own mails go to <results_dir>/mails/testsuite.\n"
                    "Press >RETURN< to use the default value." }
 
    return [config_generic $only_check $name config $help_text "string" 0]
 
 }
 
-#****** config/config_mailx_host() *********************************************
-#  NAME
-#     config_mailx_host() -- mailx option setup
+## @brief Testsuite configuration setup of mailx_host - called from verify_config()
 #
-#  SYNOPSIS
-#     config_mailx_host { only_check name config_array }
+# Checks that the host is reachable and has the mail application, unless the
+# host is "none" or the mail application is the pseudo value SEND-TO-RESULTS,
+# which needs no mail application (CS-3581).
 #
-#  FUNCTION
-#     Testsuite configuration setup - called from verify_config()
-#
-#  INPUTS
-#     only_check   - 0: expect user input
-#                    1: just verify user input
-#     name         - option name (in ts_config array)
-#     config_array - config array name (ts_config)
-#
-#  SEE ALSO
-#     check/setup2()
-#     check/verify_config()
-#*******************************************************************************
+# @param only_check   0: expect user input, 1: just verify user input
+# @param name         option name (in ts_config array)
+# @param config_array config array name (ts_config)
+# @return the value of the parameter, -1 on error
 proc config_mailx_host { only_check name config_array } {
    global CHECK_USER
    global CHECK_MAILX_HOST
@@ -3671,7 +3657,14 @@ proc config_mailx_host { only_check name config_array } {
             puts "echo \"hello $host\" doesn't work"
             return -1
          }
-         set result [start_remote_prog $host $CHECK_USER "$config(testsuite_root_dir)/scripts/mywhich.sh" $config(mail_application) prg_exit_state 60 0 "" "" 1 0]
+         if {$config(mail_application) eq "SEND-TO-RESULTS"} {
+            # no mail application is used at all
+            set prg_exit_state 0
+            set result "mail_application is SEND-TO-RESULTS"
+         } else {
+            set result [start_remote_prog $host $CHECK_USER "$config(testsuite_root_dir)/scripts/mywhich.sh" \
+                        $config(mail_application) prg_exit_state 60 0 "" "" 1 0]
+         }
          if { $prg_exit_state != 0 } {
             puts $result
             puts "$config(mail_application) not found on host $host. Enhance your PATH envirnoment"
