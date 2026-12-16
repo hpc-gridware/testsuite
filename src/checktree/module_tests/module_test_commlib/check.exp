@@ -56,7 +56,8 @@ set check_needs           "init_core_system"
 global commlib_module_tests
 set commlib_module_tests {}
 lappend commlib_module_tests {test_commlib_issue "" 0 ""}
-lappend commlib_module_tests {test_comm_xml_parse "9.1.4" 0 ""}
+# CS-3574: the connect message fields longer than 254 characters, in 9.0 from 9.0.15 on
+lappend commlib_module_tests {test_comm_xml_parse "9.0.15 9.1.4" 0 ""}
 # CS-3287: the long host name compare of the commlib ignored the last character of a name
 lappend commlib_module_tests {test_comm_compare_hosts "9.0.14 9.1.9" 0 ""}
 # CS-3341: commlib lock paths (cancelled condition wait; the log list flush went with CS-3534)
