@@ -8486,40 +8486,35 @@ proc shutdown_qmaster {{hostname ""} {qmaster_spool_dir ""} {timeout 60}} {
    return 0
 }
 
-#*********** sge_procedures/shutdown_shadowd() **********
+## @brief wait until a process is gone
 #
-#  NAME
-#     shutdown_adowd -- ???
+# A signalled daemon needs a moment to exit, longer on a loaded host. Checking right after kill
+# reports a process that is just ending as still running.
 #
-#  SYNOPSIS
-#     shutdown_shadowd { hostname }
+# @param host host the process runs on
+# @param pid process id
+# @param proc_name program name of the process, as for is_pid_with_name_existing
+# @param timeout seconds to wait at most, scaled with ts_scale_timeout
+# @return 1 if the process is gone, 0 if it still exists after the timeout
+proc wait_for_pid_with_name_gone {host pid proc_name {timeout 10}} {
+   set end [expr {[clock seconds] + [ts_scale_timeout $timeout]}]
+   while {1} {
+      if {[is_pid_with_name_existing $host $pid $proc_name] != 0} {
+         return 1
+      }
+      if {[clock seconds] >= $end} {
+         return 0
+      }
+      after 1000
+   }
+}
+
+## @brief stop the shadowd of the cluster on a host
 #
-#  FUNCTION
-#     ???
+# Sends SIGTERM, waits for the process to end and sends SIGKILL if it is still there.
 #
-#  INPUTS
-#     hostname - ???
-#
-#  RESULT
-#     ???
-#
-#  EXAMPLE
-#     ???
-#
-#  NOTES
-#     ???
-#
-#  BUGS
-#     ???
-#
-#  SEE ALSO
-#     sge_procedures/shutdown_core_system()
-#     sge_procedures/shutdown_all_shadowd()
-#     sge_procedures/shutdown_system_daemon()
-#     sge_procedures/startup_qmaster()
-#     sge_procedures/startup_execd()
-#     sge_procedures/startup_shadowd()
-#*******************************
+# @param hostname host the shadowd runs on
+# @return 0 if the shadowd is gone, -1 if there was none or it survived SIGKILL (an error is raised then)
 proc shutdown_shadowd { hostname } {
    get_current_cluster_config_array ts_config
    global CHECK_ADMIN_USER_SYSTEM
@@ -8538,7 +8533,7 @@ proc shutdown_shadowd { hostname } {
       start_remote_prog "$hostname" "$CHECK_USER" "kill" "$shadowd_pid"
    }
 
-   if { [ is_pid_with_name_existing $hostname $shadowd_pid "sge_shadowd" ] == 0 } {
+   if {![wait_for_pid_with_name_gone $hostname $shadowd_pid "sge_shadowd"]} {
          ts_log_info "could not shutdown shadowd at host $hostname with term signal"
          ts_log_finest "Killing process $shadowd_pid with kill signal ..."
          if { [ have_root_passwd ] == -1 } {
@@ -8550,7 +8545,7 @@ proc shutdown_shadowd { hostname } {
              start_remote_prog "$hostname" "$CHECK_USER" "kill" "-9 $shadowd_pid"
          }
    }
-   if { [is_pid_with_name_existing $hostname $shadowd_pid "sge_shadowd" ] != 0 } {
+   if {[wait_for_pid_with_name_gone $hostname $shadowd_pid "sge_shadowd" 5]} {
       return 0
    }
    ts_log_severe "could not shutdown shadowd at host $hostname with kill signal"
@@ -8558,40 +8553,14 @@ proc shutdown_shadowd { hostname } {
 }
 
 #                                                             max. column:     |
-#****** sge_procedures/shutdown_all_shadowd() ******
+## @brief stop every shadowd of the cluster's installation on a host
 #
-#  NAME
-#     shutdown_all_shadowd -- ???
+# Under systemd control on a host other than the master host the qmaster service is stopped instead.
+# Otherwise all sge_shadowd processes of the product root get SIGTERM; one that has not ended after a
+# wait gets SIGKILL, and one that survives that raises an error.
 #
-#  SYNOPSIS
-#     shutdown_all_shadowd { hostname }
-#
-#  FUNCTION
-#     ???
-#
-#  INPUTS
-#     hostname - ???
-#
-#  RESULT
-#     ???
-#
-#  EXAMPLE
-#     ???
-#
-#  NOTES
-#     ???
-#
-#  BUGS
-#     ???
-#
-#  SEE ALSO
-#     sge_procedures/shutdown_core_system()
-#     sge_procedures/shutdown_all_shadowd()
-#     sge_procedures/shutdown_system_daemon()
-#     sge_procedures/startup_qmaster()
-#     sge_procedures/startup_execd()
-#     sge_procedures/startup_shadowd()
-#*******************************
+# @param hostname host to stop the shadowds on
+# @return number of shadowd processes found, 1 when stopped via systemd
 proc shutdown_all_shadowd {hostname} {
    get_current_cluster_config_array ts_config
    global CHECK_ADMIN_USER_SYSTEM
@@ -8645,7 +8614,7 @@ proc shutdown_all_shadowd {hostname} {
 
    foreach elem $new_index {
       ts_log_finest $ps_info(string,$elem)
-      if { [ is_pid_with_name_existing $hostname $ps_info(pid,$elem) "sge_shadowd" ] == 0 } {
+      if {![wait_for_pid_with_name_gone $hostname $ps_info(pid,$elem) "sge_shadowd"]} {
          ts_log_info "could not shutdown shadowd at host $hostname with term signal"
          ts_log_finest "Killing process with kill signal [ set ps_info(pid,$elem) ] ..."
          if { [ have_root_passwd ] == -1 } {
@@ -8661,7 +8630,7 @@ proc shutdown_all_shadowd {hostname} {
 
    foreach elem $new_index {
       ts_log_finest $ps_info(string,$elem)
-      if { [ is_pid_with_name_existing $hostname $ps_info(pid,$elem) "sge_shadowd" ] == 0 } {
+      if {![wait_for_pid_with_name_gone $hostname $ps_info(pid,$elem) "sge_shadowd" 5]} {
          ts_log_severe "could not shutdown shadowd at host $hostname with kill signal"
       }
    }
