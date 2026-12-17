@@ -3192,6 +3192,23 @@ proc reset_config {change_array {host global} {raise_error 1}} {
    return [set_config ch_array $host 0 $raise_error 1]
 }
 
+###
+# @brief convert a configuration time value to seconds
+#
+# A time value of the cluster configuration, e.g. load_report_time, is either given as
+# hh:mm:ss or as a number of seconds.
+#
+# @param time_string - the time value, e.g. 00:01:00 or 60
+# @return the time value in seconds
+proc config_time_to_seconds {time_string} {
+   set seconds 0
+   foreach part [split $time_string ":"] {
+      scan $part "%d" value
+      set seconds [expr $seconds * 60 + $value]
+   }
+   return $seconds
+}
+
 #****** sge_procedures/set_config_and_propagate() ******************************
 #  NAME
 #     set_config_and_propagate() -- set the config for the given host
@@ -3269,11 +3286,8 @@ proc set_config_and_propagate {config {host global} {do_reset 0}} {
          set load_report_time_string $tmp_config(load_report_time)
       }
       ts_log_fine "load report time seems to be \"$load_report_time_string\""
-      set split_list [split $load_report_time_string ":"]
-      set lr_sec [lindex $split_list 2]
-      set lr_min [lindex $split_list 1]
-      set lr_hrs [lindex $split_list 0]
-      set change_timeout_value [expr ($lr_hrs * 3600 + $lr_min * 60 + $lr_sec) * 2]
+      set old_load_report_time [config_time_to_seconds $load_report_time_string]
+      set change_timeout_value [expr $old_load_report_time * 2]
       ts_log_fine "timeout used for change to happen: $change_timeout_value seconds"
       if {$change_timeout_value < 30} {
          set change_timeout_value 30
@@ -3324,12 +3338,8 @@ proc set_config_and_propagate {config {host global} {do_reset 0}} {
                ts_log_fine "$conf_host: Overwriting expected value for $name to \"$tmp_config($name)\". Local config overwrites global one!"
             }
             if {[info exists tmp_config(load_report_time)]} {
-               set local_load_report_time $tmp_config(load_report_time)
-               set split_list [split $load_report_time_string ":"]
-               set lr_sec [lindex $split_list 2]
-               set lr_min [lindex $split_list 1]
-               set lr_hrs [lindex $split_list 0]
-               set local_change_timeout_value [ts_scale_timeout [expr ($lr_hrs * 3600 + $lr_min * 60 + $lr_sec) * 2]]
+               set local_load_report_time [config_time_to_seconds $tmp_config(load_report_time)]
+               set local_change_timeout_value [ts_scale_timeout [expr $local_load_report_time * 2]]
                if {$local_change_timeout_value > $change_timeout_value} {
                   set change_timeout_value $local_change_timeout_value
                   ts_log_fine "$conf_host: Local load report interval is larger than global interval!"
@@ -3435,6 +3445,19 @@ proc set_config_and_propagate {config {host global} {do_reset 0}} {
       }
       foreach spawn_id $joined_spawn_list {
          close_spawn_process $sp_tail_id_map($spawn_id)
+      }
+
+      # Before 9.1.8 (CS-3095) an sge_execd keeps the time of its next load report when
+      # load_report_time is lowered: it reports, and so asks for a changed configuration, in the
+      # old interval one more time. A configuration change made within this interval reaches it
+      # later than the new load_report_time lets expect.
+      if {[info exists my_config(load_report_time)] && ![is_version_in_range "9.1.8"]} {
+         set new_load_report_time [config_time_to_seconds $my_config(load_report_time)]
+         if {$new_load_report_time < $old_load_report_time} {
+            set msg "load_report_time lowered from $old_load_report_time s"
+            append msg " to $new_load_report_time s, waiting for the last old interval report"
+            sleep_for_seconds $old_load_report_time $msg
+         }
       }
    } else {
       ts_log_fine "my_config array size is =< 0"
