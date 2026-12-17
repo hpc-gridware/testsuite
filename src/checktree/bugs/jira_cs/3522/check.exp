@@ -1,0 +1,379 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3522: qmaster accepts connections and reports healthy before it has read its spooled data.
+#
+# sge_qmaster listens on its port as soon as its commlib handle exists, so that sge_shadowd and a
+# second sge_qmaster see a qmaster that is still starting up as running. The spooled data is read
+# later, and the listener threads start after that. A client request arriving in between was
+# buffered by the commlib but processed by nobody until the listener threads ran, and qping -info
+# reported "MAIN: R | OK" all the time.
+#
+# Now qmaster refuses clients with "service not ready" until its startup is done, and qping -info
+# reports status 4. A GDI client takes the refusal as transient and sends its request again until
+# its synchronous receive timeout (60 s) is used up: a short startup only delays a request, a long
+# one makes it fail with one line that says why. An execd that is refused registers again after 1,
+# 2, 4, 4 ... seconds instead of 30 s, so it is back right after the startup.
+#
+# The window is made long and deterministic with SGE_TEST_SOCKET_BIND: with it qmaster waits
+# SGE_TEST_SOCKET_BIND_TIME seconds right after it created its listening handle, before it reads its
+# spooled data.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3522"
+set check_category        "BUG QMASTER VERIFIED"
+set check_description(0)  "qmaster refuses clients for now and qping reports STARTING while it reads its spooled data"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+# the check restarts qmaster, which runs as root
+set check_root_access_needs "yes"
+
+# setup and cleanup functions
+set check_setup_function cs3522_setup
+set check_cleanup_function cs3522_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3522_short_startup"
+lappend check_functions "cs3522_execd_startup"
+lappend check_functions "cs3522_long_startup"
+
+global cs3522_refused_msg cs3522_restarted cs3522_execd_down
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Translate the refusal text the check looks for
+#
+# @return 0, or 99 if the message cannot be translated without source code
+proc cs3522_setup {} {
+   get_current_cluster_config_array ts_config
+   global cs3522_refused_msg cs3522_restarted cs3522_execd_down
+
+   # translate_macro parses the source code for the message text
+   if {$ts_config(source_dir) == "none"} {
+      ts_log_config "source directory is set to \"none\" - cannot translate the refusal message"
+      return 99
+   }
+   set cs3522_refused_msg [translate_macro MSG_QMASTER_STARTING_UP_REFUSED]
+   set cs3522_restarted 0
+   set cs3522_execd_down ""
+
+   return 0
+}
+
+## @brief Restart qmaster the regular way
+#
+# The qmaster started by the check is a complete qmaster once its startup window has passed; it
+# is replaced by one started by startup_qmaster, through systemd where the cluster uses it. An
+# execd the check left stopped is started again.
+#
+# @return nothing
+proc cs3522_cleanup {} {
+   get_current_cluster_config_array ts_config
+   global cs3522_refused_msg cs3522_restarted cs3522_execd_down
+
+   if {$cs3522_restarted} {
+      # qconf -km is refused while the qmaster starts up, so wait for the end of its startup first
+      cs3522_wait_for_startup_done 240
+      if {[is_qmaster_alive $ts_config(master_host) [get_qmaster_spool_dir]]} {
+         shutdown_qmaster
+      }
+      startup_qmaster
+   }
+   if {$cs3522_execd_down ne ""} {
+      startup_execd $cs3522_execd_down
+   }
+   if {$cs3522_restarted || $cs3522_execd_down ne ""} {
+      wait_for_load_from_all_queues 60
+   }
+
+   unset -nocomplain cs3522_refused_msg cs3522_restarted cs3522_execd_down
+}
+
+## @brief Ask the qmaster for its status with qping -info
+#
+# @param status_var name of a variable in the caller's scope receiving the status number, or ""
+#                   when qping did not answer
+# @param info_var name of a variable in the caller's scope receiving the info line
+# @return the exit status of qping, 0 if the qmaster answered
+proc cs3522_qping {status_var info_var} {
+   get_current_cluster_config_array ts_config
+   upvar $status_var status
+   upvar $info_var info
+
+   set status ""
+   set info ""
+   set output [start_sge_bin "qping" "-info $ts_config(master_host) $ts_config(commd_port) qmaster 1" \
+               $ts_config(master_host) "" qping_exit 30]
+   ts_log_fine "qping -info (exit $qping_exit):\n$output"
+   foreach line [split $output "\n"] {
+      if {[regexp {^status:\s+(\d+)} $line -> value]} {
+         set status $value
+      } elseif {[regexp {^info:\s+(.*)$} $line -> value]} {
+         set info [string trim $value]
+      }
+   }
+   return $qping_exit
+}
+
+## @brief Wait until qping no longer reports the qmaster as starting up
+#
+# @param timeout seconds to wait at most, scaled with ts_scale_timeout
+# @return 1 if qping answered with a status other than 4 in time, 0 otherwise
+proc cs3522_wait_for_startup_done {timeout} {
+   set end_time [expr [clock seconds] + [ts_scale_timeout $timeout]]
+   while {[clock seconds] < $end_time} {
+      if {[cs3522_qping status info] == 0 && $status ne "" && $status != 4} {
+         return 1
+      }
+      after 2000
+   }
+   return 0
+}
+
+## @brief Restart the qmaster with a startup window of the given length
+#
+# Shuts the running qmaster down and starts the binary directly with SGE_TEST_SOCKET_BIND, so that
+# it waits `window` seconds after it created its listening handle before it reads its spooled data.
+# Returns once qping got an answer from the qmaster starting up and has checked that it reports
+# status 4.
+#
+# @param window length of the startup window in seconds
+# @param start_time_var name of a variable in the caller's scope receiving the time the qmaster
+#                       was started, in seconds
+# @return 1 when the qmaster is in its startup window, 0 after a failure that was reported
+proc cs3522_start_with_window {window start_time_var} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER CHECK_ADMIN_USER_SYSTEM
+   global cs3522_restarted
+   upvar $start_time_var start_time
+
+   set host $ts_config(master_host)
+   if {$CHECK_ADMIN_USER_SYSTEM == 0} {
+      set startup_user "root"
+   } else {
+      set startup_user $CHECK_USER
+   }
+
+   if {[shutdown_qmaster] != 0} {
+      ts_log_severe "cannot shut down qmaster"
+      return 0
+   }
+   set cs3522_restarted 1
+
+   # the binary is started directly, startup_qmaster would wait for qstat to answer
+   set envlist(SGE_TEST_SOCKET_BIND) 1
+   set envlist(SGE_TEST_SOCKET_BIND_TIME) $window
+   set arch [resolve_arch $host]
+   set output [start_remote_prog $host $startup_user "$ts_config(product_root)/bin/$arch/sge_qmaster" ";sleep 2" \
+               prg_exit_state 60 0 "" envlist]
+   set start_time [clock seconds]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot start sge_qmaster with SGE_TEST_SOCKET_BIND: $output"
+      return 0
+   }
+
+   # the qmaster is alive during its startup: qping, sge_shadowd and a second qmaster get an answer
+   set answered 0
+   while {[clock seconds] < $start_time + 20} {
+      if {[cs3522_qping status info] == 0} {
+         set answered 1
+         break
+      }
+      after 1000
+   }
+   if {!$answered} {
+      ts_log_severe "qping -info got no answer from the qmaster starting up, sge_shadowd would take over"
+      return 0
+   }
+   if {$status != 4 || [string first "STARTING" $info] < 0} {
+      ts_log_severe "qping -info reports the qmaster which has not read its spooled data yet with status\
+                     \"$status\" and info \"$info\", expected status 4 and a STARTING info (CS-3522)"
+      return 0
+   }
+   return 1
+}
+
+# -------- test procedures ---------------------------------------------------
+
+## @brief A request sent during a short startup is answered once the startup is done
+#
+# The window (20 s) is shorter than the synchronous receive timeout of the client (60 s): qconf is
+# refused for now, sends its request again and succeeds after the window, as it did before CS-3522
+# when the request was buffered.
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3522_short_startup {} {
+   global cs3522_refused_msg
+
+   # the admin host list as the running qmaster has it, to compare the answer after the window with
+   if {[get_adminhost_list expected_hosts] != 0} {
+      return
+   }
+   set expected_hosts [lsort $expected_hosts]
+
+   set window 20
+   if {![cs3522_start_with_window $window start_time]} {
+      return
+   }
+
+   set request_start [clock seconds]
+   set output [start_sge_bin "qconf" "-sh" "" "" qconf_exit 120]
+   set request_end [clock seconds]
+   set request_time [expr $request_end - $request_start]
+   ts_log_fine "qconf -sh during the short startup took $request_time s, exit $qconf_exit:\n$output"
+   # the refusals are transient: the answer is the admin host list alone, no refusal text and no
+   # INFO line about it
+   set got_hosts {}
+   foreach line [split [string trim $output] "\n"] {
+      set line [string trim $line]
+      if {$line ne ""} {
+         lappend got_hosts $line
+      }
+   }
+   set got_hosts [lsort $got_hosts]
+   if {$qconf_exit != 0} {
+      ts_log_severe "qconf -sh sent during a startup window of $window s failed with exit $qconf_exit, expected it\
+                     to be answered once the startup was done (CS-3522), output:\n$output"
+   } elseif {[string first $cs3522_refused_msg $output] >= 0 || [regexp {(^|\n)\s*INFO\M} $output]} {
+      ts_log_severe "qconf -sh sent during a startup window of $window s reported the refusal although it\
+                     succeeded in the end (CS-3522), output:\n$output"
+   } elseif {$got_hosts ne $expected_hosts} {
+      ts_log_severe "qconf -sh sent during a startup window of $window s answered\n$got_hosts\ninstead of the\
+                     admin host list\n$expected_hosts\n(CS-3522), output:\n$output"
+   } elseif {$request_end < $start_time + $window - 5} {
+      ts_log_severe "qconf -sh sent during a startup window of $window s was answered after $request_time s,\
+                     well before the window was over - the qmaster did not refuse it"
+   }
+
+   if {![cs3522_wait_for_startup_done 180]} {
+      ts_log_severe "qping -info still reports the qmaster as starting up long after its startup window"
+   }
+}
+
+## @brief An execd started during the startup registers within seconds after it
+#
+# The execd of one host is stopped, qmaster is restarted with a startup window of 40 s and the
+# execd is started during the window. qmaster refuses its registration for now, as it refuses the
+# re-registration of the execds that lost their connection when qmaster went down. Both register
+# again after 1, 2, 4, 4 ... seconds while they are refused, so all queues report load a few
+# seconds after the startup is done. Before, an execd that found qmaster not alive tried again only
+# after 30 s, so the queues stayed unknown up to 30 s after the startup.
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3522_execd_startup {} {
+   get_current_cluster_config_array ts_config
+   global cs3522_execd_down
+
+   set host [lindex $ts_config(execd_nodes) 0]
+   if {[soft_execd_shutdown $host] != 0} {
+      ts_log_severe "cannot shut down the execd on host $host"
+      return
+   }
+   set cs3522_execd_down $host
+
+   set window 40
+   if {![cs3522_start_with_window $window start_time]} {
+      return
+   }
+   # the execd daemonizes before it registers, so the start returns while qmaster refuses it
+   startup_execd $host
+   set cs3522_execd_down ""
+   if {[clock seconds] >= $start_time + $window - 10} {
+      ts_log_severe "the execd on host $host was started only [expr [clock seconds] - $start_time] s into a\
+                     startup window of $window s, the check cannot tell a quick registration from a late one"
+      return
+   }
+
+   if {![cs3522_wait_for_startup_done 180]} {
+      ts_log_severe "qping -info still reports the qmaster as starting up long after its startup window"
+      return
+   }
+   set startup_done [clock seconds]
+   # the registration of all execds is refused until here; the queues are unknown until they report
+   set load_ret [wait_for_load_from_all_queues 60 0]
+   set load_time [expr [clock seconds] - $startup_done]
+   ts_log_fine "all queues report load $load_time s after the end of the qmaster startup (wait returned $load_ret)"
+   if {$load_ret != 0} {
+      ts_log_severe "not all queues report load within 60 s after the qmaster startup (CS-3522)"
+   } elseif {$load_time > 15} {
+      ts_log_severe "the queues report load only $load_time s after the end of the qmaster startup, expected the\
+                     execds to register again within a few seconds, not after 30 s (CS-3522)"
+   }
+}
+
+## @brief A request sent during a long startup fails with one line that says why
+#
+# The window (100 s) is longer than the synchronous receive timeout of the client (60 s): qconf
+# gives up after its timeout with one line naming the reason, instead of a commlib error followed by
+# "unable to contact qmaster". Once the startup is done, requests are answered again.
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3522_long_startup {} {
+   global cs3522_refused_msg
+
+   set window 100
+   if {![cs3522_start_with_window $window start_time]} {
+      return
+   }
+
+   set request_start [clock seconds]
+   set output [start_sge_bin "qconf" "-sh" "" "" qconf_exit 180]
+   set request_time [expr [clock seconds] - $request_start]
+   ts_log_fine "qconf -sh during the long startup took $request_time s, exit $qconf_exit:\n$output"
+   set lines {}
+   foreach line [split [string trim $output] "\n"] {
+      if {[string trim $line] ne ""} {
+         lappend lines $line
+      }
+   }
+   if {$qconf_exit == 0 || [string first $cs3522_refused_msg $output] < 0} {
+      ts_log_severe "qconf -sh during a startup window of $window s ended with exit $qconf_exit, expected it to\
+                     fail with \"$cs3522_refused_msg\" (CS-3522), output:\n$output"
+   } elseif {[llength $lines] != 1} {
+      ts_log_severe "qconf -sh during a startup window of $window s reported its failure in [llength $lines]\
+                     lines, expected one (CS-3522), output:\n$output"
+   } elseif {$request_time < 45 || $request_time > 90} {
+      ts_log_severe "qconf -sh during a startup window of $window s gave up after $request_time s, expected about\
+                     the client timeout of 60 s (CS-3522)"
+   }
+
+   # once the startup is done qping reports the threads again and requests are answered
+   if {![cs3522_wait_for_startup_done 240]} {
+      ts_log_severe "qping -info still reports the qmaster as starting up long after its startup window"
+      return
+   }
+   set output [start_sge_bin "qconf" "-sh"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qconf -sh is not answered after the qmaster startup:\n$output"
+   }
+}
