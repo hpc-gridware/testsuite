@@ -369,6 +369,27 @@ proc reporting_reporting_accounting_test {} {
    reporting_do_accounting_test reporting_reporting_accounting_test 5
 }
 
+## @brief size of the accounting file, read on the master host
+#
+# The file is written by sge_qmaster on the master host. Reading its size there avoids the
+# NFS attribute cache of the testsuite host, which can report a stale mtime or size for
+# several seconds after the file was flushed.
+#
+# @param acct_file full path of the accounting file
+# @return the size in bytes, or -1 if it could not be read
+#
+proc reporting_acct_file_size {acct_file} {
+   global CHECK_USER
+   get_current_cluster_config_array ts_config
+
+   set output [start_remote_prog $ts_config(master_host) $CHECK_USER "wc" "-c $acct_file" \
+                  prg_exit_state 60 0 "" "" 1 1 0 0]
+   if {$prg_exit_state != 0 || [scan [string trim $output] "%d" size] != 1} {
+      return -1
+   }
+   return $size
+}
+
 proc reporting_immediate_accounting_test {} {
    get_current_cluster_config_array ts_config
    global CHECK_USER
@@ -380,7 +401,7 @@ proc reporting_immediate_accounting_test {} {
    set_config new_config
 
    # Check accounting file size
-   set mtime [file mtime $reporting_acct_file]
+   set size [reporting_acct_file_size $reporting_acct_file]
 
    # Submit job
    set options "-o /dev/null -j y -sync yes -q reporting"
@@ -392,9 +413,9 @@ proc reporting_immediate_accounting_test {} {
       return
    }
 
-   # Check accounting file mtime
-   set new_mtime [file mtime $reporting_acct_file]
-   if {$mtime == $new_mtime} {
+   # Check that the accounting file grew
+   set new_size [reporting_acct_file_size $reporting_acct_file]
+   if {$new_size <= $size} {
        ts_log_severe "accounting file was not flushed before job finish event"
        return
    }
@@ -408,8 +429,8 @@ proc reporting_immediate_accounting_test {} {
       return
    }
 
-   # Check accounting file mtime
-   if {$new_mtime == [file mtime $reporting_acct_file]} {
+   # Check that the accounting file grew again
+   if {[reporting_acct_file_size $reporting_acct_file] <= $new_size} {
        ts_log_severe "accounting file was not flushed before job finish event"
        return
    }
