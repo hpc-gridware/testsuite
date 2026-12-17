@@ -1,0 +1,277 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3490: the shepherd wrote and chowned a signal info file whose path the job owner chooses.
+#
+# A job that set SIG_INFO_FILE, PVM_TASKER_PID and PVM_TASK_ID in its environment made the shepherd
+# append to the named file as the admin user, chown it to the job owner and send SIGCHLD as root to
+# the named pid. The job owner chose all three values. No file may be written or created and no
+# signal may be sent for them.
+#
+# Scenario 1: a job of a foreign user names a file of the admin user and a process of the admin user.
+# Scenario 2: a job of the admin user names a file that does not exist and a process of a foreign
+#             user.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+# the jobs and the processes of the check run as a second user
+set check_root_access_needs "yes"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3490"
+set check_category        "BUG SECURITY SHEPHERD VERIFIED"
+set check_description(0)  "the shepherd writes no signal info file and signals no process that the job\
+                           environment names"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3490_setup
+set check_cleanup_function cs3490_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3490_foreign_job_admin_file"
+lappend check_functions "cs3490_admin_job_foreign_process"
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Select the execution host, create the directories and the signal probe script
+#
+# The directory belongs to the admin user (CHECK_USER), its subdirectory f is writable for the
+# foreign user. The probe script records each SIGCHLD it gets in a log file.
+#
+# @return 0 on success, 99 when the check cannot run here
+proc cs3490_setup {} {
+   global CHECK_USER CHECK_FIRST_FOREIGN_SYSTEM_USER
+   global cs3490_host cs3490_dir cs3490_probe cs3490_probe_pids
+
+   if {$CHECK_FIRST_FOREIGN_SYSTEM_USER == "" || $CHECK_FIRST_FOREIGN_SYSTEM_USER == $CHECK_USER} {
+      ts_log_config "this check needs a second user - first_foreign_user is not configured"
+      return 99
+   }
+
+   set cs3490_host [host_conf_get_suited_hosts]
+   set cs3490_probe_pids {}
+
+   start_remote_prog $cs3490_host $CHECK_USER "perl" "-e 1" prg_exit_state 60 0 "" "" 1 0 0 0
+   if {$prg_exit_state != 0} {
+      ts_log_config "this check needs perl on host $cs3490_host"
+      return 99
+   }
+
+   set cs3490_dir [get_tmp_directory_name $cs3490_host "cs3490" "tmp" 1]
+   remote_file_mkdir $cs3490_host $cs3490_dir $CHECK_USER "755"
+   remote_file_mkdir $cs3490_host "$cs3490_dir/f" $CHECK_USER "777"
+
+   # argument 1: the log file of the signals, argument 2: the file that gets the pid; ends after 10 min
+   set cs3490_probe "$cs3490_dir/probe.pl"
+   set data(0) 4
+   set data(1) {$SIG{CHLD} = sub { open(my $f, '>>', $ARGV[0]); print $f "SIGCHLD\n"; close($f); };}
+   set data(2) {open(my $p, '>', $ARGV[1]); print $p "$$\n"; close($p);}
+   set data(3) {my $end = time + 600;}
+   set data(4) {sleep 1 while time < $end;}
+   write_remote_file $cs3490_host $CHECK_USER $cs3490_probe data "644"
+
+   return 0
+}
+
+## @brief Stop the probe processes, delete the jobs and remove the directory
+proc cs3490_cleanup {} {
+   global CHECK_USER
+   global cs3490_host cs3490_dir cs3490_probe cs3490_probe_pids
+
+   foreach {user pid} $cs3490_probe_pids {
+      start_remote_prog $cs3490_host $user "kill" $pid prg_exit_state 60 0 "" "" 1 0 0 0
+   }
+
+   # the jobs may have failed and left a queue in error state
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+
+   if {[info exists cs3490_dir] && $cs3490_dir ne ""} {
+      start_remote_prog $cs3490_host $CHECK_USER "rm" "-rf $cs3490_dir" prg_exit_state 60 0 "" "" 1 0 0 0
+   }
+
+   unset -nocomplain cs3490_host cs3490_dir cs3490_probe cs3490_probe_pids
+}
+
+# -------- local helper procedures ------------------------------------------
+
+## @brief Start a signal probe process as a user
+#
+# @param user the user who owns the process
+# @param log the file the probe writes a line to for each SIGCHLD
+# @return the pid of the probe, "" on error
+proc cs3490_start_probe {user log} {
+   global cs3490_host cs3490_probe cs3490_probe_pids
+
+   set pidfile "$log.pid"
+   start_remote_prog $cs3490_host $user "/bin/sh" \
+      "-c \"nohup perl $cs3490_probe $log $pidfile </dev/null >/dev/null 2>&1 &\""
+   if {[wait_for_remote_file $cs3490_host $user $pidfile 60] != 0} {
+      return ""
+   }
+   # the file appears before the pid is written
+   after 1000
+   set pid [string trim [start_remote_prog $cs3490_host $user "cat" $pidfile]]
+   if {![string is integer -strict $pid]} {
+      ts_log_severe "cannot read the pid of the probe of user $user from $pidfile: $pid"
+      return ""
+   }
+   lappend cs3490_probe_pids $user $pid
+   return $pid
+}
+
+## @brief Return the number of SIGCHLD a probe has got
+#
+# @param user the owner of the probe
+# @param log the log file of the probe
+# @return the number of signals
+proc cs3490_signal_count {user log} {
+   global cs3490_host
+
+   if {![is_remote_file $cs3490_host $user $log 1]} {
+      return 0
+   }
+   set output [start_remote_prog $cs3490_host $user "cat" $log]
+   return [regexp -all {SIGCHLD} $output]
+}
+
+## @brief Return the listing and the content of a file
+#
+# @param path the file
+# @return "ls -ln" and the content, "" if the file does not exist
+proc cs3490_file_state {path} {
+   global CHECK_USER cs3490_host
+
+   if {![is_remote_file $cs3490_host $CHECK_USER $path 1]} {
+      return ""
+   }
+   set listing [start_remote_prog $cs3490_host $CHECK_USER "ls" "-ln $path"]
+   set content [start_remote_prog $cs3490_host $CHECK_USER "cat" $path]
+   return "[string trim $listing]\n$content"
+}
+
+## @brief Run a job that names a signal info file, a task id and a tasker pid in its environment
+#
+# Waits until the job has ended and checks that it did not fail. A shepherd that ends with an error
+# sets the queue into error state and the job is rescheduled; then the job is deleted and the error
+# state cleared, so that the caller can still check the file and the signals.
+#
+# @param user the owner of the job
+# @param sig_info_file the value of SIG_INFO_FILE
+# @param pid the value of PVM_TASKER_PID
+# @return 1 when the job ran, 0 on error
+proc cs3490_run_job {user sig_info_file pid} {
+   global cs3490_host
+
+   set env "SIG_INFO_FILE=$sig_info_file,PVM_TASKER_PID=$pid,PVM_TASK_ID=cs3490"
+   set args "-l h=$cs3490_host -o /dev/null -j y -v $env -b y /bin/true"
+   set job_id [submit_job $args 1 60 "" $user]
+   if {$job_id <= 0} {
+      return 0
+   }
+   if {[wait_for_job_end $job_id 60 0] != 0} {
+      set state [start_sge_bin "qstat" "-f -explain E -q all.q@$cs3490_host"]
+      ts_log_severe "job $job_id of user $user with SIG_INFO_FILE=$sig_info_file did not end:\n$state"
+      delete_all_jobs
+      wait_for_end_of_all_jobs
+      after 2000
+      return 1
+   }
+   if {[get_qacct $job_id] == 0 && $qacct_info(failed) != 0} {
+      ts_log_severe "job $job_id of user $user with SIG_INFO_FILE=$sig_info_file failed:\
+                     $qacct_info(failed)"
+   }
+   # a signal is delivered asynchronously
+   after 2000
+   return 1
+}
+
+# -------- test procedures --------------------------------------------------
+
+## @brief A job of a foreign user must neither modify a file of the admin user nor signal its process
+proc cs3490_foreign_job_admin_file {} {
+   global CHECK_USER CHECK_FIRST_FOREIGN_SYSTEM_USER cs3490_host cs3490_dir
+
+   set victim "$cs3490_dir/victim"
+   set data(0) 1
+   set data(1) "content of the admin user"
+   write_remote_file $cs3490_host $CHECK_USER $victim data "644"
+   set before [cs3490_file_state $victim]
+
+   set log "$cs3490_dir/admin_probe.log"
+   set pid [cs3490_start_probe $CHECK_USER $log]
+   if {$pid eq ""} {
+      return
+   }
+
+   if {![cs3490_run_job $CHECK_FIRST_FOREIGN_SYSTEM_USER $victim $pid]} {
+      return
+   }
+
+   set after [cs3490_file_state $victim]
+   if {$after ne $before} {
+      ts_log_severe "a job of user $CHECK_FIRST_FOREIGN_SYSTEM_USER changed the file $victim of the\
+                     admin user on host $cs3490_host:\nbefore:\n$before\nafter:\n$after"
+   }
+   set count [cs3490_signal_count $CHECK_USER $log]
+   if {$count != 0} {
+      ts_log_severe "a job of user $CHECK_FIRST_FOREIGN_SYSTEM_USER made the shepherd send $count SIGCHLD\
+                     to process $pid of user $CHECK_USER on host $cs3490_host"
+   }
+}
+
+## @brief A job of the admin user must neither create a file nor signal a process of a foreign user
+proc cs3490_admin_job_foreign_process {} {
+   global CHECK_USER CHECK_FIRST_FOREIGN_SYSTEM_USER cs3490_host cs3490_dir
+
+   set created "$cs3490_dir/created"
+   set log "$cs3490_dir/f/foreign_probe.log"
+   set pid [cs3490_start_probe $CHECK_FIRST_FOREIGN_SYSTEM_USER $log]
+   if {$pid eq ""} {
+      return
+   }
+
+   if {![cs3490_run_job $CHECK_USER $created $pid]} {
+      return
+   }
+
+   set state [cs3490_file_state $created]
+   if {$state ne ""} {
+      ts_log_severe "a job of user $CHECK_USER made the shepherd create the file $created on host\
+                     $cs3490_host:\n$state"
+   }
+   set count [cs3490_signal_count $CHECK_FIRST_FOREIGN_SYSTEM_USER $log]
+   if {$count != 0} {
+      ts_log_severe "a job of user $CHECK_USER made the shepherd send $count SIGCHLD to process $pid\
+                     of user $CHECK_FIRST_FOREIGN_SYSTEM_USER on host $cs3490_host"
+   }
+}
