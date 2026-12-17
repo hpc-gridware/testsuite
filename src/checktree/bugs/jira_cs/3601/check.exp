@@ -1,0 +1,101 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3601: qsub -verify shows the job context given with -ac, -dc or -sc.
+#
+# Since 9.2 qsub keeps the context switches as instructions in JB_context_change, which the qmaster applies at
+# submission (CS-3058). The job view of qsub -verify read only JB_context and showed no context line.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3601"
+set check_category        "BUG QSUB VERIFIED"
+set check_description(0)  "qsub -verify shows the job context given with -ac, -dc or -sc"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3601_verify_context"
+lappend check_functions "cs3601_qalter_verify_no_context"
+
+## @brief qsub -verify shows the context the job will have
+#
+# For each combination of context switches qsub -verify has to exit with 0 and show the context the job gets
+# once the qmaster applied the switches; -verify submits nothing.
+#
+# @return nothing
+proc cs3601_verify_context {} {
+   # switches, the context line expected
+   set cases {}
+   lappend cases [list "-ac a=1,b=2"         {^context:\s+a=1,b=2$}]
+   lappend cases [list "-ac a=1,b=2 -dc a"   {^context:\s+b=2$}]
+   lappend cases [list "-sc x=1"             {^context:\s+x=1$}]
+   lappend cases [list "-ac a=1 -sc x=1,y=2" {^context:\s+x=1,y=2$}]
+
+   foreach case $cases {
+      lassign $case switches expected
+      set qsub_args "-verify $switches -h -b y /bin/true"
+      set output [string map {"\r" ""} [start_sge_bin "qsub" $qsub_args]]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "qsub $qsub_args exited with $prg_exit_state:\n$output"
+         continue
+      }
+      if {[regexp -all -line -- {^context:} $output] != 1 || ![regexp -line -- $expected $output]} {
+         ts_log_severe "qsub $qsub_args shows no single line \"$expected\":\n$output"
+      }
+   }
+}
+
+## @brief qalter -verify shows the context change, not a context
+#
+# A qalter request does not know the context of the job it changes, so its context switches are shown as a
+# context_change line (CS-3351) and never as the context the job would have.
+#
+# @return nothing
+proc cs3601_qalter_verify_no_context {} {
+   global ts_config
+
+   set job_id [submit_job "-h -ac ctx=v1 $ts_config(product_root)/examples/jobs/sleeper.sh 1000"]
+   if {$job_id <= 0} {
+      ts_log_severe "cannot submit the job for qalter -verify"
+      return
+   }
+   set qalter_args "-verify -ac a=1 $job_id"
+   set output [string map {"\r" ""} [start_sge_bin "qalter" $qalter_args]]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qalter $qalter_args exited with $prg_exit_state:\n$output"
+   } elseif {[regexp -line -- {^context:} $output] || ![regexp -line -- {^context_change:\s+add a=1$} $output]} {
+      ts_log_severe "qalter $qalter_args shows a context line or no context_change line:\n$output"
+   }
+   delete_job $job_id
+}
