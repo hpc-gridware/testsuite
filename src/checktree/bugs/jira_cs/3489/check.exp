@@ -1,0 +1,274 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3489: a line break in a job attribute must not inject entries into the config file of sge_shepherd.
+#
+# sge_execd writes the config file of sge_shepherd as one "name=value" line per entry, and sge_shepherd keeps
+# the last value of a name. A working directory, a job argument or a mail recipient with a line break added
+# entries of its own, e.g. "job_owner=root" and "min_uid=0", and the job ran as root. qsub and qalter now
+# reject a line break in such values, in the paths of -o and -S and in the name of an environment variable,
+# and sge_execd refuses to start a job with a config value that contains a line break.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3489"
+set check_category        "BUG SECURITY QSUB QALTER EXECD VERIFIED"
+set check_description(0)  "a line break in a job attribute does not reach the config file of the shepherd"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3489_setup
+set check_cleanup_function cs3489_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3489_qsub"
+lappend check_functions "cs3489_qalter"
+lappend check_functions "cs3489_execd"
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Write the submit script and create the output directory on the first execution host
+#
+# The script submits or alters a job with a value that contains a line break followed by the entries
+# "job_owner=root", "min_uid=0" and "min_gid=0". The values are built in bash, Tcl and the remote
+# execution never see a line break in an argument.
+#
+# @return 0 on success, 99 if the setup failed
+proc cs3489_setup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER cs3489_host cs3489_dir cs3489_script
+
+   set cs3489_host [lindex $ts_config(execd_nodes) 0]
+   # local /tmp: a job that runs as root can write its output there, also when the home is root-squashed
+   set cs3489_dir "/tmp/cs3489_[clock seconds]_[pid]"
+   start_remote_prog $cs3489_host $CHECK_USER "mkdir" "-p $cs3489_dir"
+   if {$prg_exit_state != 0} {
+      ts_log_config "cannot create $cs3489_dir on $cs3489_host"
+      return 99
+   }
+
+   set cs3489_script "$cs3489_dir/submit.sh"
+   set lines {
+      {#!/bin/bash}
+      {# $1 vector, $2 binary directory, $3 output file, $4 execution host, $5 job id (qalter)}
+      {inj=$'\n'"job_owner=root"$'\n'"min_uid=0"$'\n'"min_gid=0"}
+      {opts=(-terse -l h=$4 -o $3 -j y -b y)}
+      {case "$1" in}
+      {   cwd)          exec "$2/qsub" "${opts[@]}" -wd "/tmp$inj" /bin/sh -c id ;;}
+      {   args)         exec "$2/qsub" "${opts[@]}" /bin/sh -c id "x$inj" ;;}
+      {   mail)         exec "$2/qsub" "${opts[@]}" -M "nobody@localhost$inj" /bin/sh -c id ;;}
+      {   shell)        exec "$2/qsub" "${opts[@]}" -S "/bin/sh$inj" /bin/sh -c id ;;}
+      {   opath)        exec "$2/qsub" -terse -l h=$4 -j y -b y -o "$3$inj" /bin/sh -c id ;;}
+      {   envname)      exec "$2/qsub" "${opts[@]}" -v "X${inj}=1" /bin/sh -c id ;;}
+      {   env)          exec "$2/qsub" "${opts[@]}" -v "SGE_DEBUG_MEMORY_SWAP_MAX=1G$inj" /bin/sh -c id ;;}
+      {   qalter_cwd)   exec "$2/qalter" -wd "/tmp$inj" "$5" ;;}
+      {   qalter_mail)  exec "$2/qalter" -M "nobody@localhost$inj" "$5" ;;}
+      {   qalter_args)  exec "$2/qalter" "$5" -- "x$inj" ;;}
+      {   qalter_opath) exec "$2/qalter" -o "/tmp/x$inj" "$5" ;;}
+      {   qalter_shell) exec "$2/qalter" -S "/bin/sh$inj" "$5" ;;}
+      {   qalter_envname) exec "$2/qalter" -v "X${inj}=1" "$5" ;;}
+      {esac}
+      {exit 2}
+   }
+   set data(0) 0
+   foreach line $lines {
+      incr data(0)
+      set data($data(0)) $line
+   }
+   write_remote_file $cs3489_host $CHECK_USER $cs3489_script data "755"
+   if {$prg_exit_state != 0} {
+      ts_log_config "cannot write $cs3489_script on $cs3489_host"
+      return 99
+   }
+   return 0
+}
+
+## @brief Delete the jobs and the output directory
+#
+# The owner of the directory may remove it, also when a job of the unfixed product wrote a file as root.
+#
+# @return nothing
+proc cs3489_cleanup {} {
+   global CHECK_USER cs3489_host cs3489_dir
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs 60
+   if {[info exists cs3489_dir]} {
+      start_remote_prog $cs3489_host $CHECK_USER "rm" "-rf $cs3489_dir"
+   }
+   unset -nocomplain cs3489_host cs3489_dir cs3489_script
+}
+
+## @brief Run the submit script for one vector
+#
+# @param vector the vector of the script, e.g. cwd or qalter_mail
+# @param output_file the output file of a submitted job
+# @param job_id the job to alter, for the qalter vectors
+# @param output_var the variable of the caller that receives the output of the client
+# @return the exit state of the client
+proc cs3489_run {vector output_file job_id output_var} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER cs3489_host cs3489_script
+   upvar $output_var output
+
+   set bindir "$ts_config(product_root)/bin/[resolve_arch $cs3489_host]"
+   set output [start_remote_prog $cs3489_host $CHECK_USER $cs3489_script \
+                  "$vector $bindir $output_file $cs3489_host $job_id"]
+   set output [string trim $output]
+   ts_log_fine "$vector: exit state $prg_exit_state\n$output"
+   return $prg_exit_state
+}
+
+## @brief The text a client must print when it rejects a vector
+#
+# @param vector the vector of the submit script, e.g. cwd or qalter_mail
+# @return the part of the error message that names the rejected line break
+proc cs3489_expected {vector} {
+   switch -- [regsub {^qalter_} $vector ""] {
+      cwd     {return {the path given for "cwd" contains a line break}}
+      args    {return {contains a line break, which is not allowed in a job argument}}
+      mail    {return {contains a line break, which is not allowed in a mail address}}
+      shell   {return {the path given for "shell" contains a line break}}
+      opath   {return {the path given for "stdout path" contains a line break}}
+      envname {return {contains a line break or "=", which is not allowed in a variable name}}
+   }
+   return "unknown vector $vector"
+}
+
+## @brief Report a vector a client did not reject with the expected message
+#
+# @param vector the vector of the submit script
+# @param exit_state the exit state of the client
+# @param output the output of the client
+# @return 1 if the client rejected the vector with the expected message, 0 otherwise
+proc cs3489_rejected {vector exit_state output} {
+   set expected [cs3489_expected $vector]
+   if {$exit_state == 0} {
+      return 0
+   }
+   if {[string first $expected $output] < 0} {
+      ts_log_severe "$vector: the client failed (exit state $exit_state), but not with \"$expected\":\n$output"
+   }
+   return 1
+}
+
+# -------- test procedures ---------------------------------------------------
+
+## @brief Submit jobs with a line break in the cwd, a job argument, a mail recipient, the shell, the output
+# path and the name of an environment variable
+#
+# qsub must reject each of them with the message naming the line break. A job that was accepted nevertheless
+# is run, and the uid it ran as is reported, so a failure tells whether the injected job_owner took effect.
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3489_qsub {} {
+   global CHECK_USER cs3489_host cs3489_dir
+
+   foreach vector {cwd args mail shell opath envname} {
+      set output_file "$cs3489_dir/$vector.out"
+      set exit_state [cs3489_run $vector $output_file "" output]
+      if {[cs3489_rejected $vector $exit_state $output]} {
+         continue
+      }
+
+      # accepted: find out who the job ran as
+      set job_id [lindex $output end]
+      set ran_as " an unknown user, the job did not write its output"
+      if {[wait_for_remote_file $cs3489_host $CHECK_USER $output_file [ts_scale_timeout 60] 0] == 0} {
+         set ran_as ":\n[string trim [start_remote_prog $cs3489_host $CHECK_USER "cat" $output_file]]"
+      }
+      ts_log_severe "qsub accepted a job ($job_id) with a line break in the $vector, which ran as$ran_as"
+      delete_job $job_id 0 0 0
+   }
+}
+
+## @brief Alter a held job with a line break in the cwd, a mail recipient, the job arguments, the output
+# path, the shell and the name of an environment variable
+#
+# qalter must reject each of them with the message naming the line break.
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3489_qalter {} {
+   set job_id [submit_job "-h -b y /bin/true"]
+   if {$job_id <= 0} {
+      return
+   }
+
+   foreach vector {qalter_cwd qalter_mail qalter_args qalter_opath qalter_shell qalter_envname} {
+      set exit_state [cs3489_run $vector "none" $job_id output]
+      if {![cs3489_rejected $vector $exit_state $output]} {
+         ts_log_severe "$vector: qalter accepted a line break for job $job_id:\n$output"
+      }
+   }
+   delete_job $job_id
+}
+
+## @brief Submit a job whose config file of sge_shepherd would get a value with a line break
+#
+# qmaster accepts a line break in the value of an environment variable. The value of SGE_DEBUG_MEMORY_SWAP_MAX
+# is written into the config file of sge_shepherd as it is, sge_execd must refuse to start the job and put it
+# into the error state.
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3489_execd {} {
+   global CHECK_USER cs3489_host cs3489_dir
+
+   set output_file "$cs3489_dir/env.out"
+   if {[cs3489_run "env" $output_file "" output] != 0} {
+      ts_log_severe "qsub rejected the job with a line break in an environment variable:\n$output"
+      return
+   }
+   set job_id [lindex $output end]
+
+   set expected "contains a line break, the job is not started"
+   set reason ""
+   set end_time [expr {[clock seconds] + [ts_scale_timeout 60]}]
+   while {[clock seconds] < $end_time} {
+      set qstat_output [start_sge_bin "qstat" "-j $job_id"]
+      if {[string first $expected $qstat_output] >= 0} {
+         set reason $qstat_output
+         break
+      }
+      after 1000
+   }
+   if {$reason == ""} {
+      set ran_as ""
+      if {[wait_for_remote_file $cs3489_host $CHECK_USER $output_file [ts_scale_timeout 1] 0] == 0} {
+         set ran_as [string trim [start_remote_prog $cs3489_host $CHECK_USER "cat" $output_file]]
+      }
+      ts_log_severe "job $job_id with a line break in its config value did not fail with \"$expected\"\
+                     (output of the job: $ran_as)"
+   }
+   delete_job $job_id 0 0 0
+}
