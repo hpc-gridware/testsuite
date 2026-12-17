@@ -1583,7 +1583,9 @@ proc qalter_v {} {
 # 9.1.9 and 9.2.0). 9.1 runs the -h cases only, as its job view names the other
 # sections differently. An option qalter does not support has to be reported as
 # with qalter without -verify, with the same non-zero exit status (CS-3349). A
-# new working directory is shown in one cwd line (CS-3350).
+# new working directory is shown in one cwd line (CS-3350). The context changes
+# (-ac, -dc, -sc) and the hold change (-h) of the request are shown in a
+# context_change line and, for each job id, a hold_change line (CS-3351).
 #
 # @return none
 proc qalter_verify {} {
@@ -1606,7 +1608,7 @@ proc qalter_verify {} {
 
    set sleeper "$ts_config(product_root)/examples/jobs/sleeper.sh 1000"
    set jobs(seq)   [submit_job "-h $sleeper"]
-   set jobs(array) [submit_job "-h -t 1-3 $sleeper"]
+   set jobs(array) [submit_job "-h -t 1-6 $sleeper"]
    # mytestpe is set up by install_core_system
    set jobs(pe)    [submit_job "-h -pe mytestpe 2 $sleeper"]
    set jobs(held)  [submit_job "-h $sleeper"]
@@ -1639,7 +1641,21 @@ proc qalter_verify {} {
       lappend cases [list pe    "-pe mytestpe 2-4"       "" {{^parallel_environment:\s+mytestpe range: 2-4$}}]
       lappend cases [list reqs  "-l h_rt=200 -q all.q"   "" \
                      {{^hard_resource_list:\s+h_rt=200$} {^hard_queue_list:\s+all\.q$}}]
-      lappend cases [list reqs  "-ac ctx=v2 -v QALTER_VERIFY=2" "" {{^env_list:\s+QALTER_VERIFY=2$}}]
+      lappend cases [list reqs  "-ac ctx=v2 -v QALTER_VERIFY=2" "" \
+                     {{^env_list:\s+QALTER_VERIFY=2$} {^context_change:\s+add ctx=v2$}}]
+      # the context and hold changes of the request are shown as changes (CS-3351)
+      lappend cases [list reqs  "-ac a=1,b=2"            "" {{^context_change:\s+add a=1,b=2$}}]
+      lappend cases [list reqs  "-dc ctx"                "" {{^context_change:\s+delete ctx$}}]
+      lappend cases [list reqs  "-sc x=1"                "" {{^context_change:\s+set x=1$}}]
+      lappend cases [list reqs  "-ac a=1 -dc ctx"        "" {{^context_change:\s+add a=1; delete ctx$}}]
+      # the hold change names the job and the tasks given with its id
+      lappend cases [list seq   "-h u"                   "" [list "^hold_change:\\s+add user hold on job $seq\$"]]
+      lappend cases [list held  "-h n"                   "" \
+                     [list "^hold_change:\\s+remove user,operator,system hold on job $jobs(held)\$"]]
+      lappend cases [list array "-h u"                   ".1-5:2" \
+                     [list "^hold_change:\\s+add user hold on job $jobs(array) tasks 1-5:2\$"]]
+      lappend cases [list array "-h U"                   ".4" \
+                     [list "^hold_change:\\s+remove user hold on job $jobs(array) tasks 4\$"]]
       lappend cases [list reqs  "-hold_jid $seq -A qalter_acc" "" \
                      [list {^account:\s+qalter_acc$} "^jid_request_list \\(req\\):\\s+$seq\$"]]
    }
@@ -1652,9 +1668,40 @@ proc qalter_verify {} {
          ts_log_severe "qalter $qalter_args ($name job) exited with $prg_exit_state:\n$output"
          continue
       }
+      # each section once; the context and hold change lines were added for CS-3351
       foreach section $sections {
-         if {![regexp -line -- $section $output]} {
-            ts_log_severe "qalter $qalter_args ($name job) shows no line \"$section\":\n$output"
+         if {[regexp -all -line -- $section $output] != 1} {
+            ts_log_severe "qalter $qalter_args ($name job) shows not exactly one line \"$section\":\n$output"
+         }
+      }
+   }
+
+   if {$is_92} {
+      # without context switches and -h, no change line is shown (CS-3351)
+      set qalter_args "-verify -N qalter_verify_name $seq"
+      set output [string map {"\r" ""} [start_sge_bin "qalter" $qalter_args]]
+      if {$prg_exit_state != 0 || [regexp -line -- {^(context|hold)_change:} $output]} {
+         ts_log_severe "qalter $qalter_args exited with $prg_exit_state or shows a change line:\n$output"
+      }
+
+      # several job ids, also of one job with several task ranges: one hold change line for each, naming its job
+      # and tasks (CS-3351)
+      set array $jobs(array)
+      set qalter_args "-verify -h u $array.1-2,$array.5 $seq"
+      set output [string map {"\r" ""} [start_sge_bin "qalter" $qalter_args]]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "qalter $qalter_args exited with $prg_exit_state:\n$output"
+      } else {
+         set expected_lines [list "^hold_change:\\s+add user hold on job $array tasks 1,2\$" \
+                                  "^hold_change:\\s+add user hold on job $array tasks 5\$" \
+                                  "^hold_change:\\s+add user hold on job $seq\$"]
+         foreach line $expected_lines {
+            if {[regexp -all -line -- $line $output] != 1} {
+               ts_log_severe "qalter $qalter_args shows not exactly one line \"$line\":\n$output"
+            }
+         }
+         if {[regexp -all -line -- {^hold_change:} $output] != 3} {
+            ts_log_severe "qalter $qalter_args shows not 3 hold_change lines:\n$output"
          }
       }
    }
