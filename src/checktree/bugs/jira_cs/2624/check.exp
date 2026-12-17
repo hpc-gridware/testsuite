@@ -160,8 +160,11 @@ proc issue_2624_cleanup {} {
    }
 
    # now that something is dispatching again, the jobs this check left can go
+   # A probe job of the cleanup can be sent to an execd whose connection broke when the qmaster
+   # was resumed. The delivery is lost, and the deleted job goes away only when the qmaster
+   # repeats the termination request after the execd has registered again, 60 seconds later.
    delete_all_jobs
-   wait_for_end_of_all_jobs
+   wait_for_end_of_all_jobs 180
 
    unset -nocomplain issue_2624_master issue_2624_pid issue_2624_suspend_seconds
    unset -nocomplain issue_2624_signal_user issue_2624_act_qmaster
