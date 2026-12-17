@@ -261,7 +261,9 @@ proc shadowd_migrate_test {} {
          ts_log_fine "starting qsub -sync on host \"$qsub_sync_host\" ..."
          set arch [resolve_arch $qsub_sync_host]
          set qsub_sync_binary "$ts_config(product_root)/bin/$arch/qsub"
-         set qsub_sync_binary_params "-sync yes $ts_config(product_root)/examples/jobs/sleeper.sh 1200"
+         # the job runs, its output must not end up in the home directory
+         set qsub_sync_binary_params "-sync yes -o /dev/null -j y"
+         append qsub_sync_binary_params " $ts_config(product_root)/examples/jobs/sleeper.sh 1200"
          set qsub_sync_id [open_remote_spawn_process $qsub_sync_host $CHECK_USER $qsub_sync_binary $qsub_sync_binary_params]
          set qsub_sync_spawn_id [lindex $qsub_sync_id 1]
          set JOB_SUBMITTED [translate_macro MSG_JOB_SUBMITJOB_US "*" "*"]
@@ -547,7 +549,9 @@ proc shadowd_migrate_test {} {
          ts_log_fine "starting qsub -sync on host \"$qsub_sync_host\" ..."
          set arch [resolve_arch $qsub_sync_host]
          set qsub_sync_binary "$ts_config(product_root)/bin/$arch/qsub"
-         set qsub_sync_binary_params "-sync yes $ts_config(product_root)/examples/jobs/sleeper.sh 120"
+         # the job runs, its output must not end up in the home directory
+         set qsub_sync_binary_params "-sync yes -o /dev/null -j y"
+         append qsub_sync_binary_params " $ts_config(product_root)/examples/jobs/sleeper.sh 120"
          set qsub_sync_id [open_remote_spawn_process $qsub_sync_host $CHECK_USER $qsub_sync_binary $qsub_sync_binary_params]
          set qsub_sync_spawn_id [lindex $qsub_sync_id 1]
          set JOB_SUBMITTED [translate_macro MSG_JOB_SUBMITJOB_US "*" "*"]

@@ -299,10 +299,13 @@ proc qsub_sync_failover {} {
    set error_text ""
    set error 0
    set timeout 120
+   # the jobs run, their output must not end up in the home directory
+   set sync_args "-sync y -o /dev/null -j y $ts_config(product_root)/examples/jobs/sleeper.sh"
+   set qsub_bin "$ts_config(product_root)/bin/$arch/qsub"
 
    # qconf -km before qsub -sync y
    shutdown_qmaster $ts_config(master_host) $spool_dir
-   set output [start_sge_bin "qsub" "-sync y $ts_config(product_root)/examples/jobs/sleeper.sh 10" $host $CHECK_USER]
+   set output [start_sge_bin "qsub" "$sync_args 10" $host $CHECK_USER]
    set text [translate_macro MSG_GDI_UNABLE_TO_CONNECT_SUS "qmaster" "*" "*"]
    set text2 [translate_macro MSG_GDI_CANT_SEND_MSG_TO_PORT_ON_HOST_SUSS "qmaster" "*" "*" "*"]
    if {[string match "*$text*" $output] == 0 && [string match "*$text2*" $output] == 0} {
@@ -312,7 +315,7 @@ proc qsub_sync_failover {} {
    startup_qmaster 1
 
    # qconf -km after qsub -sync y
-   set id [open_remote_spawn_process $host $CHECK_USER "$ts_config(product_root)/bin/$arch/qsub" "-sync y $ts_config(product_root)/examples/jobs/sleeper.sh 30"]
+   set id [open_remote_spawn_process $host $CHECK_USER $qsub_bin "$sync_args 30"]
    set sp_id [lindex $id 1]
 
    expect {
@@ -389,7 +392,7 @@ proc qsub_sync_failover {} {
 
 
    # qconf -kec after qsub -sync y
-   set id [open_remote_spawn_process $host $CHECK_USER "$ts_config(product_root)/bin/$arch/qsub" "-sync y $ts_config(product_root)/examples/jobs/sleeper.sh 120"]
+   set id [open_remote_spawn_process $host $CHECK_USER $qsub_bin "$sync_args 120"]
    set sp_id [lindex $id 1]
    set timeout 120
    expect {
@@ -455,7 +458,7 @@ proc qsub_sync_failover {} {
    start_remote_prog "$ts_config(master_host)" "root" "kill" "-9 $qmaster_pid"
    set text [translate_macro MSG_GDI_UNABLE_TO_CONNECT_SUS "qmaster" "*" "*"]
    set text2 [translate_macro MSG_GDI_CANT_SEND_MSG_TO_PORT_ON_HOST_SUSS "qmaster" "*" "*" "*"]
-   set output [start_remote_prog $host $CHECK_USER "$ts_config(product_root)/bin/$arch/qsub" "-sync y $ts_config(product_root)/examples/jobs/sleeper.sh 10"]
+   set output [start_remote_prog $host $CHECK_USER $qsub_bin "$sync_args 10"]
 
    if {[string match "*$text*" $output] == 0 && [string match "*$text2*" $output] == 0} {
       append error_text "\"Qmaster down before qsub -sync y\" FAILED due to an unexpected output\n"
@@ -479,7 +482,7 @@ proc qsub_sync_failover {} {
 
    wait_for_end_of_all_jobs 660  ;# qsub -sync jobs have delayed job reporting
 
-   set id [open_remote_spawn_process $host $CHECK_USER "$ts_config(product_root)/bin/$arch/qsub" "-sync y $ts_config(product_root)/examples/jobs/sleeper.sh 120"]
+   set id [open_remote_spawn_process $host $CHECK_USER $qsub_bin "$sync_args 120"]
    set sp_id [lindex $id 1]
 
    expect {
