@@ -36,7 +36,7 @@ global check_root_access_needs
 global check_version_range
 
 set check_root_access_needs "no"
-set check_version_range "9.2.0"
+set check_version_range {"9.0.15 9.1.9" ""}
 
 # define test's name and run level descriptions
 set check_name            "cs3489"
@@ -238,11 +238,16 @@ proc cs3489_qalter {} {
 #
 # qmaster accepts a line break in the value of an environment variable. The value of SGE_DEBUG_MEMORY_SWAP_MAX
 # is written into the config file of sge_shepherd as it is, sge_execd must refuse to start the job and put it
-# into the error state.
+# into the error state. sge_execd of 9.0 does not know SGE_DEBUG_MEMORY_SWAP_MAX, the case is skipped there.
 #
 # @return nothing; failures are reported through ts_log_severe
 proc cs3489_execd {} {
    global CHECK_USER cs3489_host cs3489_dir
+
+   if {![is_version_in_range "9.1.0"]} {
+      ts_log_fine "skipped: sge_execd of [get_version_info] does not know SGE_DEBUG_MEMORY_SWAP_MAX"
+      return
+   }
 
    set output_file "$cs3489_dir/env.out"
    if {[cs3489_run "env" $output_file "" output] != 0} {
