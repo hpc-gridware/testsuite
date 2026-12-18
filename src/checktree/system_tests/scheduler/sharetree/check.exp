@@ -211,31 +211,43 @@ proc wait_for_job_tickes {job_id} {
    return 1
 }
 
+## @brief Read the tickets of every job of the test from qstat -ext.
+#
+# A job that a qstat -ext call does not list is asked for again, up to 10 times one second apart, before the
+# test gives up with a SEVERE error; a single answer that missed a pending job once ended the test with a Tcl
+# error instead of a verdict.
+#
+# @param job_list_prj1 ids of the jobs of project1
+# @param job_list_prj2 ids of the jobs of project2
+# @param job_list_prj3 ids of the jobs of project3
+# @param array_name    name of the caller's array that receives job id -> tickets
+# @return 1 if the tickets of all jobs were read, 0 otherwise (a SEVERE error has been logged)
 proc get_job_tickets {job_list_prj1 job_list_prj2 job_list_prj3 array_name} {
    upvar $array_name my_tickets
 
-   set job_list ""
-   foreach elem $job_list_prj1 {
-      lappend job_list $elem
-   }
-   foreach elem $job_list_prj2 {
-      lappend job_list $elem
-   }
-   foreach elem $job_list_prj3 {
-      lappend job_list $elem
-   }
-
+   set job_list [concat $job_list_prj1 $job_list_prj2 $job_list_prj3]
    set nr_of_jobs [llength $job_list]
 
-   set job_info_var ""
    foreach elem $job_list {
-      unset job_info_var
-      get_extended_job_info $elem job_info_var
+      set found 0
+      for {set try 1} {$try <= 10} {incr try} {
+         if {[get_extended_job_info $elem job_info_var] && [info exists job_info_var(tckts)]} {
+            set found 1
+            break
+         }
+         ts_log_fine "job $elem not listed by qstat -ext (try $try), asking again"
+         after 1000
+      }
+      if {!$found} {
+         ts_log_severe "job $elem is not listed by qstat -ext, its tickets cannot be read:\n[start_sge_bin qstat "-ext"]"
+         return 0
+      }
       set my_tickets($elem) $job_info_var(tckts)
       ts_log_progress FINE "\rjob to do: $nr_of_jobs ...\r"
       incr nr_of_jobs -1
    }
    ts_log_fine "                        "
+   return 1
 }
 
 proc get_ticket_sum {job_list ticket_array_name} {
@@ -435,10 +447,13 @@ proc share_tree_test {} {
 
    trigger_scheduling
 
-   wait_for_job_tickes $last_job
+   if {![wait_for_job_tickes $last_job]} {
+      return
+   }
 
-
-   get_job_tickets $prj1_id_list $prj2_id_list $prj3_id_list tickets
+   if {![get_job_tickets $prj1_id_list $prj2_id_list $prj3_id_list tickets]} {
+      return
+   }
 
    set sorted_tickets [get_normalized_ticket_order  $prj1_id_list $prj2_id_list $prj3_id_list 2 tickets answer ]
 
@@ -512,12 +527,23 @@ proc share_tree_test {} {
    incr my_timeout 2500
    set nr_of_jobs 0
    set show_full_job_list 0
+   # qstat may fail for a while around the qmaster restart below; if it keeps failing, qmaster is gone and
+   # waiting for the full timeout only blocks the cluster
+   set qstat_failing_since 0
+   set qstat_fail_limit [ts_scale_timeout 120]
    while {$done == 0 && [timestamp] < $my_timeout} {
       incr poll
       if {![share_tree_poll_jobs $all_jobs $poll start_poll job_in_qstat]} {
+         if {$qstat_failing_since == 0} {
+            set qstat_failing_since [timestamp]
+         } elseif {[timestamp] - $qstat_failing_since > $qstat_fail_limit} {
+            ts_log_severe "qstat has been failing for more than $qstat_fail_limit s, giving up"
+            return
+         }
          after 2000
          continue
       }
+      set qstat_failing_since 0
       set done 1
       foreach job $prj2_id_list {
          if {[info exists job_in_qstat($job)]} {

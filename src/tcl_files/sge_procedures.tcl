@@ -6529,72 +6529,17 @@ proc get_standard_job_info {jobid {add_empty 0} {get_all 0}} {
    return $back
 }
 
-#                                                             max. column:     |
-#****** sge_procedures/get_extended_job_info() ******
+## @brief Run qstat -ext and parse its output into an array.
 #
-#  NAME
-#     get_extended_job_info -- get extended job information (qstat ..)
+# The array gets the columns of qstat -ext under these names: id, prior, ntckts, name, user, project,
+# department, state, cpu, mem, io, tckts, ovrts, otckt, ftckt, stckt, share, queue, master, jatask.
 #
-#  SYNOPSIS
-#     get_extended_job_info { jobid {variable job_info} }
-#
-#  FUNCTION
-#     This procedure is calling the qstat (qstat -ext if sgeee) and returns
-#     the output of the qstat in array form.
-#
-#  INPUTS
-#     jobid               - job identifaction number, if "" all jobs are reported
-#     {variable job_info} - name of variable array to store the output
-#     {do_replace_NA}     - 1 : if not set, don't replace NA settings
-#
-#  RESULT
-#     0, if job was not found
-#     1, if job was found
-#
-#     fills array $variable with info found in qstat output with the following symbolic names:
-#     id
-#     prior
-#     name
-#     user
-#     state
-#     time (submit or starttime) [UNIX-timestamp]
-#     queue
-#     master
-#     jatask
-#
-#     additional entries in case of SGEEE system:
-#     project
-#     department
-#     deadline [UNIX-timestamp]
-#     cpu [s]
-#     mem [GBs]
-#     io [?]
-#     tckts
-#     ovrts
-#     otckt
-#     dtckt
-#     ftckt
-#     stckt
-#     share
-#
-#  EXAMPLE
-#  proc testproc ... {
-#     ...
-#     if {[get_extended_job_info $job_id] } {
-#        if {$job_info(cpu) < 10} {
-#           ts_log_severe "online usage probably does not work on $host"
-#        }
-#     } else {
-#        ts_log_severe "get_extended_jobinfo failed for job $job_id on host $host"
-#     }
-#     ...
-#  }
-#
-#  SEE ALSO
-#     sge_procedures/get_job_info()
-#     sge_procedures/get_standard_job_info()
-#     sge_procedures/get_extended_job_info()
-#*******************************
+# @param jobid         id of the job to report; "" reports all jobs
+# @param variable      name of the caller's array that receives the parsed output
+# @param do_replace_NA 1 replaces NA in the usage columns by 0, 0 keeps NA
+# @param do_group      1 adds -g t (one line per task)
+# @return 1 if qstat succeeded and the job was found (or jobid is ""), 0 otherwise; a failing qstat is
+#         reported as SEVERE
 proc get_extended_job_info {jobid {variable job_info} {do_replace_NA 1} {do_group 0}} {
    get_current_cluster_config_array ts_config
    upvar $variable jobinfo
@@ -6623,7 +6568,7 @@ proc get_extended_job_info {jobid {variable job_info} {do_replace_NA 1} {do_grou
       }
       return 1
    } else {
-      ts_log_severe "qstat $all_qstat_options failed:\n$result"
+      ts_log_severe "qstat $qstat_options -ext $group_options failed:\n$result"
    }
 
    return 0
