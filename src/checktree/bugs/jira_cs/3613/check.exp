@@ -1,0 +1,177 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3613: the scheduler replaces a "default" share tree node a job's user resolves to with a temporary
+# copy named after the user. Before the fix the copy inherited the child nodes of "default". The job
+# reference count of a node with children is recomputed as the sum of its children, so the copy's count
+# dropped to 0 although the user's jobs referenced it, and the user got no share tree tickets.
+#
+# The check submits a pending job of a user without a share tree node of its own, once with "default" as
+# a leaf and once with "default" having a child node, and expects share tree tickets in both cases.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_version_range
+
+set check_version_range {"9.1.10" ""}
+
+set check_name           "issue_3613"
+set check_category       "BUG SHARETREE SCHEDULER VERIFIED"
+set check_description(0) "a user mapped to a default share tree node with child nodes gets share tree tickets (CS-3613)"
+
+set check_needs          "init_core_system"
+
+set check_setup_function issue_3613_setup
+set check_cleanup_function issue_3613_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3613_default_leaf"
+lappend check_functions "issue_3613_default_with_child"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief create the user of the child node, disable all.q and enable the share tree policy
+#
+# The queues are disabled so that the jobs stay pending: a pending job gets its share tree tickets
+# through the job reference count of its node, which is what the defect broke.
+#
+# @return 0 on success, 99 if the cluster runs without share tree support
+proc issue_3613_setup {} {
+   global ts_config CHECK_PRODUCT_TYPE
+
+   if {$CHECK_PRODUCT_TYPE != "sgeee"} {
+      ts_log_config "test requires sgeee mode"
+      return 99
+   }
+
+   add_user "cs3613usr"
+
+   foreach host $ts_config(execd_nodes) {
+      disable_queue [get_queue_instance "all.q" $host]
+   }
+
+   get_schedd_config sched_conf
+   set sched_conf(policy_hierarchy)     "OFS"
+   set sched_conf(weight_tickets_share) "10000"
+   set sched_conf(schedule_interval)    "0:0:2"
+   set_schedd_config sched_conf
+
+   return 0
+}
+
+## @brief delete the jobs, the share tree and the user, enable all.q and restore the scheduler config
+proc issue_3613_cleanup {} {
+   global ts_config
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs 60
+   del_sharetree "" "" 0
+   del_user "cs3613usr" "" "" 0
+
+   foreach host $ts_config(execd_nodes) {
+      enable_queue [get_queue_instance "all.q" $host]
+   }
+
+   reset_schedd_config
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief replace the share tree by "default" below the root, optionally with a child node
+#
+# @param with_child 1 to give "default" the user leaf "cs3613usr" as child, 0 for "default" as leaf
+# @return 0 on success, -1 if the share tree could not be created (an error is raised then)
+proc issue_3613_set_sharetree {with_child} {
+   del_sharetree "" "" 0
+   stree_buffer_init stree
+   stree_buffer_add_node stree "/default" 100
+   if {$with_child} {
+      stree_buffer_add_node stree "/default/cs3613usr" 100
+   }
+   if {[stree_buffer_commit stree] != 0} {
+      ts_log_severe "the share tree with default [expr {$with_child ? "having a child node" : "as leaf"}]\
+                     was not accepted"
+      return -1
+   }
+   return 0
+}
+
+## @brief submit a pending job and wait for its share tree tickets
+#
+# The job is submitted by CHECK_USER, who has no share tree node of its own and therefore resolves to
+# "default". Waits until the scheduler has given the job share tree tickets or the timeout expired.
+#
+# @param case_name the scenario, for the messages
+# @return 0 if the job got share tree tickets, -1 otherwise (an error is raised then)
+proc issue_3613_expect_share_tree_tickets {case_name} {
+   set job_id [submit_job "-o /dev/null -j y -b y /bin/sleep 1000"]
+   if {$job_id <= 0} {
+      return -1
+   }
+
+   set stckt 0
+   set end [expr {[timestamp] + [ts_scale_timeout 60]}]
+   while {[timestamp] < $end} {
+      trigger_scheduling
+      if {[get_extended_job_info $job_id job_info] && [info exists job_info(stckt)] &&
+          [string is integer -strict $job_info(stckt)]} {
+         set stckt $job_info(stckt)
+         if {$stckt > 0} {
+            break
+         }
+      }
+      after 2000
+   }
+
+   delete_job $job_id 1
+   if {$stckt <= 0} {
+      ts_log_severe "pending job $job_id of a user mapped to default ($case_name) got no share tree\
+                     tickets (stckt $stckt), CS-3613"
+      return -1
+   }
+   ts_log_fine "pending job $job_id ($case_name) got $stckt share tree tickets"
+   return 0
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief a user mapped to "default" as leaf gets share tree tickets (reference case)
+proc issue_3613_default_leaf {} {
+   if {[issue_3613_set_sharetree 0] == 0} {
+      issue_3613_expect_share_tree_tickets "default as leaf"
+   }
+}
+
+## @brief a user mapped to "default" having a child node gets share tree tickets
+proc issue_3613_default_with_child {} {
+   if {[issue_3613_set_sharetree 1] == 0} {
+      issue_3613_expect_share_tree_tickets "default having a child node"
+   }
+}
