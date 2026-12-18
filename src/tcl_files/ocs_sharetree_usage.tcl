@@ -501,9 +501,11 @@ proc sharetree_usage_verify {expected_var {tolerance 0.05} {timeout 300} {raise_
 
 ## @brief The number of users and projects that still have usage
 #
-# Asked after the objects of a test are gone: qconf -clearusage spools every
-# user and project again, which takes minutes with ten thousands of them, and
-# is needed only if an object that stays has usage.
+# Asked after the objects of a test are gone: up to 9.1 qconf -clearusage
+# spools every user and project again under the write lock, which takes
+# minutes with ten thousands of them; since 9.2 (CS-3502) it clears the usage
+# in memory and the share tree spool handler writes the objects later. Either
+# way it is needed only if an object that stays has usage.
 #
 # @param limit with more remaining objects than this, they are not looked at one by one
 #
@@ -575,8 +577,9 @@ proc sharetree_usage_cleanup {users projects} {
    set sharetree_usage_cleanup_times(clearusage_run) 0
    if {[sharetree_usage_left] != 0} {
       set sharetree_usage_cleanup_times(clearusage_run) 1
-      # -clearusage spools every user and project again: 10 000 of them took 42 s
-      # on an idle 9.1 Debug qmaster with the spool on NFS
+      # up to 9.1 -clearusage spools every user and project again under the write
+      # lock: 10 000 of them took 38 s with the spool on NFS (measured for CS-3502);
+      # since 9.2 it only clears the usage in memory and returns at once
       set output [start_sge_bin "qconf" "-clearusage" "" $CHECK_USER prg_exit_state 300]
       if {$prg_exit_state != 0} {
          ts_log_severe "qconf -clearusage failed:\n$output"
