@@ -18,6 +18,27 @@
 ###########################################################################
 #___INFO__MARK_END_NEW__
 
+# The qmaster_params AUTO_REMOVE_HOSTS_AFTER removes a host which added itself to the cluster when
+# the master daemon has not heard from it for that time. Each scenario is a level of its own, so
+# that a parallel run spreads them over several clusters; level 0 keeps the scenario it always had,
+# new scenarios are appended at the end.
+#
+# Almost all of the time is spent waiting for the master daemon:
+# - a silent host is declared unknown after max(3 * load_report_time, max_unheard), checked every
+#   15 seconds; the levels lower max_unheard to shorten this,
+# - the automatic removal runs once a minute: the first run after the host became unknown starts
+#   the count, a later run removes the host once AUTO_REMOVE_HOSTS_AFTER has passed.
+# The scenarios in which a host must stay do not wait for a fixed timeout: a host with jobs is
+# reported by the master daemon on every run of the removal, and the level waits for two such
+# reports. Where nothing is reported (a host added by hand, the removal switched off), the level
+# waits until the removal has run at least twice after the time at which the host would have been
+# removed.
+#
+# Every level uses the same non-cluster host. Levels of different clusters running at the same
+# time do not disturb each other there: each execution daemon runs from its own product root on
+# its own port, and shutdown_system_daemon only kills the daemons of the product root of the
+# cluster under test.
+
 # define global variable in this namespace
 global check_name
 global check_category
@@ -34,36 +55,47 @@ set check_version_range "9.1.7"
 set check_name            "auto_remove_hosts"
 set check_category        "HOST QMASTER VERIFIED"
 set check_description(0)  "a host which added itself to the cluster is removed again when it has\
-                           not been heard from for the qmaster_params AUTO_REMOVE_HOSTS_AFTER"
+                           not been heard from for the qmaster_params AUTO_REMOVE_HOSTS_AFTER,\
+                           and a value which is not a time is rejected"
+set check_description(1)  "a host which an administrator added is never removed automatically"
+set check_description(2)  "a host which added itself is kept while it still has a job running"
+set check_description(3)  "a host which reports again before AUTO_REMOVE_HOSTS_AFTER is up stays"
+set check_description(4)  "a host which added itself is still removed after a restart of the\
+                           master daemon"
+set check_description(5)  "qconf -de drops a host from the host name cache of the master daemon"
+set check_description(6)  "AUTO_REMOVE_HOSTS_AFTER=0 removes no host"
+set check_description(7)  "an unset AUTO_REMOVE_HOSTS_AFTER removes no host"
 
 set check_needs           "init_core_system"
 
 set check_setup_function auto_remove_hosts_setup
 set check_cleanup_function auto_remove_hosts_cleanup
+set check_setup_level_function auto_remove_hosts_setup_level
+set check_cleanup_level_function auto_remove_hosts_cleanup_level
 
 set check_functions {}
-lappend check_functions "auto_remove_hosts_removes_silent_host"
-lappend check_functions "auto_remove_hosts_keeps_manual_host"
-lappend check_functions "auto_remove_hosts_keeps_busy_host"
-lappend check_functions "auto_remove_hosts_keeps_returning_host"
-lappend check_functions "auto_remove_hosts_survives_qmaster_restart"
-lappend check_functions "auto_remove_hosts_forgets_deleted_host"
-lappend check_functions "auto_remove_hosts_switched_off"
-lappend check_functions "auto_remove_hosts_invalid_time"
+lappend check_functions "auto_remove_hosts_run_level"
 
 # -------- local test procedures: initialization------------------------------
 
+## @brief find the non-cluster host and set the parameters every level shares
+#
+# @return 99 if no non-cluster host is configured, nothing otherwise
 proc auto_remove_hosts_setup {} {
    get_current_cluster_config_array ts_config
-   global auto_remove_hosts_host auto_remove_hosts_config_backup
-   global auto_remove_hosts_hgroup auto_remove_hosts_queue auto_remove_hosts_after
+   global auto_remove_hosts_host auto_remove_hosts_hgroup auto_remove_hosts_queue
+   global auto_remove_hosts_after auto_remove_hosts_max_unheard auto_remove_hosts_interval
 
    set auto_remove_hosts_hgroup "@autoremove"
    set auto_remove_hosts_queue "autoremove.q"
 
-   # the configured time starts when the master daemon declares the host unknown, which takes
-   # max_unheard, and the hosts are checked once a minute on top of that
+   # the configured time starts when the master daemon declares the host unknown, and the hosts
+   # are checked once a minute on top of that
    set auto_remove_hosts_after 60
+   set auto_remove_hosts_interval 60
+
+   # the levels lower max_unheard, so that a silent host is declared unknown sooner
+   set auto_remove_hosts_max_unheard 30
 
    # the test needs a host which is not part of the cluster: only a host which adds itself is a
    # candidate for the automatic removal
@@ -73,46 +105,142 @@ proc auto_remove_hosts_setup {} {
       return 99
    }
    set auto_remove_hosts_host [resolve_host $auto_remove_hosts_host 0]
+}
 
-   # a host group with a cluster queue on it, so that the removal of the queue instances and the
-   # survival of the host group can be checked
+## @brief forget the parameters every level shares
+#
+# @return nothing
+proc auto_remove_hosts_cleanup {} {
+   global auto_remove_hosts_host auto_remove_hosts_hgroup auto_remove_hosts_queue
+   global auto_remove_hosts_after auto_remove_hosts_max_unheard auto_remove_hosts_interval
+
+   unset -nocomplain auto_remove_hosts_host auto_remove_hosts_hgroup auto_remove_hosts_queue
+   unset -nocomplain auto_remove_hosts_after auto_remove_hosts_max_unheard
+   unset -nocomplain auto_remove_hosts_interval
+}
+
+## @brief create the objects of a level and lower max_unheard
+#
+# A host group with a cluster queue on it, so that the removal of the queue instances and the
+# survival of the host group can be checked. The global configuration is saved first and restored
+# by auto_remove_hosts_cleanup_level.
+#
+# A level which the version under test does not support is reported here, before anything is
+# changed: ts_log_config from the run function would mark every following level unsupported too.
+#
+# @return 99 if the level is not supported or the objects cannot be created, nothing otherwise
+proc auto_remove_hosts_setup_level {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_ACT_LEVEL
+   global auto_remove_hosts_config_backup auto_remove_hosts_unheard
+   global auto_remove_hosts_hgroup auto_remove_hosts_queue auto_remove_hosts_max_unheard
+
+   if {$CHECK_ACT_LEVEL == 4 && $ts_config(spooling_method) == "classic" &&
+       ![is_version_in_range "9.2.0"]} {
+      ts_log_config "before 9.2 classic spooling does not keep the marker of an automatically\
+                     added host across a restart of the master daemon"
+      return 99
+   }
+   if {$CHECK_ACT_LEVEL == 5 && ![is_version_in_range "9.1.9"]} {
+      ts_log_config "the master daemon drops a deleted host from its host name cache from 9.1.9 on"
+      return 99
+   }
+
+   # we modify qmaster_params and max_unheard
+   get_config auto_remove_hosts_config_backup
+
+   unset -nocomplain new_config
+   set new_config(max_unheard) [format "00:00:%02d" $auto_remove_hosts_max_unheard]
+   if {[set_config new_config] < 0} {
+      auto_remove_hosts_cleanup_level
+      return 99
+   }
+
+   # the master daemon declares a host unknown after max_unheard, but not before three load
+   # report intervals have passed
+   get_config current_config
+   set load_report_time [config_time_to_seconds $current_config(load_report_time)]
+   set max_unheard [config_time_to_seconds $current_config(max_unheard)]
+   set auto_remove_hosts_unheard [expr {max(3 * $load_report_time, $max_unheard)}]
+   ts_log_fine "a silent host is declared unknown after $auto_remove_hosts_unheard seconds\
+                (load_report_time $load_report_time, max_unheard $max_unheard)"
+
    unset -nocomplain hgroup_conf
    if {[add_hostgroup $auto_remove_hosts_hgroup hgroup_conf] < 0} {
+      auto_remove_hosts_cleanup_level
       return 99
    }
    unset -nocomplain queue_conf
    if {[add_queue $auto_remove_hosts_queue $auto_remove_hosts_hgroup queue_conf] < 0} {
+      auto_remove_hosts_cleanup_level
       return 99
    }
-
-   # we modify qmaster_params
-   get_config auto_remove_hosts_config_backup
 }
 
-proc auto_remove_hosts_cleanup {} {
+## @brief remove the objects of a level and restore the global configuration
+#
+# The objects do not have to exist: the level setup may have failed before creating them.
+#
+# @return nothing
+proc auto_remove_hosts_cleanup_level {} {
    get_current_cluster_config_array ts_config
-   global auto_remove_hosts_host auto_remove_hosts_config_backup
-   global auto_remove_hosts_hgroup auto_remove_hosts_queue auto_remove_hosts_after
+   global auto_remove_hosts_host auto_remove_hosts_config_backup auto_remove_hosts_unheard
+   global auto_remove_hosts_hgroup auto_remove_hosts_queue
 
    # make sure that we do not leave an execd behind on the non-cluster host
    if {[info exists auto_remove_hosts_host] && $auto_remove_hosts_host != ""} {
       auto_remove_hosts_remove_host
    }
 
-   # the objects do not have to exist: the setup may have failed before creating them
-   if {[info exists auto_remove_hosts_queue]} {
-      del_queue $auto_remove_hosts_queue "" 1 1 "" "" 0
-   }
-   if {[info exists auto_remove_hosts_hgroup]} {
-      del_hostgroup $auto_remove_hosts_hgroup "" "" 0
-   }
+   del_queue $auto_remove_hosts_queue "" 1 1 "" "" 0
+   del_hostgroup $auto_remove_hosts_hgroup "" "" 0
 
    if {[info exists auto_remove_hosts_config_backup]} {
       reset_config auto_remove_hosts_config_backup
    }
 
-   unset -nocomplain auto_remove_hosts_host auto_remove_hosts_config_backup
-   unset -nocomplain auto_remove_hosts_hgroup auto_remove_hosts_queue auto_remove_hosts_after
+   unset -nocomplain auto_remove_hosts_config_backup auto_remove_hosts_unheard
+}
+
+## @brief run the scenario of the current level
+#
+# The levels are the scenarios, see check_description above. A new scenario gets a new level at
+# the end and a new check_description entry, so that the numbers of the existing levels stay.
+#
+# @return nothing
+proc auto_remove_hosts_run_level {} {
+   global CHECK_ACT_LEVEL
+
+   switch -- $CHECK_ACT_LEVEL {
+      0 {
+         auto_remove_hosts_removes_silent_host
+         auto_remove_hosts_invalid_time
+      }
+      1 {
+         auto_remove_hosts_keeps_manual_host
+      }
+      2 {
+         auto_remove_hosts_keeps_busy_host
+      }
+      3 {
+         auto_remove_hosts_keeps_returning_host
+      }
+      4 {
+         auto_remove_hosts_survives_qmaster_restart
+      }
+      5 {
+         auto_remove_hosts_forgets_deleted_host
+      }
+      6 {
+         auto_remove_hosts_switched_off "0"
+      }
+      7 {
+         auto_remove_hosts_switched_off ""
+      }
+      default {
+         ts_log_severe "no test defined for run level $CHECK_ACT_LEVEL"
+      }
+   }
 }
 
 # -------- local test procedures ---------------------------------------------
@@ -145,6 +273,45 @@ proc auto_remove_hosts_set_params {rules remove_after {raise_error 1}} {
    return [set_config new_config "global" 0 $raise_error]
 }
 
+## @brief how long it takes the automatic removal to remove a host after it became unknown
+#
+# The first run of the removal after the host became unknown starts the count, the first run once
+# AUTO_REMOVE_HOSTS_AFTER has passed removes the host. As the runs are not exactly one interval
+# apart, one more run is allowed for, and a margin for a loaded cluster on top.
+#
+# @param remove_after the configured AUTO_REMOVE_HOSTS_AFTER in seconds
+# @return the time in seconds, not yet scaled with ts_scale_timeout
+proc auto_remove_hosts_removal_timeout {remove_after} {
+   global auto_remove_hosts_interval
+
+   set interval $auto_remove_hosts_interval
+   set runs_to_remove [expr {($remove_after + $interval - 1) / $interval}]
+
+   return [expr {$interval + $runs_to_remove * $interval + $interval + 30}]
+}
+
+## @brief wait until the master daemon declares the non-cluster host unknown
+#
+# The host has to be a member of the host group of the test queue: the unknown state is read from
+# its queue instance, which the master daemon sets together with dropping the time it last heard
+# from the host - the moment the automatic removal starts to look at the host.
+#
+# @return the time at which the host was seen unknown, -1 if it did not become unknown
+proc auto_remove_hosts_wait_for_unknown {} {
+   global auto_remove_hosts_host auto_remove_hosts_queue auto_remove_hosts_unheard
+
+   # the master daemon looks for silent hosts every 15 seconds
+   set timeout [expr {$auto_remove_hosts_unheard + 15 + 30}]
+   set queue_instance "$auto_remove_hosts_queue@$auto_remove_hosts_host"
+   if {[wait_for_queue_state $queue_instance "u" $timeout] == -1} {
+      return -1
+   }
+
+   set now [clock seconds]
+   ts_log_fine "host $auto_remove_hosts_host is unknown"
+   return $now
+}
+
 ## @brief wait until a host has left the execution host list, or until it is clear that it stays
 #
 # @param host name of the host
@@ -163,6 +330,29 @@ proc auto_remove_hosts_wait_for_removal {host expected timeout} {
       sleep_for_seconds 5
    }
 
+   return $ret
+}
+
+## @brief watch a host which must stay until the removal has run twice past its deadline
+#
+# Nothing in the master daemon tells that the removal ran and left a host alone when the host was
+# added by hand or the removal is switched off. The bound is therefore computed: the time at which
+# the host became unknown, the configured time, two runs of the removal, and a margin. The window
+# is not scaled: it is an observation window, stretching it changes nothing but the duration.
+#
+# @param since the time at which the host became unknown, in seconds
+# @param remove_after the time after which a defective removal would remove the host, in seconds
+# @return 1 if the host was removed within the window, 0 if it stayed
+proc auto_remove_hosts_wait_must_stay {since remove_after} {
+   global auto_remove_hosts_host auto_remove_hosts_interval
+
+   set end_time [expr {$since + $remove_after + 2 * $auto_remove_hosts_interval + 30}]
+   set window [expr {max(0, $end_time - [clock seconds])}]
+   ts_log_fine "watching host $auto_remove_hosts_host for $window more seconds"
+
+   ts_no_timeout_scaling {
+      set ret [auto_remove_hosts_wait_for_removal $auto_remove_hosts_host 0 $window]
+   }
    return $ret
 }
 
@@ -218,7 +408,11 @@ proc auto_remove_hosts_add_host {rules remove_after} {
 ## @brief shut the execution daemon down and remove the host from the cluster again
 #
 # Everything is tolerated here: the point of this check is that the master daemon removes the
-# host, so in most cases there is nothing left to clean up.
+# host, so in most cases there is nothing left to clean up. shutdown_system_daemon kills only the
+# daemons started from the product root of this cluster, so the execution daemon another cluster
+# runs on the same host at the same time is left alone.
+#
+# @return nothing
 proc auto_remove_hosts_remove_host {} {
    get_current_cluster_config_array ts_config
    global auto_remove_hosts_host auto_remove_hosts_hgroup
@@ -237,9 +431,45 @@ proc auto_remove_hosts_remove_host {} {
        [auto_remove_hosts_host_in_list $host_list $auto_remove_hosts_host]} {
       start_sge_bin "qconf" "-de $auto_remove_hosts_host"
    }
+
+   # a queue instance which outlived the host, e.g. through a host group the master daemon
+   # maintains itself, would fail the readiness check of every following level and test; adding
+   # the host by hand and deleting it again makes the master daemon drop it everywhere
+   if {[llength [auto_remove_hosts_queue_instances]] > 0 &&
+       [get_exechost_list host_list "" "" 0] == 0 &&
+       ![auto_remove_hosts_host_in_list $host_list $auto_remove_hosts_host]} {
+      ts_log_fine "repairing queue instances left behind on removed host $auto_remove_hosts_host"
+      unset -nocomplain host_conf
+      set host_conf(hostname) $auto_remove_hosts_host
+      add_exechost host_conf
+      start_sge_bin "qconf" "-de $auto_remove_hosts_host"
+   }
+}
+
+## @brief list the queue instances of all cluster queues on the non-cluster host
+#
+# @return the names of the queue instances, an empty list if there are none or qselect fails
+proc auto_remove_hosts_queue_instances {} {
+   global auto_remove_hosts_host
+
+   set short_name [lindex [split $auto_remove_hosts_host "."] 0]
+   set output [start_sge_bin "qselect" ""]
+   set instances {}
+   if {$prg_exit_state == 0} {
+      foreach queue_instance [split [string trim $output] "\n"] {
+         set host [lindex [split [string trim $queue_instance] "@"] 1]
+         if {[lindex [split $host "."] 0] == $short_name} {
+            lappend instances [string trim $queue_instance]
+         }
+      }
+   }
+
+   return $instances
 }
 
 ## @brief verify that the host group survived and carries no queue instance of the removed host
+#
+# @return nothing, a deviation is reported with ts_log_severe
 proc auto_remove_hosts_verify_aftermath {} {
    get_current_cluster_config_array ts_config
    global auto_remove_hosts_host auto_remove_hosts_hgroup auto_remove_hosts_queue
@@ -260,26 +490,36 @@ proc auto_remove_hosts_verify_aftermath {} {
                      from the cluster:\n$output"
    }
 
+   # no other cluster queue keeps an instance on the removed host either
+   set left_behind [auto_remove_hosts_queue_instances]
+   if {[llength $left_behind] > 0} {
+      ts_log_severe "queue instances $left_behind still exist although host\
+                     $auto_remove_hosts_host was removed from the cluster"
+   }
+
    # the cluster queue itself is untouched
    if {[get_queue $auto_remove_hosts_queue queue_config "" "" 0] != 0} {
       ts_log_severe "cluster queue $auto_remove_hosts_queue was deleted together with the host"
    }
 }
 
-## @brief count the messages of the master daemon about dropping the host from the host name cache
+## @brief count the messages of the master daemon about the non-cluster host
 #
-# The master daemon drops a deleted execution host from the host name cache of the commlib from
-# 9.1.9 on (CS-3272), so that a new host can take over its address at once, and logs it as info.
-#
+# @param macro the message macro, with the host name as its last parameter
+# @param what  what the message says, for the log
 # @return the number of such messages in the messages file of the master daemon, -1 if the file
 #         cannot be read
-proc auto_remove_hosts_cache_messages {} {
+proc auto_remove_hosts_count_messages {macro what} {
    get_current_cluster_config_array ts_config
    global auto_remove_hosts_host CHECK_USER
 
    # the master daemon logs the name the way it stores host names, with or without domain
    set short_name [lindex [split $auto_remove_hosts_host "."] 0]
-   set pattern [translate_macro MSG_HOST_FORGOTTENINHOSTCACHE_IS "*" "${short_name}*"]
+   if {$macro == "MSG_HOST_FORGOTTENINHOSTCACHE_IS"} {
+      set pattern [translate_macro $macro "*" "${short_name}*"]
+   } else {
+      set pattern [translate_macro $macro "${short_name}*"]
+   }
 
    set messages_file [get_qmaster_messages_file]
    get_file_content $ts_config(master_host) $CHECK_USER $messages_file messages
@@ -294,14 +534,39 @@ proc auto_remove_hosts_cache_messages {} {
          incr count
       }
    }
-   ts_log_fine "$count messages about dropping $auto_remove_hosts_host from the host name cache"
+   ts_log_fine "$count messages about $what $auto_remove_hosts_host"
    return $count
+}
+
+## @brief count the messages of the master daemon about dropping the host from the host name cache
+#
+# The master daemon drops a deleted execution host from the host name cache of the commlib from
+# 9.1.9 on (CS-3272), so that a new host can take over its address at once, and logs it as info.
+#
+# @return the number of such messages in the messages file of the master daemon, -1 if the file
+#         cannot be read
+proc auto_remove_hosts_cache_messages {} {
+   return [auto_remove_hosts_count_messages "MSG_HOST_FORGOTTENINHOSTCACHE_IS" \
+                                            "dropping from the host name cache"]
+}
+
+## @brief count the messages of the master daemon about keeping the host for its running jobs
+#
+# Every run of the automatic removal which finds the host due for removal but still running jobs
+# logs it as info, so the messages show that the removal ran and kept the host.
+#
+# @return the number of such messages in the messages file of the master daemon, -1 if the file
+#         cannot be read
+proc auto_remove_hosts_busy_messages {} {
+   return [auto_remove_hosts_count_messages "MSG_AUTOREMOVEHOSTS_BUSY_S" \
+                                            "keeping for its running jobs"]
 }
 
 ## @brief check that the master daemon dropped the host from its host name cache
 #
 # @param before the number of messages before the host was deleted
 # @param how    how the host was deleted, for the error message
+# @return nothing, a missing message is reported with ts_log_severe
 proc auto_remove_hosts_verify_cache_dropped {before how} {
    global auto_remove_hosts_host
 
@@ -323,6 +588,9 @@ proc auto_remove_hosts_verify_cache_dropped {before how} {
 
 # -------- test functions ----------------------------------------------------
 
+## @brief level 0: a silent host which added itself is removed after AUTO_REMOVE_HOSTS_AFTER
+#
+# @return nothing
 proc auto_remove_hosts_removes_silent_host {} {
    get_current_cluster_config_array ts_config
    global auto_remove_hosts_host auto_remove_hosts_hgroup auto_remove_hosts_after
@@ -341,10 +609,12 @@ proc auto_remove_hosts_removes_silent_host {} {
 
    # the host goes away without telling the master daemon, as a reclaimed cloud node would
    shutdown_system_daemon $auto_remove_hosts_host "execd"
+   if {[auto_remove_hosts_wait_for_unknown] < 0} {
+      auto_remove_hosts_remove_host
+      return
+   }
 
-   # max_unheard until the host counts as unknown, the configured time, the one minute interval
-   # of the check, and room for a loaded cluster on top
-   set timeout [expr {$auto_remove_hosts_after + 300}]
+   set timeout [auto_remove_hosts_removal_timeout $auto_remove_hosts_after]
    if {[auto_remove_hosts_wait_for_removal $auto_remove_hosts_host 1 $timeout]} {
       ts_log_fine "host $auto_remove_hosts_host was removed from the cluster"
       auto_remove_hosts_verify_aftermath
@@ -352,14 +622,17 @@ proc auto_remove_hosts_removes_silent_host {} {
          auto_remove_hosts_verify_cache_dropped $cache_messages "removed automatically"
       }
    } else {
-      ts_log_severe "host $auto_remove_hosts_host is still an execution host although its\
-                     execution daemon was shut down more than $timeout seconds ago and\
+      ts_log_severe "host $auto_remove_hosts_host is still an execution host although it has been\
+                     unknown for more than [ts_scale_timeout $timeout] seconds and\
                      AUTO_REMOVE_HOSTS_AFTER is $auto_remove_hosts_after"
    }
 
    auto_remove_hosts_remove_host
 }
 
+## @brief level 1: a host which an administrator added is never removed automatically
+#
+# @return nothing
 proc auto_remove_hosts_keeps_manual_host {} {
    get_current_cluster_config_array ts_config
    global auto_remove_hosts_host auto_remove_hosts_after
@@ -381,9 +654,8 @@ proc auto_remove_hosts_keeps_manual_host {} {
       return
    }
 
-   # the host never had an execution daemon, so it was never heard from
-   set timeout [expr {$auto_remove_hosts_after + 180}]
-   if {[auto_remove_hosts_wait_for_removal $auto_remove_hosts_host 0 $timeout]} {
+   # the host never had an execution daemon, so it is unknown from the start
+   if {[auto_remove_hosts_wait_must_stay [clock seconds] $auto_remove_hosts_after]} {
       ts_log_severe "host $auto_remove_hosts_host was added by hand but removed automatically"
    } else {
       ts_log_fine "host $auto_remove_hosts_host added by hand was not removed"
@@ -392,10 +664,16 @@ proc auto_remove_hosts_keeps_manual_host {} {
    start_sge_bin "qconf" "-de $auto_remove_hosts_host"
 }
 
+## @brief level 2: a host which added itself is kept while it still has a job running
+#
+# Every run of the removal which finds the host due logs that it keeps the host for its jobs, so
+# the level waits for two of these messages instead of a fixed time.
+#
+# @return nothing
 proc auto_remove_hosts_keeps_busy_host {} {
    get_current_cluster_config_array ts_config
    global auto_remove_hosts_host auto_remove_hosts_hgroup auto_remove_hosts_after
-   global auto_remove_hosts_queue
+   global auto_remove_hosts_queue auto_remove_hosts_interval
 
    # a host which still has a job running is kept until the job is gone
    ts_log_fine "testing that a host with a running job is not removed"
@@ -410,25 +688,53 @@ proc auto_remove_hosts_keeps_busy_host {} {
       return
    }
 
-   # a job which outlives the configured time, submitted before the daemon goes away
-   set runtime [expr {2 * $auto_remove_hosts_after + 240}]
-   set job_id [submit_job "-b y -l h=$auto_remove_hosts_host -o /dev/null -j y /bin/sleep $runtime"]
+   # a job which outlives the level by far, submitted before the daemon goes away; it is deleted
+   # at the end
+   set job_id [submit_job "-b y -l h=$auto_remove_hosts_host -o /dev/null -j y /bin/sleep 3600"]
    if {$job_id <= 0} {
       auto_remove_hosts_remove_host
       return
    }
 
    if {[wait_for_jobstart $job_id "" 120 1 1] == 0} {
+      set busy_before [auto_remove_hosts_busy_messages]
+
       # the execution daemon goes away while the job is still running, so the master daemon
       # keeps believing that the job is there
       shutdown_system_daemon $auto_remove_hosts_host "execd"
+      set since [auto_remove_hosts_wait_for_unknown]
 
-      set timeout [expr {$auto_remove_hosts_after + 180}]
-      if {[auto_remove_hosts_wait_for_removal $auto_remove_hosts_host 0 $timeout]} {
-         ts_log_severe "host $auto_remove_hosts_host was removed from the cluster although job\
-                        $job_id is still running on it"
-      } else {
-         ts_log_fine "host $auto_remove_hosts_host with a running job was not removed"
+      if {$since >= 0 && $busy_before >= 0} {
+         # the second message comes one run after the first one
+         set timeout [expr {[auto_remove_hosts_removal_timeout $auto_remove_hosts_after] +
+                            $auto_remove_hosts_interval}]
+         set end_time [expr {$since + [ts_scale_timeout $timeout]}]
+         set busy 0
+         set removed 0
+         while {[clock seconds] < $end_time} {
+            if {[get_exechost_list host_list "" "" 0] == 0 &&
+                ![auto_remove_hosts_host_in_list $host_list $auto_remove_hosts_host]} {
+               set removed 1
+               break
+            }
+            set busy [expr {[auto_remove_hosts_busy_messages] - $busy_before}]
+            if {$busy >= 2} {
+               break
+            }
+            sleep_for_seconds 10
+         }
+
+         if {$removed} {
+            ts_log_severe "host $auto_remove_hosts_host was removed from the cluster although job\
+                           $job_id is still running on it"
+         } elseif {$busy < 2} {
+            ts_log_severe "the master daemon reported host $auto_remove_hosts_host as kept for its\
+                           running job $busy times within [ts_scale_timeout $timeout] seconds\
+                           after it became unknown, expected at least 2"
+         } else {
+            ts_log_fine "host $auto_remove_hosts_host with a running job was kept by $busy runs\
+                         of the removal"
+         }
       }
    }
 
@@ -439,6 +745,9 @@ proc auto_remove_hosts_keeps_busy_host {} {
    auto_remove_hosts_remove_host
 }
 
+## @brief level 3: a host which reports again before AUTO_REMOVE_HOSTS_AFTER is up stays
+#
+# @return nothing
 proc auto_remove_hosts_keeps_returning_host {} {
    get_current_cluster_config_array ts_config
    global auto_remove_hosts_host auto_remove_hosts_hgroup auto_remove_hosts_after
@@ -472,21 +781,17 @@ proc auto_remove_hosts_keeps_returning_host {} {
    auto_remove_hosts_remove_host
 }
 
-## @brief a host which added itself is still removed after a restart of the master daemon
+## @brief level 4: a host which added itself is still removed after a restart of the master daemon
 #
 # The marker of an automatically added host is spooled, so the master daemon still knows the host
 # as added automatically after a restart and removes it when it goes silent. Classic spooling
 # keeps the marker only from 9.2 on: before, it was an entry of EH_joker, which the classic
-# format does not write (CS-3271).
+# format does not write (CS-3271); auto_remove_hosts_setup_level skips the level there.
+#
+# @return nothing
 proc auto_remove_hosts_survives_qmaster_restart {} {
    get_current_cluster_config_array ts_config
    global auto_remove_hosts_host auto_remove_hosts_hgroup auto_remove_hosts_after
-
-   if {$ts_config(spooling_method) == "classic" && ![is_version_in_range "9.2.0"]} {
-      ts_log_config "before 9.2 classic spooling does not keep the marker of an automatically\
-                     added host across a restart of the master daemon"
-      return
-   }
 
    ts_log_fine "testing that a host which added itself is removed after a restart of the master"
    if {![auto_remove_hosts_add_host "$auto_remove_hosts_host:$auto_remove_hosts_hgroup" \
@@ -506,14 +811,18 @@ proc auto_remove_hosts_survives_qmaster_restart {} {
    }
 
    shutdown_system_daemon $auto_remove_hosts_host "execd"
+   if {[auto_remove_hosts_wait_for_unknown] < 0} {
+      auto_remove_hosts_remove_host
+      return
+   }
 
-   set timeout [expr {$auto_remove_hosts_after + 300}]
+   set timeout [auto_remove_hosts_removal_timeout $auto_remove_hosts_after]
    if {[auto_remove_hosts_wait_for_removal $auto_remove_hosts_host 1 $timeout]} {
       ts_log_fine "host $auto_remove_hosts_host was removed after the restart of the master"
       auto_remove_hosts_verify_aftermath
    } else {
-      ts_log_severe "host $auto_remove_hosts_host is still an execution host although its\
-                     execution daemon was shut down more than $timeout seconds ago: after the\
+      ts_log_severe "host $auto_remove_hosts_host is still an execution host although it has been\
+                     unknown for more than [ts_scale_timeout $timeout] seconds: after the\
                      restart of the master daemon it is no longer known as added automatically\
                      (spooling method $ts_config(spooling_method))"
    }
@@ -521,14 +830,14 @@ proc auto_remove_hosts_survives_qmaster_restart {} {
    auto_remove_hosts_remove_host
 }
 
+## @brief level 5: qconf -de drops a host from the host name cache of the master daemon
+#
+# The master daemon does so from 9.1.9 on; auto_remove_hosts_setup_level skips the level before.
+#
+# @return nothing
 proc auto_remove_hosts_forgets_deleted_host {} {
    get_current_cluster_config_array ts_config
    global auto_remove_hosts_host auto_remove_hosts_hgroup
-
-   if {![is_version_in_range "9.1.9"]} {
-      ts_log_config "the master daemon drops a deleted host from its host name cache from 9.1.9 on"
-      return
-   }
 
    ts_log_fine "testing that qconf -de drops the host from the host name cache of the master"
    if {![auto_remove_hosts_add_host "$auto_remove_hosts_host:$auto_remove_hosts_hgroup" ""]} {
@@ -554,42 +863,49 @@ proc auto_remove_hosts_forgets_deleted_host {} {
    auto_remove_hosts_verify_cache_dropped $cache_messages "deleted with qconf -de"
 }
 
-proc auto_remove_hosts_switched_off {} {
+## @brief levels 6 and 7: a switched off automatic removal removes no host
+#
+# 0 and an unset parameter both switch the automatic removal off. The host is watched as long as
+# it would take to remove it with the AUTO_REMOVE_HOSTS_AFTER of level 0.
+#
+# @param remove_after value of the AUTO_REMOVE_HOSTS_AFTER parameter, "0" or empty to leave it out
+# @return nothing
+proc auto_remove_hosts_switched_off {remove_after} {
    get_current_cluster_config_array ts_config
    global auto_remove_hosts_host auto_remove_hosts_hgroup auto_remove_hosts_after
 
-   # 0 and an unset parameter both switch the automatic removal off
-   foreach remove_after {"0" ""} {
-      if {$remove_after == ""} {
-         ts_log_fine "testing that an unset AUTO_REMOVE_HOSTS_AFTER removes no host"
-      } else {
-         ts_log_fine "testing AUTO_REMOVE_HOSTS_AFTER=$remove_after"
-      }
+   if {$remove_after == ""} {
+      ts_log_fine "testing that an unset AUTO_REMOVE_HOSTS_AFTER removes no host"
+   } else {
+      ts_log_fine "testing AUTO_REMOVE_HOSTS_AFTER=$remove_after"
+   }
 
-      if {![auto_remove_hosts_add_host "$auto_remove_hosts_host:$auto_remove_hosts_hgroup" \
-                                       $remove_after]} {
-         auto_remove_hosts_remove_host
-         continue
-      }
+   if {![auto_remove_hosts_add_host "$auto_remove_hosts_host:$auto_remove_hosts_hgroup" \
+                                    $remove_after]} {
+      auto_remove_hosts_remove_host
+      return
+   }
 
-      shutdown_system_daemon $auto_remove_hosts_host "execd"
-
-      set timeout [expr {$auto_remove_hosts_after + 180}]
-      if {[auto_remove_hosts_wait_for_removal $auto_remove_hosts_host 0 $timeout]} {
+   shutdown_system_daemon $auto_remove_hosts_host "execd"
+   set since [auto_remove_hosts_wait_for_unknown]
+   if {$since >= 0} {
+      if {[auto_remove_hosts_wait_must_stay $since $auto_remove_hosts_after]} {
          ts_log_severe "host $auto_remove_hosts_host was removed although the automatic removal\
                         is switched off"
       } else {
          ts_log_fine "host $auto_remove_hosts_host was not removed, as expected"
       }
-
-      auto_remove_hosts_remove_host
    }
+
+   auto_remove_hosts_remove_host
 }
 
+## @brief level 0: a value which is not a time is rejected when the configuration is modified
+#
+# @return nothing
 proc auto_remove_hosts_invalid_time {} {
    get_current_cluster_config_array ts_config
 
-   # a value which is not a time is rejected when the configuration is modified
    foreach invalid_time {"abc" "1:2:3:4" "00:xx:00"} {
       ts_log_fine "testing AUTO_REMOVE_HOSTS_AFTER=$invalid_time, which has to be rejected"
       if {[auto_remove_hosts_set_params "" $invalid_time 0] >= 0} {
