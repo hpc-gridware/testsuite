@@ -129,15 +129,23 @@ proc fjr_swall_wait_for_count_eq {target timeout_seconds} {
    return -1
 }
 
-# Snapshot the retained count. Wrapping the accessor lets us log at each tick.
-proc fjr_swall_snapshot {label} {
-   set c [fjr_swall_retained_count]
-   ts_log_fine "$label: retained=$c"
-   return $c
-}
-
 # -------- test ----------------------------------------------------------------
 
+## @brief the drain-mode sweep removes at most one batch per sweep, not all entries at once
+#
+# The retained count is sampled twice per sweep interval. Each drop is judged against the
+# number of sweeps that can have run between the two samples, taken from the clock:
+# batch * (floor(elapsed / interval) + 1) + slack. A fixed limit of one batch per sample failed
+# whenever a sample came a little late on a loaded host and spanned two sweeps (a drop of 20
+# against a limit of 15, seen in 30 parallel fleet runs); the window now grows with the time
+# that actually passed, so a late sample is no longer a failure.
+#
+# The defect, a drain that ignores FINISHED_JOBS_SWEEP_BATCH, removes all 50 entries in one
+# sweep. A sample half an interval long allows 15, so that drop is still far above the limit,
+# and the drain then ends after one sweep, which the minimum drain time at the end reports
+# independently of the sampling.
+#
+# @return nothing, errors are reported with ts_log_severe
 proc fjr_swall_test {} {
    global fjr_swall_old_config
 
@@ -175,37 +183,55 @@ proc fjr_swall_test {} {
    set_config new_config
    set t_drain_start [clock seconds]
 
-   # Sample the count at each expected sweep tick and confirm the drop is
-   # bounded by `batch + slack`, NOT the full N at once.
-   set slack       5
-   set max_drop    [expr {$batch + $slack}]
-   set prev        $stable_count
-   set n_ticks     [expr {($stable_count + $batch - 1) / $batch + 2}]  ;# how many ticks max
-   set n_ticks     [expr {$n_ticks < 20 ? 20 : $n_ticks}]              ;# safety upper bound
+   # Sample twice per sweep interval. A sample's window reaches from the start of the previous
+   # qstat to the end of the current one, so the time qstat itself takes is counted as well.
+   set slack        5
+   set interval_ms  [expr {$interval * 1000}]
+   set prev         $stable_count
+   set prev_start   [clock milliseconds]
+   # ceil(N / batch) sweeps plus two, at the minimum 20 sweeps as before
+   set max_sweeps   [expr {($stable_count + $batch - 1) / $batch + 2}]
+   set max_sweeps   [expr {$max_sweeps < 20 ? 20 : $max_sweeps}]
+   set deadline_ms  [expr {$prev_start + $max_sweeps * $interval_ms}]
 
-   for {set t 1} {$t <= $n_ticks} {incr t} {
-      sleep_for_seconds $interval "wait for sweep tick $t"
-      set curr [fjr_swall_snapshot "tick $t (~t+[expr {$t * $interval}]s from drain-trigger)"]
+   set sample 0
+   while {1} {
+      incr sample
+      after [expr {$interval_ms / 2}]
+      set curr_start [clock milliseconds]
+      set curr [fjr_swall_retained_count]
+      set curr_end [clock milliseconds]
+      set elapsed_ms [expr {$curr_end - $prev_start}]
+      set sweeps [expr {$elapsed_ms / $interval_ms + 1}]
+      set max_drop [expr {$batch * $sweeps + $slack}]
       set drop [expr {$prev - $curr}]
+      ts_log_fine "sample $sample: retained=$curr, drop=$drop in $elapsed_ms ms (at most $sweeps sweeps,\
+                   limit $max_drop)"
 
       if {$drop < 0} {
          ts_log_severe "retained count grew during drain ($prev -> $curr) — bug"
          return
       }
       if {$drop > $max_drop} {
-         ts_log_severe "sweep tick $t pruned $drop entries in one go (prev=$prev curr=$curr; batch=$batch, slack=$slack) — the per-tick cap is not being honored, drain is unbounded"
+         ts_log_severe "sample $sample: $drop entries pruned within $elapsed_ms ms, at most $sweeps sweeps of\
+                        batch=$batch plus slack=$slack allow $max_drop (prev=$prev curr=$curr) — the per-tick\
+                        cap is not being honored, drain is unbounded"
          return
       }
 
       set prev $curr
+      set prev_start $curr_start
       if {$curr == 0} {
-         ts_log_fine "drain complete after $t ticks (~[expr {$t * $interval}]s from trigger)"
+         ts_log_fine "drain complete after $sample samples (~[expr {[clock seconds] - $t_drain_start}]s from trigger)"
+         break
+      }
+      if {$curr_end > $deadline_ms} {
          break
       }
    }
 
    if {[fjr_swall_retained_count] != 0} {
-      ts_log_severe "drain did not complete within $n_ticks ticks; remaining=[fjr_swall_retained_count]"
+      ts_log_severe "drain did not complete within $max_sweeps sweeps; remaining=[fjr_swall_retained_count]"
       return
    }
 

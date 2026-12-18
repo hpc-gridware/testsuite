@@ -210,36 +210,76 @@ proc modify_complex_from_file {filename {time_var dummy} {do_error_check 0}} {
    }
 }
 
-proc issue_1473_do_qconf {message filename} {
-   ts_log_fine "$message, using file $filename"
-   modify_complex_from_file $filename time 1
-   ts_log_fine "time required: $time s"
-
+## @brief Time a complex write three times and judge the median
+#
+# Issue 1473 made every complex write slow when many queues exist, so each write of the 200
+# entries must stay below the limit. A single write used to be timed, and on a host loaded by
+# other clusters one write now and then took longer than the limit without any defect (seen in
+# a parallel fleet run). The write is therefore timed three times and the median is judged, which
+# a single slow write cannot move. The defect slows down every write and is still reported.
+#
+# Between two timed writes undo_file restores the state before the write, untimed, so that each
+# timed write modifies all 200 entries again. After the last timed write the state is the one the
+# next function of the check expects.
+#
+# @param message   what the write does, for the log
+# @param filename  the complex entry file whose write is timed
+# @param undo_file the complex entry file that restores the state before the write
+# @return nothing, errors are reported with ts_log_severe
+proc issue_1473_do_qconf {message filename undo_file} {
+   set repetitions 3
    set max_time [scale_timeout 4.0 0 1 0]
 
-   if {$time > $max_time} {
-      ts_log_severe "$message may not take that long ($time s), should take max. $max_time s"
+   set times {}
+   for {set i 1} {$i <= $repetitions} {incr i} {
+      ts_log_fine "$message ($i of $repetitions), using file $filename"
+      modify_complex_from_file $filename time 1
+      ts_log_fine "time required: $time s"
+      lappend times $time
+      if {$i < $repetitions} {
+         ts_log_fine "undo $message, using file $undo_file"
+         modify_complex_from_file $undo_file
+      }
+   }
+
+   set median_time [median $times]
+   if {$median_time > $max_time} {
+      ts_log_severe "$message may not take that long (median $median_time s of $times s), should take max.\
+                     $max_time s"
+   } else {
+      ts_log_fine "$message took a median of $median_time s ($times s), limit $max_time s"
    }
 }
 
+## @brief Time adding the 200 complex entries
+#
+# @return nothing, errors are reported with ts_log_severe
 proc issue_1473_add {} {
-   global CHECK_ACTUAL_TEST_PATH
+   global CHECK_ACTUAL_TEST_PATH complex_backup
 
    set add_file "$CHECK_ACTUAL_TEST_PATH/add_complex.txt"
-   issue_1473_do_qconf "adding complex entries" $add_file
+   issue_1473_do_qconf "adding complex entries" $add_file $complex_backup
 }
 
+## @brief Time modifying the 200 complex entries
+#
+# @return nothing, errors are reported with ts_log_severe
 proc issue_1473_mod {} {
    global CHECK_ACTUAL_TEST_PATH
 
+   set add_file "$CHECK_ACTUAL_TEST_PATH/add_complex.txt"
    set mod_file "$CHECK_ACTUAL_TEST_PATH/mod_complex.txt"
-   issue_1473_do_qconf "modifying complex entries" $mod_file
+   issue_1473_do_qconf "modifying complex entries" $mod_file $add_file
 }
 
+## @brief Time deleting the 200 complex entries
+#
+# @return nothing, errors are reported with ts_log_severe
 proc issue_1473_del {} {
-   global complex_backup
+   global CHECK_ACTUAL_TEST_PATH complex_backup
 
-   issue_1473_do_qconf "deleting complex entries" $complex_backup
+   set mod_file "$CHECK_ACTUAL_TEST_PATH/mod_complex.txt"
+   issue_1473_do_qconf "deleting complex entries" $complex_backup $mod_file
 }
 
 ## @brief create a single queue - fallback for versions without bulk requests

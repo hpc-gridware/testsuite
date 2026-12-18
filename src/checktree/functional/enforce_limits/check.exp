@@ -485,6 +485,8 @@ proc enforce_limits_loose_qmaster_limit_enforcement_all_queue {} {
    }
 }
 
+## @brief h_rt is enforced by an sge_execd restarted while the job runs
+#
 # 50) submit a sleeper job
 #    - PE with N slots
 #    - master queue has to be defined
@@ -494,8 +496,10 @@ proc enforce_limits_loose_qmaster_limit_enforcement_all_queue {} {
 # 52) Terminate execution host where master task is running
 # 53) Start execution host again
 # 54) Wait till all tasks (job) is terminated
-# 55) Check that the job end was reported at most 75 seconds after the execd restart
+# 55) Check that the job end was reported at most 85 seconds after the execd restart
 # 56) Make sure that job was terminated by execd (failed 100, not the regular job end)
+#
+# @return nothing, errors are reported with ts_log_severe
 proc enforce_limits_tight_execd_limit_enforcement_after_stop_start {} {
    global ts_config CHECK_USER
    global tight_slots
@@ -526,14 +530,23 @@ proc enforce_limits_tight_execd_limit_enforcement_after_stop_start {} {
    # The job end is therefore reported up to 60 seconds after the restart, plus some seconds
    # for the report to the qmaster. The time for the shutdown and the restart is not counted,
    # it differs between qconf -ke and a stop via systemd.
+   #
+   # 10 seconds of margin are added to the 75 seconds: on a host loaded by other clusters the
+   # report and the polling of wait_for_job_end took 76 seconds once without any defect (seen in
+   # a parallel fleet run). The defects this bound guards against show as much larger values: an
+   # sge_execd that does not poll the adopted shepherds at all never reports the end and
+   # wait_for_job_end times out, a longer poll interval shows as a multiple of 60 seconds. A job
+   # that is not killed by the limit at all ends regularly, which the failed=100 check below
+   # reports, whatever the time.
    wait_for_job_end $job_id 100
    set end [clock seconds]
 
    set restart_end [expr $end - $restart]
-   if {$restart_end > 75} {
+   set max_restart_end [expr {60 + 15 + 10}]
+   if {$restart_end > $max_restart_end} {
       ts_log_severe "job $job_id ended $restart_end seconds after the restart of the sge_execd,\
-                     expected at most 75 seconds (60 seconds poll interval for adopted shepherds\
-                     plus 15 seconds for the job end report)"
+                     expected at most $max_restart_end seconds (60 seconds poll interval for adopted\
+                     shepherds plus 15 seconds for the job end report plus 10 seconds margin)"
    }
 
    # check accounting entry

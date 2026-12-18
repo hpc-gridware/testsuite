@@ -283,6 +283,28 @@ proc max {a b} {
    }
 }
 
+## @brief return the median of a list of numbers
+#
+# Timing checks judge the median of several samples instead of a single sample, the maximum or
+# the mean: a host loaded by other clusters delays one sample now and then, which moves the
+# maximum and the mean but not the median. A defect that slows down every sample still moves it.
+#
+# @param values list of numbers, integer or real
+# @return the middle element of the sorted list, for an even count the mean of the two middle
+#         elements; "" for an empty list
+proc median {values} {
+   set count [llength $values]
+   if {$count == 0} {
+      return ""
+   }
+   set sorted [lsort -real $values]
+   set middle [expr {$count / 2}]
+   if {$count % 2} {
+      return [lindex $sorted $middle]
+   }
+   return [expr {([lindex $sorted [expr {$middle - 1}]] + [lindex $sorted $middle]) / 2.0}]
+}
+
 # returns the grp id for a given group name
 proc gname2gid {grp_name {host ""} {user ""}} {
    global CHECK_USER

@@ -354,6 +354,17 @@ proc usage_job_finished {job_state} {
 }
 
 
+## @brief Compare the online and the accounted usage of a finished job with the reserved usage
+#
+# With acct_reserved_usage and sharetree_reserved_usage the cpu usage is the wallclock times the
+# slots and the memory usage the wallclock times the h_vmem limit, whatever the job consumed.
+#
+# @param jobid              the id of the job
+# @param qstat_j_info       name of the caller's array with the online usage: cpu, mem, maxvmem
+# @param slots              the number of slots the reserved usage is computed for
+# @param acct_slots         the number of accounting records expected without accounting summary
+# @param expected_wallclock the expected run time of the job in seconds
+# @return list of error messages, empty if the usage is as expected
 proc usage_check {jobid qstat_j_info slots acct_slots expected_wallclock} {
    global ts_config
    global usage_accounting_summary
@@ -394,9 +405,21 @@ proc usage_check {jobid qstat_j_info slots acct_slots expected_wallclock} {
    if {[expr abs($wallclock - $expected_wallclock)] > [expr $expected_wallclock / 10]} {
       lappend result "wallclock time ($wallclock) differs more than 10% from expected wallclock ($expected_wallclock) on host $qacct_info(hostname)"
    }
-   # online cpu
-   if {[expr abs($online_cpu - $expected_cpu)] > [expr $expected_cpu / 10]} {
-      lappend result "online cpu usage ($online_cpu) differs more than 10% from expected usage ($expected_cpu) on host $qacct_info(hostname)"
+   # online cpu: at most 10 % above the reserved usage, at least half of it. The online value is
+   # the last one qstat -j showed while the job ran, so it lags behind the final usage by the load
+   # report interval plus the time between two polls of usage_monitor_check. On a host loaded by
+   # other clusters the polls come seconds apart and the last one can be well before the job end,
+   # so a lower bound of 10 % failed without any defect (seen in 4 parallel fleet runs). Too high
+   # a value has no such cause, a lag only lowers it, so the upper bound stays. The lower bound
+   # still reports what the check guards against: without reserved usage a sleeping job reports
+   # almost no cpu, and a parallel job that counts only one of its 4 or 5 slots reports 20 or 25 %.
+   if {$online_cpu > [expr $expected_cpu * 1.1]} {
+      lappend result "online cpu usage ($online_cpu) is more than 10% above expected usage ($expected_cpu)\
+                      on host $qacct_info(hostname)"
+   }
+   if {$online_cpu < [expr $expected_cpu * 0.5]} {
+      lappend result "online cpu usage ($online_cpu) is less than 50% of expected usage ($expected_cpu)\
+                      on host $qacct_info(hostname)"
    }
    # online mem
    if {[expr abs($online_mem - $expected_mem)] > [expr $expected_mem / 10]} {

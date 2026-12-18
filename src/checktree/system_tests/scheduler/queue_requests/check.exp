@@ -209,9 +209,50 @@ proc scheduler_queue_requests_softcq {} {
 }
 
 
+## @brief Submit one job, wait for its start and return the time of the scheduling run
+#
+# A tail on the scheduler messages file is opened for each job, so that the time read is the one
+# of the run that dispatched this job.
+#
+# @param submit_args the qsub arguments of the job
+# @param job_id_var  name of the caller's variable that receives the job id
+# @return the duration of the job dispatching in seconds, -1 if it was not found in the messages
+proc scheduler_queue_requests_sample {submit_args job_id_var} {
+   global ts_config
+   upvar $job_id_var job_id
+
+   init_logfile_wait $ts_config(master_host) [get_schedd_messages_file]
+   set job_id [submit_job $submit_args]
+   wait_for_jobstart $job_id "" 6
+   set duration [scheduler_queue_requests_sched_time]
+   close_logfile_wait
+
+   return $duration
+}
+
+## @brief Submit a job with queue requests and compare its scheduling time with one without
+#
+# Checks that the job runs in a requested queue and that the scheduling run with the queue
+# requests is at most factor times slower than the one without (IZ 1981). Both times are the
+# median of three jobs, and the time without requests is at least 0.02 seconds, two ticks of
+# the 10 ms resolution of the log (measured without requests: 0.02 to 0.03 s). A single sample was compared before, and a scheduling run without requests takes
+# a few milliseconds, it was even logged as 0.000 seconds and then set to 0.01: on a host loaded
+# by other clusters one slow run with requests was then enough to exceed the factor (seen in a
+# parallel fleet run). The median is not moved by one slow run, and the floor keeps the factor
+# from being applied to the resolution of the log. IZ 1981 makes every run with queue requests
+# slow, so it still moves the median above factor times the base.
+#
+# @param scenario name of the scenario, for the messages
+# @param parallel 1 to submit a parallel job with -masterq instead of -q
+# @param cq       1 to request cluster queues instead of queue instances
+# @param soft     1 to make the queue request a soft request
+# @return nothing, errors are reported with ts_log_severe
 proc scheduler_queue_requests {scenario {parallel 0} {cq 0} {soft 0}} {
    global ts_config
    global queue_count queue_request_count
+
+   set samples 3
+   set base_floor 0.02
 
    # general submit options
    set options "-o /dev/null -j y -t 1-20"
@@ -219,17 +260,24 @@ proc scheduler_queue_requests {scenario {parallel 0} {cq 0} {soft 0}} {
       append options " -pe 'pe*' 1"
    }
 
-   # initialize a tail -f on scheduler messages file
-   init_logfile_wait $ts_config(master_host) [get_schedd_messages_file]
-
-   # submit a job without requests and measure the time for scheduling
-   set job_id [submit_job "$options $ts_config(product_root)/examples/jobs/sleeper.sh 6"]
-   wait_for_jobstart $job_id "" 6
-   set default_duration [scheduler_queue_requests_sched_time]
-   if {$default_duration == 0.0} {
-      set default_duration 0.01
+   # submit jobs without requests and measure the time for scheduling
+   set default_durations {}
+   for {set i 0} {$i < $samples} {incr i} {
+      set duration [scheduler_queue_requests_sample \
+                    "$options $ts_config(product_root)/examples/jobs/sleeper.sh 6" job_id]
+      if {$duration >= 0} {
+         lappend default_durations $duration
+      }
+      delete_job $job_id 1
    }
-   delete_job $job_id 1
+   if {[llength $default_durations] == 0} {
+      ts_log_severe "$scenario: no scheduling time found for the jobs without queue requests"
+      return
+   }
+   set default_duration [median $default_durations]
+   if {$default_duration < $base_floor} {
+      set default_duration $base_floor
+   }
 
    # build queue requests
    set queue_request_list {}
@@ -247,8 +295,8 @@ proc scheduler_queue_requests {scenario {parallel 0} {cq 0} {soft 0}} {
 
    set queue_request [join $queue_request_list ","]
    ts_log_fine $queue_request_list
-   
-   # submit a job and request this queue list
+
+   # submit jobs and request this queue list
    if {$soft} {
       set q_options "-soft -q $queue_request"
    } else {
@@ -258,53 +306,64 @@ proc scheduler_queue_requests {scenario {parallel 0} {cq 0} {soft 0}} {
          set q_options "-q $queue_request"
       }
    }
-   set job_id [submit_job "$options $q_options $ts_config(product_root)/examples/jobs/sleeper.sh 6"]
 
-   # wait for the job to start and evaluate queue
-   wait_for_jobstart $job_id "" 6
-   get_extended_job_info $job_id
-   ts_log_fine "job is running in queue $job_info(queue)"
+   set durations {}
+   for {set i 0} {$i < $samples} {incr i} {
+      set duration [scheduler_queue_requests_sample \
+                    "$options $q_options $ts_config(product_root)/examples/jobs/sleeper.sh 6" job_id]
+      if {$duration >= 0} {
+         lappend durations $duration
+      }
 
-   if {$soft == 0} {
-      foreach queue $job_info(queue) {
-         if {$queue != ""} {
-            if { $cq } {
-               set at_pos [string first "@" $queue]
-               incr at_pos -1
-               set cqueue [string range $queue 0 $at_pos]
-               ts_log_fine "substring of $queue is $cqueue"
-               if {[lsearch -exact $queue_request_list $cqueue] < 0} {
-                  ts_log_severe "$scenario: job is running in queue $cqueue, expected it to run in one of $queue_request_list"
-               }
-            } else {
-               if {[lsearch -exact $queue_request_list $queue] < 0} {
-                  ts_log_severe "$scenario: job is running in queue $queue, expected it to run in one of $queue_request_list"
+      # evaluate the queue the job runs in
+      get_extended_job_info $job_id
+      ts_log_fine "job is running in queue $job_info(queue)"
+
+      if {$soft == 0} {
+         foreach queue $job_info(queue) {
+            if {$queue != ""} {
+               if { $cq } {
+                  set at_pos [string first "@" $queue]
+                  incr at_pos -1
+                  set cqueue [string range $queue 0 $at_pos]
+                  ts_log_fine "substring of $queue is $cqueue"
+                  if {[lsearch -exact $queue_request_list $cqueue] < 0} {
+                     ts_log_severe "$scenario: job is running in queue $cqueue, expected it to run in one of\
+                                    $queue_request_list"
+                  }
+               } else {
+                  if {[lsearch -exact $queue_request_list $queue] < 0} {
+                     ts_log_severe "$scenario: job is running in queue $queue, expected it to run in one of\
+                                    $queue_request_list"
+                  }
                }
             }
          }
       }
+
+      # delete the job and wait until it leaves qmaster - we want to delete the queues!
+      delete_job $job_id 1
+   }
+   if {[llength $durations] == 0} {
+      ts_log_severe "$scenario: no scheduling time found for the jobs with queue requests"
+      return
    }
 
-   # measure time and compare to scheduling time without requests
-   # it may not be more than 5 times slower
-   # unfortunately, if soft requests are used the difference is 
-   # much higher since "fast-track" scheduling can't be done here
-   set duration [scheduler_queue_requests_sched_time]
+   # compare to the scheduling time without requests, it may not be more than 5 times slower;
+   # unfortunately, if soft requests are used the difference is much higher since "fast-track"
+   # scheduling can't be done here
+   set duration [median $durations]
    if {$soft == 0} {
       set factor 5.0
    } else {
       set factor 20.0
    }
 
+   ts_log_fine "$scenario: median scheduling time $duration s ($durations) with queue requests,\
+                $default_duration s ($default_durations, floor $base_floor) without, factor $factor"
    if {$default_duration < [expr $duration / $factor ]} {
-      ts_log_severe "$scenario: scheduling of job with queue requests took too long ($duration vs. $default_duration without requests). This is probably IZ 1981"
+      ts_log_severe "$scenario: scheduling of job with queue requests took too long (median $duration s of\
+                     $durations vs. $default_duration s of $default_durations without requests, floor\
+                     $base_floor s). This is probably IZ 1981"
    }
-
-   # close the tail to schedd messages file
-   close_logfile_wait
-
-   # delete the job and wait until it leaves qmaster - we want to delete the queues!
-   delete_job $job_id 1
 }
-
-

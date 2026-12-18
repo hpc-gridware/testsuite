@@ -1315,21 +1315,21 @@ proc jsv_issues_server_jsv_signals {} {
    }
 }
 
-## @brief Submit jobs on hold with qsub and return the average time of one submit in ms
+## @brief Submit jobs on hold with qsub and return the median time of one submit in ms
 #
 # The time is taken around start_sge_bin, so it contains the cost of starting qsub on the
-# master host. Callers compare two averages taken the same way, which cancels that cost.
+# master host. Callers compare two medians taken the same way, which cancels that cost.
 #
 # @param count   number of jobs to submit
 # @param jsv_arg further qsub arguments, e.g. "-jsv <script>", or ""
-# @return the average time of one submit in ms, or -1 if a submit failed (reported as severe)
-proc jsv_issues_average_submit_ms {count jsv_arg} {
-   set total 0
+# @return the median time of one submit in ms, or -1 if a submit failed (reported as severe)
+proc jsv_issues_median_submit_ms {count jsv_arg} {
+   set times {}
    set job_ids {}
    for {set i 0} {$i < $count} {incr i} {
       set start [clock milliseconds]
       set output [start_sge_bin "qsub" "-terse -h -o /dev/null -j y $jsv_arg -b y /bin/true"]
-      incr total [expr {[clock milliseconds] - $start}]
+      lappend times [expr {[clock milliseconds] - $start}]
       if {$prg_exit_state != 0} {
          ts_log_severe "qsub $jsv_arg failed with exit $prg_exit_state:\n$output"
          return -1
@@ -1337,15 +1337,23 @@ proc jsv_issues_average_submit_ms {count jsv_arg} {
       lappend job_ids [string trim $output]
    }
    start_sge_bin "qdel" [join $job_ids ","]
-   return [expr {$total / $count}]
+   ts_log_fine "qsub $jsv_arg took $times ms"
+   return [expr {round([median $times])}]
 }
 
 ## @brief Stopping a client JSV does not cost a second per submit (CS-3417)
 #
 # qsub sends QUIT to the JSV and reaps it with a timeout. sge_peclose() looked once at the
 # process before the JSV could read QUIT and then slept a full second, so every qsub with a
-# client JSV took one second longer. The average of a submit with a JSV that ends at once on
-# QUIT must stay well below that second above the average of a submit without JSV.
+# client JSV took one second longer. The median submit with a JSV that ends at once on QUIT must
+# stay well below that second above the median submit without JSV.
+#
+# The median, not the mean, of five submits is judged: on a host loaded by other clusters a
+# single qsub can take seconds, and in the mean that one outlier alone exceeded the limit
+# (seen in 3 parallel fleet runs). The defect adds the second to every submit with a JSV, so it
+# moves the median by the full second and is still reported.
+#
+# @return nothing, errors are reported with ts_log_severe
 proc jsv_issues_client_jsv_stop_time {} {
    global CHECK_TIMEOUT_FACTOR
 
@@ -1357,10 +1365,10 @@ proc jsv_issues_client_jsv_stop_time {} {
    set count 5
    set jsv [jsv_issues_get_script_file "sh" "jsv_accept_all" "sh"]
    # the first submit of each kind is not counted, it warms up the caches of the host
-   jsv_issues_average_submit_ms 1 ""
-   jsv_issues_average_submit_ms 1 "-jsv $jsv"
-   set without [jsv_issues_average_submit_ms $count ""]
-   set with [jsv_issues_average_submit_ms $count "-jsv $jsv"]
+   jsv_issues_median_submit_ms 1 ""
+   jsv_issues_median_submit_ms 1 "-jsv $jsv"
+   set without [jsv_issues_median_submit_ms $count ""]
+   set with [jsv_issues_median_submit_ms $count "-jsv $jsv"]
    if {$without < 0 || $with < 0} {
       return
    }
@@ -1369,7 +1377,8 @@ proc jsv_issues_client_jsv_stop_time {} {
    set limit [expr {round(500 * $factor)}]
    set delta [expr {$with - $without}]
    if {$delta >= $limit} {
-      ts_log_severe "a qsub with a client JSV takes $delta ms longer than without (average of $count: $with ms against $without ms), the limit is $limit ms"
+      ts_log_severe "a qsub with a client JSV takes $delta ms longer than without (median of $count: $with ms\
+                     against $without ms), the limit is $limit ms"
    } else {
       ts_log_fine "a qsub with a client JSV takes $delta ms longer than without ($with ms against $without ms)"
    }
