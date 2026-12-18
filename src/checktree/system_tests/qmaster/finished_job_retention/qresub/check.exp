@@ -196,12 +196,16 @@ proc fjr_qresub_array_test {} {
 }
 
 # -------- test (c): partially-retained array ----------------------------------
+
+## @brief qresub of a partially retained array resubmits the full original range
+#
 # Under a count-cap retention (max=3) some tasks of a -t 1-5 array will be
 # pruned by the sweep before qresub runs. The qresub semantic ships as
 # "resubmit the FULL original array" — JB_ja_structure carries the original
 # 1-5 range and is untouched by the sweep, so the new job must run all
 # 5 tasks even though only 3 were still retained at qresub-time.
-
+#
+# @return nothing; failures are reported with ts_log_severe
 proc fjr_qresub_partial_array_test {} {
    ts_log_fine "partial array: max=3 forces sweep to prune 2 of 5 tasks; qresub must still resubmit the full 1-5 range"
 
@@ -254,33 +258,37 @@ proc fjr_qresub_partial_array_test {} {
 
    wait_for_jobend $new_jid "" 60 0
 
-   # Wait for qacct's on-disk record. wait_for_jobend returns as soon as
-   # JAT_status flips to JFINISHED; the accounting file write is synchronous
-   # with sge_commit_job(_EE) but subject to reporting_params flush_time
-   # slack. A fixed settle window is either too short under the load of a full
-   # run - where this failed with "job id N not found" - or needlessly long,
-   # so poll for the record rather than sleeping a guessed amount.
-   set deadline [expr {[clock seconds] + 30}]
+   # Wait for qacct's on-disk records of all 5 tasks. wait_for_jobend returns
+   # as soon as JAT_status flips to JFINISHED; the accounting records are
+   # written with reporting_params flush_time slack, and they arrive task by
+   # task. qacct already exits 0 once the first task is recorded, so polling
+   # for exit 0 alone counted too early under the load of a full run ("saw 1
+   # distinct task ids"). Poll until every task is recorded instead.
+   set deadline [expr {[clock seconds] + [ts_scale_timeout 30]}]
    while {1} {
       set out [start_sge_bin "qacct" "-j $new_jid" "" "" prg_exit_state]
+      # qacct emits one section per completed task; collect the distinct ids
+      set task_ids {}
       if {$prg_exit_state == 0} {
-         break
-      }
-      if {[clock seconds] >= $deadline} {
-         ts_log_severe "qacct -j $new_jid failed (exit=$prg_exit_state); output:\n$out"
-         return
-      }
-      after 500
-   }
-   # qacct emits one section per completed task. Count sections whose
-   # "jobnumber" matches $new_jid.
-   set task_ids {}
-   foreach line [split $out "\n"] {
-      if {[regexp {^taskid\s+(\d+)} $line -> tid]} {
-         if {[lsearch -exact $task_ids $tid] < 0} {
-            lappend task_ids $tid
+         foreach line [split $out "\n"] {
+            if {[regexp {^taskid\s+(\d+)} $line -> tid]} {
+               if {[lsearch -exact $task_ids $tid] < 0} {
+                  lappend task_ids $tid
+               }
+            }
+         }
+         if {[llength $task_ids] >= 5} {
+            break
          }
       }
+      if {[clock seconds] >= $deadline} {
+         if {$prg_exit_state != 0} {
+            ts_log_severe "qacct -j $new_jid failed (exit=$prg_exit_state); output:\n$out"
+            return
+         }
+         break
+      }
+      after 500
    }
    set n_tasks [llength $task_ids]
    if {$n_tasks != 5} {
