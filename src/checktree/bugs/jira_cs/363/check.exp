@@ -27,6 +27,13 @@
 # The check submits short jobs one after the other, so that sge_execd is idle when a job ends.
 # Without the fix a sleep 0 job had a wallclock of about one second, with the fix it is below
 # 0.3 seconds.
+#
+# The verdict is statistical, not the maximum of all jobs: on a host loaded by other clusters a
+# single job can come out a few milliseconds above the limit without any defect (0.508 s seen in
+# a parallel fleet run). The defect has a different signature: every job waits for the next
+# cyclic pass, so its wallclock grows by a delay spread over 0 to 1 second, and about two thirds
+# of all jobs end above the limit. The check therefore fails when the median is above
+# cs363_max_median or when more than cs363_max_outliers jobs are above cs363_max_wallclock.
 
 # define global variable in this namespace
 global check_name
@@ -58,34 +65,48 @@ lappend check_functions "cs363_short_job_wallclock"
 
 # -------- local test procedures: initialization------------------------------
 
+## @brief set the job count and the limits of the check
+#
+# @return 0
 proc cs363_setup {} {
-   global cs363_jobs_per_host cs363_max_wallclock
+   global cs363_jobs_per_host cs363_max_wallclock cs363_max_median cs363_max_outliers
 
    # jobs submitted to each execution host, one after the other
    set cs363_jobs_per_host 10
    # a sleep 0 job has a wallclock of about 0.15 seconds with the fix
    set cs363_max_wallclock 0.5
+   set cs363_max_median 0.4
+   # jobs per host allowed above cs363_max_wallclock: a loaded host delays a single job now and
+   # then, the defect delays about two thirds of them
+   set cs363_max_outliers 2
 
    return 0
 }
 
+## @brief delete the jobs of the check and its global variables
+#
+# @return nothing
 proc cs363_cleanup {} {
-   global cs363_jobs_per_host cs363_max_wallclock
+   global cs363_jobs_per_host cs363_max_wallclock cs363_max_median cs363_max_outliers
 
    delete_all_jobs
    wait_for_end_of_all_jobs 60
 
-   unset -nocomplain cs363_jobs_per_host cs363_max_wallclock
+   unset -nocomplain cs363_jobs_per_host cs363_max_wallclock cs363_max_median cs363_max_outliers
 }
 
 # -------- test procedures ---------------------------------------------------
 
 ## @brief a job which ends on an idle sge_execd has a wallclock close to its run time
 #
-# Before the fix the wallclock of a sleep 0 job was up to one second above its run time.
+# Before the fix the wallclock of a sleep 0 job was up to one second above its run time. Fails a
+# host when the median wallclock of its jobs is above cs363_max_median, or when more than
+# cs363_max_outliers of them are above cs363_max_wallclock.
+#
+# @return nothing, errors are reported with ts_log_severe
 proc cs363_short_job_wallclock {} {
    get_current_cluster_config_array ts_config
-   global cs363_jobs_per_host cs363_max_wallclock
+   global cs363_jobs_per_host cs363_max_wallclock cs363_max_median cs363_max_outliers
 
    foreach host $ts_config(execd_nodes) {
       set wallclocks {}
@@ -109,12 +130,17 @@ proc cs363_short_job_wallclock {} {
          unset qacct_info
       }
 
-      if {[llength $too_high] > 0} {
-         ts_log_severe "on host $host [llength $too_high] of $cs363_jobs_per_host sleep 0 jobs\
-                        have a wallclock above $cs363_max_wallclock seconds:\
-                        [join $too_high ", "]"
+      set sorted [lsort -real $wallclocks]
+      set count [llength $sorted]
+      set median [expr {($count % 2) ? [lindex $sorted [expr {$count / 2}]] : \
+                        ([lindex $sorted [expr {$count / 2 - 1}]] + [lindex $sorted [expr {$count / 2}]]) / 2.0}]
+      set median [format "%.3f" $median]
+      if {$median > $cs363_max_median || [llength $too_high] > $cs363_max_outliers} {
+         ts_log_severe "on host $host the median wallclock of $count sleep 0 jobs is $median seconds\
+                        (limit $cs363_max_median), [llength $too_high] jobs are above $cs363_max_wallclock\
+                        seconds (limit $cs363_max_outliers): [join $too_high ", "]"
       } else {
-         ts_log_fine "host $host, wallclock of the sleep 0 jobs: $wallclocks"
+         ts_log_fine "host $host, median $median, wallclock of the sleep 0 jobs: $wallclocks"
       }
    }
 }
