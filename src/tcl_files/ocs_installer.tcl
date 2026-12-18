@@ -468,7 +468,196 @@ proc installer_renew_auto_users {backup_dir} {
    return $copy_dir
 }
 
+## @brief get the file that numbers the simulated hosts of the reference backups
+#
+# Every real host of a checked-in reference backup is replaced by a simulated host
+# sim-eh-NNNNN before the backup is checked in (CS-3607). The file holds one line
+# "<number> <real host name>" per host; it is kept next to the references, so that a host gets
+# the same number in every reference, also in one that is added later.
+#
+# @return path of the map file
+#
+proc installer_get_sim_host_map {} {
+   get_current_cluster_config_array ts_config
+   return "$ts_config(testsuite_root_dir)/resources/backups/sim-eh-hosts.map"
+}
+
+## @brief replace the real hosts of a new reference backup by simulated hosts
+#
+# A reference backup is checked into the testsuite repository and loaded in every lab, where
+# the hosts of the cluster it was taken on either do not resolve or resolve only through the
+# other lab. So before a backup is checked in, each of its real hosts - qmaster, execution,
+# admin and submit hosts, wherever they stand - is replaced once by a simulated host
+# sim-eh-NNNNN, which exists in the host database of every lab. The name keeps its form:
+# host-0004.lab.bablick.de becomes sim-eh-00001.lab.bablick.de. The numbers come from
+# installer_get_sim_host_map, which gets a new number for a host it does not know yet; check
+# that file in together with the backup. Loading maps the simulated hosts to the loading
+# cluster, see installer_map_backup_sim_hosts.
+#
+# The work is done by scripts/backup_sim_hosts.sh, which can also be run by hand:
+#    backup_sim_hosts.sh convert <map_file> <backup_dir>...
+#
+# @param backup_dir the backup to convert in place
+# @return 0 on success, 1 on error
+#
+proc installer_simulate_backup_hosts {backup_dir} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   set script "$ts_config(testsuite_root_dir)/scripts/backup_sim_hosts.sh"
+   set output [start_remote_prog [installer_get_hostname] $CHECK_USER $script \
+                  "convert [installer_get_sim_host_map] $backup_dir"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "$script convert failed on $backup_dir:\n$output"
+      return 1
+   }
+   ts_log_fine "replaced the real hosts of $backup_dir by simulated hosts:\n$output"
+   return 0
+}
+
+## @brief map the simulated hosts of a backup to the cluster that loads it
+#
+# A reference backup names simulated hosts sim-eh-NNNNN in the domain of the lab it was taken
+# in, see installer_simulate_backup_hosts. Loading it in another lab would depend on that lab
+# resolving names of the first one, so a simulated host of another domain is renamed to the
+# same sim-eh-NNNNN in the domain of this cluster. The local domain is the one of the qmaster
+# host's name as the resolver returns it; if that name has no domain, the simulated hosts get
+# their short names. The decision is made by domain, not by trying to resolve the name: the
+# simulated hosts of one lab do resolve in the other one through the shared resolver, and that
+# dependency is the one the mapping removes.
+#
+# The host that was the qmaster of the backup (cell/act_qmaster) becomes the qmaster host of
+# this cluster wherever it stands, in the host lists as in the names of its files.
+#
+# Only simulated hosts are mapped; a backup with real hosts is left as it is. Whether a name
+# survives loading depends on the resolver and on ignore_fqdn and default_domain of the loading
+# cluster: the qmaster stores the name the resolver returns, and with ignore_fqdn true it
+# compares hosts by their short names, with ignore_fqdn false by the full name, a short name
+# completed by default_domain. The mapped names are written in the form the resolver of this
+# cluster returns, the full name in the local domain, so they come back unchanged in both
+# cases.
+#
+# @param backup_dir the backup to change in place
+# @param dry_run 1 to report the changes without making them
+# @return the changes, one per line ("" if the backup fits already), or -1 on error
+#
+proc installer_map_backup_sim_hosts {backup_dir {dry_run 0}} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   set hostname [installer_get_hostname]
+   set script "$ts_config(testsuite_root_dir)/scripts/backup_sim_hosts.sh"
+   set output [start_remote_prog $hostname $CHECK_USER $script "hosts $backup_dir"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "$script hosts failed on $backup_dir:\n$output"
+      return -1
+   }
+   set sim_hosts {}
+   foreach host [split [string trim $output]] {
+      if {[regexp {^sim-eh-[0-9]+(\.|$)} $host]} {
+         lappend sim_hosts $host
+      }
+   }
+   if {[llength $sim_hosts] == 0} {
+      return ""
+   }
+
+   set backup_qmaster [string trim [start_remote_prog $hostname $CHECK_USER "cat" \
+                                    "$backup_dir/cell/act_qmaster"]]
+   set master [resolve_host $ts_config(master_host) 1]
+   set dot [string first "." $master]
+   if {$dot > 0} {
+      set local_domain [string range $master [expr {$dot + 1}] end]
+   } else {
+      set local_domain ""
+   }
+
+   set pairs {}
+   foreach host $sim_hosts {
+      if {$host eq $backup_qmaster} {
+         set new_name $master
+      } else {
+         set new_name [lindex [split $host "."] 0]
+         if {$local_domain ne ""} {
+            append new_name ".$local_domain"
+         }
+      }
+      if {$new_name eq $host} {
+         continue
+      }
+      if {[info exists mapped($new_name)]} {
+         ts_log_severe "backup $backup_dir: the hosts $mapped($new_name) and $host would both become\
+                        $new_name"
+         return -1
+      }
+      set mapped($new_name) $host
+      lappend pairs $host $new_name
+   }
+   if {[llength $pairs] == 0} {
+      return ""
+   }
+
+   set arguments "rename "
+   if {$dry_run} {
+      append arguments "-n "
+   }
+   append arguments "$backup_dir [join $pairs { }]"
+   set output [start_remote_prog $hostname $CHECK_USER $script $arguments]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "$script rename failed on $backup_dir:\n$output"
+      return -1
+   }
+   return [string trim $output]
+}
+
+## @brief let the simulated execution hosts of a backup report load once it is loaded
+#
+# A simulated host runs no execd. Without host simulation its queue instances stay in state
+# "au" (unknown, and alarm for the missing load values), and every later wait for load values
+# of the cluster times out. So the backup gets SIMULATE_EXECDS=true in the qmaster_params of
+# its global configuration, the complex load_report_host and, for every simulated execution
+# host, a load_report_host taken from the execution hosts of this cluster, as simhost_add does
+# for the simulation tests. It is the backup that gets the setting and not the running cluster,
+# because loading the global configuration of the backup would replace a setting made before.
+# Every check that loads a backup installs a fresh cluster afterwards, which takes the setting
+# away again.
+#
+# @param backup_dir the backup to change in place
+# @param dry_run 1 to report the changes without making them
+# @return the changes, one per line ("" if the backup fits already), or -1 on error
+#
+proc installer_simulate_backup_execds {backup_dir {dry_run 0}} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   set real_hosts {}
+   foreach host $ts_config(execd_nodes) {
+      lappend real_hosts [resolve_host $host 1]
+   }
+   if {[llength $real_hosts] == 0} {
+      return ""
+   }
+
+   set script "$ts_config(testsuite_root_dir)/scripts/backup_sim_hosts.sh"
+   set arguments "simulate "
+   if {$dry_run} {
+      append arguments "-n "
+   }
+   append arguments "$backup_dir [join $real_hosts { }]"
+   set output [start_remote_prog [installer_get_hostname] $CHECK_USER $script $arguments]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "$script simulate failed on $backup_dir:\n$output"
+      return -1
+   }
+   return [string trim $output]
+}
+
 ## @brief give a backup taken on another cluster the values that belong to this cluster
+#
+# The simulated hosts of a reference backup are mapped to this cluster first, see
+# installer_map_backup_sim_hosts, and get host simulation, see installer_simulate_backup_execds.
+# The local configuration of the backup's qmaster is named after this cluster's qmaster host
+# from then on, which is why the configurations are adapted after it.
 #
 # A backup carries the execd_spool_dir and gid_range of the cluster it was taken on, in the
 # global configuration and in the local configurations. Loaded as stored, the execds of this
@@ -494,6 +683,18 @@ proc installer_adapt_backup_to_cluster {backup_dir {dry_run 0}} {
 
    set attribs {execd_spool_dir gid_range}
    set changes {}
+
+   # the simulated hosts first, they rename the local configuration of the backup's qmaster
+   set host_changes {}
+   foreach step {installer_map_backup_sim_hosts installer_simulate_backup_execds} {
+      set step_changes [$step $backup_dir $dry_run]
+      if {$step_changes eq "-1"} {
+         return -1
+      }
+      if {$step_changes ne ""} {
+         lappend host_changes $step_changes
+      }
+   }
 
    if {[get_config global_conf "global"] != 0} {
       return -1
@@ -542,7 +743,7 @@ proc installer_adapt_backup_to_cluster {backup_dir {dry_run 0}} {
       ts_log_severe "$script failed on $backup_dir:\n$output"
       return -1
    }
-   set output [string trim $output]
+   set output [string trim [join [concat $host_changes [list $output]] "\n"]]
    if {$output ne "" && !$dry_run} {
       ts_log_fine "adapted $backup_dir to this cluster:\n$output"
    }
@@ -552,8 +753,8 @@ proc installer_adapt_backup_to_cluster {backup_dir {dry_run 0}} {
 ## @brief load cluster configuration from backup
 #
 # A backup other than the cluster's own reference is loaded from a copy that carries this
-# cluster's execd_spool_dir and gid_range, see installer_adapt_backup_to_cluster. The backup
-# itself is never changed.
+# cluster's hosts in place of its simulated hosts, and its execd_spool_dir and gid_range, see
+# installer_adapt_backup_to_cluster. The backup itself is never changed.
 #
 # @param backup_dir directory where the backup is stored, default is the own reference returned by
 #                   installer_get_backup_dir
