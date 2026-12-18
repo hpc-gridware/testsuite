@@ -46,12 +46,11 @@
 # assumption that the installer happens never to add them - true today, but an
 # assumption about a component this check does not control.
 #
-# The fixture's nine names are foreign hosts that do resolve to real machines on
-# this network, so an unmodified load hands them admin and submit rights until
-# the cleanup reinstalls. That is explicitly fine here (owner, 2026-08-07: the
-# lab is safe, making any host an admin or submit host is not a concern) and is
-# NOT why the lists are rewritten - manop_userset_migration loads the same
-# fixture unmodified for exactly that reason.
+# The fixture's own names are simulated hosts (sim-eh-NNNNN, CS-3607), which the
+# load maps to this cluster's domain and qmaster host; they belong to no real
+# machine, so loading them unmodified would be harmless as well. That is NOT why
+# the lists are rewritten - manop_userset_migration loads the same fixture
+# unmodified.
 #
 # HOW STRONG the evidence is depends on the cluster, and on this one it is thin:
 # host_conf_get_cluster_hosts() minus the current admin (or submit) host list

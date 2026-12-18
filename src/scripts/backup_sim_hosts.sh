@@ -34,7 +34,10 @@
 #      to it, so a host gets the same number in every backup, also in one converted later. The
 #      form of the name is kept: host-0004.lab.bablick.de becomes sim-eh-00001.lab.bablick.de,
 #      a name without domain becomes sim-eh-00001. Run it on every new reference backup before
-#      it is checked in. Hosts that are simulated already are left alone.
+#      it is checked in. Hosts that are simulated already are left alone. The values of the
+#      testsuite installation the backup was taken from that name a person or a private path
+#      are normalised as well, see normalize: administrator_mail and mailer of the global and
+#      the local configurations get the values all references carry.
 #
 #   backup_sim_hosts.sh hosts <backup_dir>
 #      Print the hosts of the backup, one per line: the qmaster (cell/act_qmaster) first,
@@ -82,8 +85,9 @@ replace_file() {
 #
 # Host names stand in the host lists (admin_hosts, submit_hosts, cell/act_qmaster,
 # cell/shadow_masters, the hostlist of host groups and cluster queues), in the host specific
-# values of cluster queues ([host=value]) and in the names of the files below execution/ and
-# configurations/. Host groups (@name), global, template and NONE are no hosts.
+# values of cluster queues ([host=value]), in the host filters of resource quota sets and in the
+# names of the files below execution/ and configurations/. Host groups (@name), global,
+# template, "*" and NONE are no hosts.
 #
 # @param $1 the backup directory
 # @return 0, the hosts are printed one per line, the qmaster first
@@ -98,6 +102,21 @@ list_hosts() {
       for sub in execution configurations; do
          if [ -d "$dir/$sub" ]; then
             ls "$dir/$sub"
+         fi
+      done
+      for f in "$dir"/resource_quotas/*; do
+         if [ -f "$f" ]; then
+            # a limit rule filters hosts with "hosts {name,...}" or "hosts name", "!" negates
+            awk '{
+               for (i = 1; i < NF; i++) {
+                  if ($i == "hosts") {
+                     n = split($(i + 1), w, /[{}!,]+/)
+                     for (j = 1; j <= n; j++) {
+                        print w[j]
+                     }
+                  }
+               }
+            }' "$f"
          fi
       done
       for f in "$dir"/hostgroups/* "$dir"/cqueues/*; do
@@ -126,7 +145,7 @@ list_hosts() {
       done
    } | awk '
       { name = $1 }
-      name == "" || name ~ /^@/ || name == "global" || name == "template" { next }
+      name == "" || name ~ /^@/ || name == "global" || name == "template" || name == "*" { next }
       toupper(name) == "NONE" { next }
       !(name in seen) { seen[name] = 1; print name }'
 }
@@ -201,6 +220,39 @@ rename_hosts() {
    done
 }
 
+# the values normalize gives every reference backup
+ref_admin_mail="ebablick@hpc-gridware.com"
+ref_mailer="/bin/mail"
+
+## @brief give a backup the mail settings all reference backups carry
+#
+# A testsuite installation sets administrator_mail to the address of the person running it
+# and mailer to a script below its results directory. A backup taken from it would carry both
+# into the repository, so administrator_mail (if set) and mailer (if set) of every
+# configuration get the values of the existing references.
+#
+# @param $1 the backup directory
+# @return 0 on success, exits with 1 on a write error
+normalize() {
+   for file in "$1"/configurations/*; do
+      if [ ! -f "$file" ]; then
+         continue
+      fi
+      if ! awk -v mail="$ref_admin_mail" -v mailer="$ref_mailer" '
+            ($1 == "administrator_mail" && tolower($2) != "none" && $2 != mail) ||
+            ($1 == "mailer" && $2 != mailer) { found = 1 }
+            END { exit !found }' "$file"; then
+         continue
+      fi
+      echo "${file#$1/}: administrator_mail and mailer normalised"
+      awk -v mail="$ref_admin_mail" -v mailer="$ref_mailer" '
+         $1 == "administrator_mail" && tolower($2) != "none" { printf "%-28s %s\n", $1, mail; next }
+         $1 == "mailer" { printf "%-28s %s\n", $1, mailer; next }
+         { print }' "$file" > "$file.normalize.$$"
+      replace_file "$file" "$file.normalize.$$"
+   done
+}
+
 ## @brief replace the real hosts of backups by simulated hosts
 #
 # The map file has one line per host, "<number> <name>", comments start with "#". The
@@ -241,6 +293,7 @@ convert() {
       if [ -n "$pairs" ]; then
          rename_hosts 0 "$dir" $pairs
       fi
+      normalize "$dir"
    done
 }
 

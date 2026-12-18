@@ -564,6 +564,10 @@ proc installer_map_backup_sim_hosts {backup_dir {dry_run 0}} {
 
    set backup_qmaster [string trim [start_remote_prog $hostname $CHECK_USER "cat" \
                                     "$backup_dir/cell/act_qmaster"]]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot read the qmaster of backup $backup_dir:\n$backup_qmaster"
+      return -1
+   }
    set master [resolve_host $ts_config(master_host) 1]
    set dot [string first "." $master]
    if {$dot > 0} {
