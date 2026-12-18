@@ -1,0 +1,271 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3521: sge_qmaster moves the delete time of an automatically created user
+#
+#   - when the user submits another job,
+#   - and every minute while the user has jobs.
+#
+# Both changes were made in memory only. They reached the spool only because sge_qmaster re-spooled
+# every user and project on shutdown. Without that re-spool, a restarted sge_qmaster went back to
+# the spooled delete time and could delete an active auto user, together with its usage, too early.
+#
+# The check moves the delete time of an auto user both ways, restarts sge_qmaster normally and
+# expects the moved delete time after the restart. For the submit case it also expects that the
+# user is not deleted once the old delete time has passed.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+
+set check_name           "issue_3521"
+set check_category       "BUG QMASTER VERIFIED"
+set check_description(0) "the moved delete time of an auto user survives a qmaster restart"
+
+set check_needs          "init_core_system"
+
+# the auto user submits its jobs as a second user
+set check_root_access_needs "yes"
+
+set check_setup_function issue_3521_setup
+set check_cleanup_function issue_3521_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3521_submit_moves_delete_time"
+lappend check_functions "issue_3521_running_jobs_move_delete_time"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief remember the configuration and enable auto users
+#
+# @return 0 on success, 99 when the check cannot run here
+proc issue_3521_setup {} {
+   global CHECK_USER CHECK_FIRST_FOREIGN_SYSTEM_USER
+   global issue_3521_user issue_3521_config_backup
+
+   if {$CHECK_FIRST_FOREIGN_SYSTEM_USER == "" || $CHECK_FIRST_FOREIGN_SYSTEM_USER == $CHECK_USER} {
+      ts_log_config "this check needs a second user - first_foreign_user is not configured"
+      return 99
+   }
+   set issue_3521_user $CHECK_FIRST_FOREIGN_SYSTEM_USER
+
+   get_config issue_3521_config_backup
+   set new_config(enforce_user) "auto"
+   if {[set_config new_config] < 0} {
+      ts_log_config "cannot set enforce_user to auto"
+      return 99
+   }
+
+   return 0
+}
+
+## @brief remove the jobs and the auto user, restore the configuration
+#
+# @return none
+proc issue_3521_cleanup {} {
+   global issue_3521_user issue_3521_config_backup
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+
+   if {[info exists issue_3521_user]} {
+      del_user $issue_3521_user "" "" 0
+   }
+   if {[info exists issue_3521_config_backup]} {
+      reset_config issue_3521_config_backup
+   }
+
+   unset -nocomplain issue_3521_user issue_3521_config_backup
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief set auto_user_delete_time in the global configuration
+#
+# @param seconds the new auto_user_delete_time
+# @return 1 on success, 0 on failure (reported via ts_log_severe)
+proc issue_3521_set_delete_time {seconds} {
+   set new_config(auto_user_delete_time) $seconds
+   if {[set_config new_config] < 0} {
+      ts_log_severe "cannot set auto_user_delete_time to $seconds"
+      return 0
+   }
+   return 1
+}
+
+## @brief the delete time of a user
+#
+# @param user the user
+# @return the delete time in microseconds, -1 when the user does not exist
+proc issue_3521_delete_time {user} {
+   if {[get_user $user user_config "" "" 0] < 0} {
+      return -1
+   }
+   return $user_config(delete_time)
+}
+
+## @brief delete the auto user, so that the next job of it creates it again
+#
+# @return 1 on success, 0 on failure (reported via ts_log_severe)
+proc issue_3521_remove_user {} {
+   global issue_3521_user
+
+   del_user $issue_3521_user "" "" 0
+   if {[issue_3521_delete_time $issue_3521_user] >= 0} {
+      ts_log_severe "cannot delete user $issue_3521_user"
+      return 0
+   }
+   return 1
+}
+
+## @brief submit a held job as the auto user
+#
+# @param name the job name
+# @return the job id, or a value <= 0 on failure (reported by submit_job)
+proc issue_3521_submit {name} {
+   global issue_3521_user
+
+   return [submit_job "-h -b y -o /dev/null -j y -N $name /bin/true" 1 60 "" $issue_3521_user]
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief a second submit moves the delete time, the moved delete time survives a restart
+#
+# The user is created with an auto_user_delete_time of 60 seconds. The second job is submitted
+# with one hour, so the delete time moves an hour ahead. Both jobs are deleted again: a user
+# without jobs keeps its delete time. After the restart, the old delete time and one run of the
+# minutely cleanup have passed; the user must still exist.
+#
+# @return none (reports failures via ts_log_severe)
+proc issue_3521_submit_moves_delete_time {} {
+   global issue_3521_user
+
+   if {![issue_3521_remove_user] || ![issue_3521_set_delete_time 60]} {
+      return
+   }
+
+   set job_id [issue_3521_submit "cs3521a"]
+   if {$job_id <= 0} {
+      return
+   }
+   delete_job $job_id 1
+   set first [issue_3521_delete_time $issue_3521_user]
+   if {$first <= 0} {
+      ts_log_severe "the job did not create the auto user $issue_3521_user (delete_time $first)"
+      return
+   }
+
+   if {![issue_3521_set_delete_time 3600]} {
+      return
+   }
+   set job_id [issue_3521_submit "cs3521b"]
+   if {$job_id <= 0} {
+      return
+   }
+   delete_job $job_id 1
+   set moved [issue_3521_delete_time $issue_3521_user]
+   if {$moved <= $first} {
+      ts_log_severe "the second job did not move the delete time of $issue_3521_user:\
+                     $first before, $moved after"
+      return
+   }
+   ts_log_fine "delete time of $issue_3521_user moved from $first to $moved"
+
+   shutdown_and_restart_qmaster
+   set restarted [clock seconds]
+
+   set after [issue_3521_delete_time $issue_3521_user]
+   if {$after != $moved} {
+      ts_log_severe "the delete time of $issue_3521_user did not survive the restart:\
+                     $moved before, $after after (created with $first)"
+      return
+   }
+
+   # The cleanup runs every 60 seconds, the first time 60 seconds after the start. Wait until a
+   # run has happened after the old delete time.
+   set first_seconds [expr {$first / 1000000}]
+   set wait_until [expr {max($first_seconds, $restarted) + 75}]
+   set wait [expr {$wait_until - [clock seconds]}]
+   if {$wait > 0} {
+      sleep_for_seconds $wait "waiting for the auto user cleanup after the old delete time"
+   }
+   if {[issue_3521_delete_time $issue_3521_user] < 0} {
+      ts_log_severe "the auto user $issue_3521_user was deleted after the restart, at its old\
+                     delete time - the moved delete time was not spooled"
+   }
+}
+
+## @brief the cleanup moves the delete time of a user with jobs, it survives a restart
+#
+# The user keeps a held job until the minutely cleanup has moved its delete time. The job is
+# deleted before the delete time is read, so that it does not move again until the restart.
+#
+# @return none (reports failures via ts_log_severe)
+proc issue_3521_running_jobs_move_delete_time {} {
+   global issue_3521_user
+
+   if {![issue_3521_remove_user] || ![issue_3521_set_delete_time 3600]} {
+      return
+   }
+
+   set job_id [issue_3521_submit "cs3521c"]
+   if {$job_id <= 0} {
+      return
+   }
+   set first [issue_3521_delete_time $issue_3521_user]
+   if {$first <= 0} {
+      ts_log_severe "the job did not create the auto user $issue_3521_user (delete_time $first)"
+      delete_job $job_id 1
+      return
+   }
+
+   set end [expr {[clock seconds] + 150}]
+   while {[issue_3521_delete_time $issue_3521_user] == $first && [clock seconds] < $end} {
+      sleep_for_seconds 10
+   }
+   delete_job $job_id 1
+
+   set moved [issue_3521_delete_time $issue_3521_user]
+   if {$moved <= $first} {
+      ts_log_severe "the auto user cleanup did not move the delete time of $issue_3521_user\
+                     within 150 seconds: $first before, $moved after"
+      return
+   }
+   ts_log_fine "delete time of $issue_3521_user moved from $first to $moved"
+
+   shutdown_and_restart_qmaster
+
+   set after [issue_3521_delete_time $issue_3521_user]
+   if {$after != $moved} {
+      ts_log_severe "the delete time of $issue_3521_user did not survive the restart:\
+                     $moved before, $after after (created with $first)"
+   }
+}
