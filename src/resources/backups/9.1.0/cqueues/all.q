@@ -12,7 +12,7 @@ qtype                 BATCH INTERACTIVE
 ckpt_list             testcheckpointobject
 pe_list               make mytestpe
 rerun                 FALSE
-slots                 10,[al10-0-lx-amd64.fritz.box=20],[ce10-0-lx-amd64.fritz.box=80],[rh10-0-lx-amd64.fritz.box=20],[ro8-0-lx-amd64.fritz.box=40],[ro8-1-lx-amd64.fritz.box=40],[ro10-0-lx-amd64.fritz.box=20],[ub24-0-lx-amd64.fritz.box=40],[ub26-0-lx-amd64.fritz.box=20]
+slots                 10,[sim-eh-00008.fritz.box=20],[sim-eh-00009.fritz.box=80],[sim-eh-00010.fritz.box=20],[sim-eh-00012.fritz.box=40],[sim-eh-00013.fritz.box=40],[sim-eh-00011.fritz.box=20],[sim-eh-00014.fritz.box=40],[sim-eh-00007.fritz.box=20]
 tmpdir                /tmp/testsuite_8008
 shell                 /bin/sh
 prolog                NONE
