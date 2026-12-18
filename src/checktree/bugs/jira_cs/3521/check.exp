@@ -18,18 +18,20 @@
 ###########################################################################
 #___INFO__MARK_END_NEW__
 
-# CS-3521: sge_qmaster moves the delete time of an automatically created user
+# CS-3521: sge_qmaster changes the delete time of an automatically created user
 #
-#   - when the user submits another job,
-#   - and every minute while the user has jobs.
+#   - it moves it when the user submits another job,
+#   - it moves it every minute while the user has jobs (pending or running),
+#   - it sets it to 0, making the user a non auto user, when the user cannot be deleted because it
+#     is still referenced, e.g. by a share tree node.
 #
-# Both changes were made in memory only. They reached the spool only because sge_qmaster re-spooled
+# These changes were made in memory only. They reached the spool only because sge_qmaster re-spooled
 # every user and project on shutdown. Without that re-spool, a restarted sge_qmaster went back to
 # the spooled delete time and could delete an active auto user, together with its usage, too early.
 #
-# The check moves the delete time of an auto user both ways, restarts sge_qmaster normally and
-# expects the moved delete time after the restart. For the submit case it also expects that the
-# user is not deleted once the old delete time has passed.
+# The check changes the delete time of an auto user in each of these ways, restarts sge_qmaster
+# normally and expects the changed delete time after the restart. For the submit case it also
+# expects that the user is not deleted once the old delete time has passed.
 
 # define global variable in this namespace
 global check_name
@@ -53,7 +55,8 @@ set check_cleanup_function issue_3521_cleanup
 
 set check_functions {}
 lappend check_functions "issue_3521_submit_moves_delete_time"
-lappend check_functions "issue_3521_running_jobs_move_delete_time"
+lappend check_functions "issue_3521_pending_job_moves_delete_time"
+lappend check_functions "issue_3521_blocked_delete_resets_delete_time"
 
 # ---------------------------------------------------------------------------
 # setup / cleanup
@@ -90,6 +93,9 @@ proc issue_3521_cleanup {} {
 
    delete_all_jobs
    wait_for_end_of_all_jobs
+
+   # issue_3521_blocked_delete_resets_delete_time references the user in a share tree
+   del_sharetree "" "" 0
 
    if {[info exists issue_3521_user]} {
       del_user $issue_3521_user "" "" 0
@@ -225,14 +231,25 @@ proc issue_3521_submit_moves_delete_time {} {
 
 ## @brief the cleanup moves the delete time of a user with jobs, it survives a restart
 #
-# The user keeps a held job until the minutely cleanup has moved its delete time. The job is
-# deleted before the delete time is read, so that it does not move again until the restart.
+# The cleanup counts pending and running jobs alike, so a held (pending) job is enough and does
+# not depend on a free slot. It moves the delete time every minute, but spools it only when it
+# crosses a multiple of min(auto_user_delete_time / 2, 6 h). After a restart, the delete time may
+# therefore be older than the one in memory, by at most that bucket.
+#
+# With an auto_user_delete_time of 60 seconds the bucket is 30 seconds. The user keeps its job
+# until the delete time has moved by 60 seconds in all, so a boundary has been crossed at least
+# once. The job stays during the restart: without jobs, the user would be deleted a minute later.
+# After the restart the delete time must be a moved one, not the one the user was created with,
+# and must not be older than the one before the restart by more than the bucket.
 #
 # @return none (reports failures via ts_log_severe)
-proc issue_3521_running_jobs_move_delete_time {} {
+proc issue_3521_pending_job_moves_delete_time {} {
    global issue_3521_user
 
-   if {![issue_3521_remove_user] || ![issue_3521_set_delete_time 3600]} {
+   set delete_time 60
+   set bucket [expr {$delete_time / 2 * 1000000}]
+
+   if {![issue_3521_remove_user] || ![issue_3521_set_delete_time $delete_time]} {
       return
    }
 
@@ -247,16 +264,16 @@ proc issue_3521_running_jobs_move_delete_time {} {
       return
    }
 
-   set end [expr {[clock seconds] + 150}]
-   while {[issue_3521_delete_time $issue_3521_user] == $first && [clock seconds] < $end} {
+   set end [expr {[clock seconds] + 200}]
+   while {[issue_3521_delete_time $issue_3521_user] - $first < 2 * $bucket && [clock seconds] < $end} {
       sleep_for_seconds 10
    }
-   delete_job $job_id 1
-
    set moved [issue_3521_delete_time $issue_3521_user]
-   if {$moved <= $first} {
-      ts_log_severe "the auto user cleanup did not move the delete time of $issue_3521_user\
-                     within 150 seconds: $first before, $moved after"
+   if {$moved - $first < 2 * $bucket} {
+      ts_log_severe "the auto user cleanup did not move the delete time of $issue_3521_user by\
+                     [expr {2 * $bucket / 1000000}] seconds within 200 seconds: $first before,\
+                     $moved after"
+      delete_job $job_id 1
       return
    }
    ts_log_fine "delete time of $issue_3521_user moved from $first to $moved"
@@ -264,8 +281,64 @@ proc issue_3521_running_jobs_move_delete_time {} {
    shutdown_and_restart_qmaster
 
    set after [issue_3521_delete_time $issue_3521_user]
-   if {$after != $moved} {
-      ts_log_severe "the delete time of $issue_3521_user did not survive the restart:\
-                     $moved before, $after after (created with $first)"
+   delete_job $job_id 1
+   if {$after <= $first || $moved - $after > $bucket} {
+      ts_log_severe "the delete time of $issue_3521_user did not survive the restart within the\
+                     tolerance of [expr {$bucket / 1000000}] seconds: $moved before, $after after\
+                     (created with $first)"
+   }
+}
+
+## @brief a user that cannot be deleted becomes a non auto user, also after a restart
+#
+# The user is created with an auto_user_delete_time of 60 seconds and referenced by a share tree
+# node, so that the cleanup cannot delete it once the delete time has passed and sets the delete
+# time to 0 instead. After a restart, the delete time must still be 0: with the old delete time,
+# the user would be deleted together with its usage as soon as the share tree node is gone.
+#
+# @return none (reports failures via ts_log_severe)
+proc issue_3521_blocked_delete_resets_delete_time {} {
+   global issue_3521_user
+
+   if {![issue_3521_remove_user] || ![issue_3521_set_delete_time 60]} {
+      return
+   }
+
+   set job_id [issue_3521_submit "cs3521d"]
+   if {$job_id <= 0} {
+      return
+   }
+   delete_job $job_id 1
+   set first [issue_3521_delete_time $issue_3521_user]
+   if {$first <= 0} {
+      ts_log_severe "the job did not create the auto user $issue_3521_user (delete_time $first)"
+      return
+   }
+
+   stree_buffer_init stree
+   stree_buffer_add_node stree "/$issue_3521_user" 100
+   if {[stree_buffer_commit stree] < 0} {
+      ts_log_severe "cannot add a share tree node for $issue_3521_user"
+      return
+   }
+
+   # the cleanup runs every 60 seconds: wait for a run after the delete time has passed
+   set end [expr {$first / 1000000 + 150}]
+   while {[issue_3521_delete_time $issue_3521_user] != 0 && [clock seconds] < $end} {
+      sleep_for_seconds 10
+   }
+   set reset [issue_3521_delete_time $issue_3521_user]
+   if {$reset != 0} {
+      ts_log_severe "the auto user cleanup did not make $issue_3521_user a non auto user:\
+                     delete_time $reset (created with $first)"
+      return
+   }
+
+   shutdown_and_restart_qmaster
+
+   set after [issue_3521_delete_time $issue_3521_user]
+   if {$after != 0} {
+      ts_log_severe "$issue_3521_user is an auto user again after the restart: delete_time $after\
+                     instead of 0 (created with $first)"
    }
 }
