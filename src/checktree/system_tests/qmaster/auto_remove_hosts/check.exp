@@ -30,9 +30,10 @@
 #   the count, a later run removes the host once AUTO_REMOVE_HOSTS_AFTER has passed.
 # The scenarios in which a host must stay do not wait for a fixed timeout: a host with jobs is
 # reported by the master daemon on every run of the removal, and the level waits for two such
-# reports. Where nothing is reported (a host added by hand, the removal switched off), the level
-# waits until the removal has run at least twice after the time at which the host would have been
-# removed.
+# reports. For a host added by hand the level waits for two runs of the removal after the time at
+# which the host would have been removed: from 9.2 on the master daemon logs every run while the
+# removal is switched on (CS-3606). Where nothing is logged (before 9.2, the removal switched off),
+# the level watches the host until the removal would have run at least twice after that time.
 #
 # Every level uses the same non-cluster host. Levels of different clusters running at the same
 # time do not disturb each other there: each execution daemon runs from its own product root on
@@ -335,25 +336,75 @@ proc auto_remove_hosts_wait_for_removal {host expected timeout} {
 
 ## @brief watch a host which must stay until the removal has run twice past its deadline
 #
-# Nothing in the master daemon tells that the removal ran and left a host alone when the host was
-# added by hand or the removal is switched off. The bound is therefore computed: the time at which
-# the host became unknown, the configured time, two runs of the removal, and a margin. The window
-# is not scaled: it is an observation window, stretching it changes nothing but the duration.
+# Where the master daemon logs every run of the removal, the level waits for two such messages
+# after the deadline, the time at which a defective removal would remove the host, and checks
+# afterwards that the host is still there. The fixed bound - the deadline, two runs of the removal
+# and a margin - is then only the timeout, and missing messages are an error.
+#
+# Where nothing is logged - before 9.2, or with the removal switched off, which logs nothing - the
+# fixed bound is the observation window itself. That window is not scaled: stretching it changes
+# nothing but the duration.
 #
 # @param since the time at which the host became unknown, in seconds
 # @param remove_after the time after which a defective removal would remove the host, in seconds
-# @return 1 if the host was removed within the window, 0 if it stayed
-proc auto_remove_hosts_wait_must_stay {since remove_after} {
+# @param logged 1 if the removal is switched on, so that its runs are logged, 0 if it is off
+# @return 1 if the host was removed, 0 if it stayed
+proc auto_remove_hosts_wait_must_stay {since remove_after {logged 1}} {
    global auto_remove_hosts_host auto_remove_hosts_interval
 
-   set end_time [expr {$since + $remove_after + 2 * $auto_remove_hosts_interval + 30}]
-   set window [expr {max(0, $end_time - [clock seconds])}]
-   ts_log_fine "watching host $auto_remove_hosts_host for $window more seconds"
+   set deadline [expr {$since + $remove_after}]
+   set end_time [expr {$deadline + 2 * $auto_remove_hosts_interval + 30}]
 
-   ts_no_timeout_scaling {
-      set ret [auto_remove_hosts_wait_for_removal $auto_remove_hosts_host 0 $window]
+   if {!$logged || ![auto_remove_hosts_runs_are_logged]} {
+      set window [expr {max(0, $end_time - [clock seconds])}]
+      ts_log_fine "watching host $auto_remove_hosts_host for $window more seconds"
+
+      ts_no_timeout_scaling {
+         set ret [auto_remove_hosts_wait_for_removal $auto_remove_hosts_host 0 $window]
+      }
+      return $ret
    }
-   return $ret
+
+   # only the runs after the deadline count; a removal before it is caught by the check below
+   set wait [expr {$deadline - [clock seconds]}]
+   if {$wait > 0} {
+      ts_log_fine "waiting $wait seconds for the deadline of host $auto_remove_hosts_host"
+      sleep_for_seconds $wait
+   }
+   set runs_before [auto_remove_hosts_run_messages]
+   if {$runs_before < 0} {
+      return 0
+   }
+
+   set timeout [ts_scale_timeout [expr {$end_time - $deadline}]]
+   set stop_time [expr {[clock seconds] + $timeout}]
+   set runs 0
+   while 1 {
+      set count [auto_remove_hosts_run_messages]
+      if {$count < 0} {
+         return 0
+      }
+      set runs [expr {$count - $runs_before}]
+
+      # the message closes a run, so a host which that run removed is gone by now
+      if {[get_exechost_list host_list "" "" 0] == 0 &&
+          ![auto_remove_hosts_host_in_list $host_list $auto_remove_hosts_host]} {
+         return 1
+      }
+      if {$runs >= 2} {
+         ts_log_fine "host $auto_remove_hosts_host stayed through $runs runs of the removal after\
+                      its deadline"
+         return 0
+      }
+      if {[clock seconds] >= $stop_time} {
+         break
+      }
+      sleep_for_seconds 10
+   }
+
+   ts_log_severe "the master daemon logged $runs runs of the automatic removal within $timeout\
+                  seconds after the deadline of host $auto_remove_hosts_host, expected at least 2"
+   return 0
 }
 
 ## @brief check if a host is part of a list of host names
@@ -503,9 +554,10 @@ proc auto_remove_hosts_verify_aftermath {} {
    }
 }
 
-## @brief count the messages of the master daemon about the non-cluster host
+## @brief count the messages of the master daemon about the non-cluster host or the removal runs
 #
-# @param macro the message macro, with the host name as its last parameter
+# @param macro the message macro, with the host name as its last parameter, or
+#              MSG_AUTOREMOVEHOSTS_RUN_UU, which names no host
 # @param what  what the message says, for the log
 # @return the number of such messages in the messages file of the master daemon, -1 if the file
 #         cannot be read
@@ -515,7 +567,11 @@ proc auto_remove_hosts_count_messages {macro what} {
 
    # the master daemon logs the name the way it stores host names, with or without domain
    set short_name [lindex [split $auto_remove_hosts_host "."] 0]
-   if {$macro == "MSG_HOST_FORGOTTENINHOSTCACHE_IS"} {
+   set subject "$what $auto_remove_hosts_host"
+   if {$macro == "MSG_AUTOREMOVEHOSTS_RUN_UU"} {
+      set pattern [translate_macro $macro "*" "*"]
+      set subject $what
+   } elseif {$macro == "MSG_HOST_FORGOTTENINHOSTCACHE_IS"} {
       set pattern [translate_macro $macro "*" "${short_name}*"]
    } else {
       set pattern [translate_macro $macro "${short_name}*"]
@@ -534,7 +590,7 @@ proc auto_remove_hosts_count_messages {macro what} {
          incr count
       }
    }
-   ts_log_fine "$count messages about $what $auto_remove_hosts_host"
+   ts_log_fine "$count messages about $subject"
    return $count
 }
 
@@ -560,6 +616,27 @@ proc auto_remove_hosts_cache_messages {} {
 proc auto_remove_hosts_busy_messages {} {
    return [auto_remove_hosts_count_messages "MSG_AUTOREMOVEHOSTS_BUSY_S" \
                                             "keeping for its running jobs"]
+}
+
+## @brief whether the master daemon logs every run of the automatic removal
+#
+# From 9.2 on (CS-3606) every run while AUTO_REMOVE_HOSTS_AFTER is switched on ends with an info
+# message; a switched off removal logs nothing.
+#
+# @return 1 if the version under test logs the runs, 0 if it does not
+proc auto_remove_hosts_runs_are_logged {} {
+   return [is_version_in_range "9.2.0"]
+}
+
+## @brief count the messages of the master daemon about a run of the automatic removal
+#
+# Only call it when auto_remove_hosts_runs_are_logged says that the runs are logged.
+#
+# @return the number of such messages in the messages file of the master daemon, -1 if the file
+#         cannot be read
+proc auto_remove_hosts_run_messages {} {
+   return [auto_remove_hosts_count_messages "MSG_AUTOREMOVEHOSTS_RUN_UU" \
+                                            "runs of the automatic removal"]
 }
 
 ## @brief check that the master daemon dropped the host from its host name cache
@@ -889,7 +966,8 @@ proc auto_remove_hosts_switched_off {remove_after} {
    shutdown_system_daemon $auto_remove_hosts_host "execd"
    set since [auto_remove_hosts_wait_for_unknown]
    if {$since >= 0} {
-      if {[auto_remove_hosts_wait_must_stay $since $auto_remove_hosts_after]} {
+      # a switched off removal logs nothing, so its runs cannot be waited for
+      if {[auto_remove_hosts_wait_must_stay $since $auto_remove_hosts_after 0]} {
          ts_log_severe "host $auto_remove_hosts_host was removed although the automatic removal\
                         is switched off"
       } else {
