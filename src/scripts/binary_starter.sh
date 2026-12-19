@@ -35,10 +35,12 @@ COUNT=$1
 BINARY=$2
 ARGUMENTS=$3
 
-if [ -f $BINARY ]; then
+# the output of the clients goes to /dev/null, so a binary that can't be run is reported here
+if [ -x "$BINARY" ]; then
   echo "found binary"
 else
-  echo "binary not found"
+  echo "$BINARY not found"
+  exit 1
 fi
 
 echo "starting $COUNT x $BINARY $ARGUMENTS:"

@@ -106,23 +106,23 @@ proc cl_throughput_setup_level {} {
    ts_log_fine "running test in runlevel $CHECK_ACT_LEVEL"
 }
 
-## @brief Stop the virtual clients of this cluster that are still running
+## @brief Stop the virtual clients and the virtual qmaster of this cluster that are still running
 #
 # A virtual gdi client which never got a connection to the virtual qmaster waits for one for 15
-# minutes, also after a failed cl_throughput_run(). Only the clients started with the port of
-# this cluster are stopped.
+# minutes, also after a failed cl_throughput_run(). A virtual qmaster left over would hold the
+# commd_port. Only the processes started with the port of this cluster are stopped.
 #
 # @return nothing
 proc cl_throughput_kill_clients {} {
    get_current_cluster_config_array ts_config
    global CHECK_USER
 
-   set pattern "test_virtual_(gdi|event)_client \[0-9\]+ $ts_config(commd_port) "
+   set pattern "test_virtual_(gdi_client|event_client|qmaster) \[0-9\]+ $ts_config(commd_port) "
    foreach host [lsort -unique [concat $ts_config(master_host) $ts_config(execd_nodes)]] {
       set output [start_remote_prog $host $CHECK_USER "pkill" "-f '$pattern'" prg_exit_state 60 0]
       # pkill: 0 some were stopped, 1 none was running
       if {$prg_exit_state == 0} {
-         ts_log_fine "stopped leftover virtual clients on host $host"
+         ts_log_fine "stopped leftover virtual clients or qmaster on host $host"
       } elseif {$prg_exit_state != 1} {
          ts_log_fine "pkill of the virtual clients on host $host failed ($prg_exit_state):\n$output"
       }
