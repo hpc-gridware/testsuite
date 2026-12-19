@@ -35,7 +35,7 @@ global check_version_range
 # HOST (and JOB) consumable as soon as the limit can be granted once, and
 # parallel_check_and_debit_rqs_slots() debits slots from that, so the limit never
 # runs out while the job is spread over further hosts. A limit of 1 then admits a
-# job on 2 hosts, and qquota shows a usage of 2/1 (GS-115).
+# job on 2 hosts, and qquota shows a usage of 2/1 (CS-3608).
 #
 # The check does not require such a job to stay pending: the PE uses
 # $round_robin, and a scheduler that counts the bookings per host may as well put
@@ -60,6 +60,8 @@ lappend check_functions "rqs_hc_int_one_job"
 lappend check_functions "rqs_hc_rsmap_one_job"
 lappend check_functions "rqs_hc_int_several_jobs"
 lappend check_functions "rqs_hc_int_reservation"
+lappend check_functions "rqs_hc_int_scope_slave"
+lappend check_functions "rqs_hc_int_scope_master"
 lappend check_functions "rqs_hc_job_consumable_control"
 
 # ---------------------------------------------------------------------------
@@ -380,6 +382,59 @@ proc rqs_hc_int_reservation {} {
    }
    rqs_hc_several_jobs "rqshi, reservation" "-R y -l h_rt=600"
    reset_schedd_config
+}
+
+##
+# @brief A HOST consumable requested for the slave tasks only (-scope slave)
+#
+# The slave tasks book the complex on every host they run on, like a global
+# request does.
+proc rqs_hc_int_scope_slave {} {
+   if {![is_version_in_range "9.1.0"]} {
+      ts_log_config "-scope requests are available from 9.1.0 on, skipping"
+      return
+   }
+   if {[rqs_hc_set_limit "rqshi=1"] != 0} {
+      return
+   }
+   set job_ids [rqs_hc_submit 1 2 "rqshi" "-scope slave"]
+   if {$job_ids == {}} {
+      return
+   }
+   rqs_hc_settle $job_ids
+   rqs_hc_evaluate "rqshi, scope slave" "rqshi" 1 $job_ids 1
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+}
+
+##
+# @brief A HOST consumable requested for the master task only (-scope master)
+#
+# Only the master task books the complex, once, so the limit 1 must not keep a
+# job from running that needs both hosts (6 slots, 4 per queue instance).
+proc rqs_hc_int_scope_master {} {
+   if {![is_version_in_range "9.1.0"]} {
+      ts_log_config "-scope requests are available from 9.1.0 on, skipping"
+      return
+   }
+   if {[rqs_hc_set_limit "rqshi=1"] != 0} {
+      return
+   }
+   set job_ids [rqs_hc_submit 1 6 "rqshi" "-scope master"]
+   if {$job_ids == {}} {
+      return
+   }
+   rqs_hc_settle $job_ids
+   set running [rqs_hc_evaluate "rqshi, scope master" "rqshi" 1 $job_ids 0]
+   if {$running != 1} {
+      set qstat_output [start_sge_bin "qstat" "-j [lindex $job_ids 0]"]
+      ts_log_severe "rqshi, scope master: the job requests rqshi=1 for its master task only and\
+                     has to run with the limit rqshi=1, but it does not:\n$qstat_output"
+   }
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
 }
 
 ##
