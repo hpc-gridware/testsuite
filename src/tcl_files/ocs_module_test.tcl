@@ -39,7 +39,7 @@ set module_tests_with_report {test_comm_xml_parse test_comm_loopback test_sgeobj
                               test_uti_cpp_features test_uti_exception test_sgeobj_AnswerException
                               test_sgeobj_unique_keys test_sgeobj_priority_key
                               test_sgeobj_priority_data test_sgeobj_sharetree_index test_sgeobj_sharetree_auto_users
-                              test_mir_priority_events
+                              test_sgeobj_sharetree_path test_mir_priority_events
                               test_mir_subscribe_error
                               test_mir_initial_events
                               test_sched_ticket_orders test_evm_event_payload
