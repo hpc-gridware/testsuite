@@ -106,17 +106,39 @@ proc cl_throughput_setup_level {} {
    ts_log_fine "running test in runlevel $CHECK_ACT_LEVEL"
 }
 
+## @brief Bring the complete core system back: qmaster and all execds
+#
+# cl_throughput_shutdown_sge() stops the cluster and only the last check function,
+# cl_throughput_startup_sge(), starts it again. When a check function in between fails, the
+# cluster is still down here. Without a qmaster the whole core system is started; otherwise
+# every execd that is not running is started. Nothing is started when everything runs. Then
+# all queues have to report load, so that the next check finds a usable cluster.
+#
+# @return nothing
 proc cl_throughput_cleanup {} {
    global ts_config
 
    if {[is_qmaster_alive $ts_config(master_host) [get_qmaster_spool_dir]] == 0} {
+      ts_log_fine "the qmaster is down, starting the core system"
       startup_core_system
+   } else {
+      foreach host $ts_config(execd_nodes) {
+         if {![is_execd_alive $host]} {
+            ts_log_fine "the execd on host $host is down, starting it"
+            startup_execd $host
+         }
+      }
    }
+   wait_for_load_from_all_queues 60
 }
 
+## @brief Stop the core system before the virtual qmaster runs on the qmaster port
+#
+# Can not be done in the setup function, because the testsuite checks for load values before it
+# starts the check functions. cl_throughput_cleanup() starts it again after a failure.
+#
+# @return nothing
 proc cl_throughput_shutdown_sge {} {
-   # can not be done in setup routine because testsuite checks for loadvalues
-   # before starting the test
    shutdown_core_system
 }
 
