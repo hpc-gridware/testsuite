@@ -11034,8 +11034,8 @@ proc ocs_read_heartbeat {host file} {
 #
 # With two or more shadowd hosts the qmaster spool directory has to be shared: the heartbeat
 # file read on the master host and on the shadowd host must match within 1. A heartbeat that
-# can't be read as a number is reported as a problem, not as a Tcl error, so that
-# startup_core_system() goes on with the execds.
+# can't be read as a number is reported with ts_log_severe and returned as the problem, not
+# raised as a Tcl error, so that startup_core_system() goes on with the execds.
 #
 # @param shadowd_host the name of the shadowd host
 # @return "" (empty string) if there are no problems, else a text describing the problem
@@ -11100,7 +11100,10 @@ proc check_shadowd_settings { shadowd_host } {
       foreach {var host} [list heartbeat1 $ts_config(master_host) heartbeat2 $test_host] {
          set $var [ocs_read_heartbeat $host $heartbeat_file]
          if {[set $var] == ""} {
-            return "heartbeat file $heartbeat_file could not be read as a number on host $host"
+            # a qmaster that doesn't write its heartbeat is a defect, not a setting of the host
+            set reason "heartbeat file $heartbeat_file could not be read as a number on host $host"
+            ts_log_severe $reason
+            return $reason
          }
       }
 
