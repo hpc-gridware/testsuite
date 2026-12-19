@@ -10997,24 +10997,48 @@ proc startup_shadowd {hostname {env_list ""}} {
 }
 
 
-#****** sge_procedures/check_shadowd_settings() *****************************
-#  NAME
-#     check_shadowd_settings() -- check if shadowd installation is supported
+## @brief Read the heartbeat file of the qmaster on a host as a number
 #
-#  SYNOPSIS
-#     check_shadowd_settings { shadowd_host }
+# A remote session can return text that is not the content of the file, e.g. the output of a
+# background process that still writes into the session. Such a read is retried, at most three
+# times in all.
 #
-#  FUNCTION
-#     This function is used to find out if the specified shadowd can be installed
-#     with the current testsuite/host settings
+# @param host the host to read the file on
+# @param file the full path of the heartbeat file
+# @return the heartbeat as a decimal number, "" when no read gave a number
+proc ocs_read_heartbeat {host file} {
+   global CHECK_USER
+
+   for {set i 0} {$i < 3} {incr i} {
+      if {$i > 0} {
+         after 1000
+      }
+      wait_for_remote_file $host $CHECK_USER $file
+      unset -nocomplain file_array
+      get_file_content $host $CHECK_USER $file file_array
+      set text ""
+      if {[info exists file_array(1)]} {
+         set text [string trim $file_array(1)]
+      }
+      if {[regexp {^[0-9]+$} $text]} {
+         scan $text "%d" value
+         ts_log_fine "heartbeat file read on host \"$host\": \"$value\""
+         return $value
+      }
+      ts_log_fine "heartbeat file $file read on host \"$host\" is not a number: \"$text\""
+   }
+   return ""
+}
+
+## @brief Check whether a shadowd can run on a host with the current testsuite and host settings
 #
-#  INPUTS
-#     shadowd_host - name of shadowd host
+# With two or more shadowd hosts the qmaster spool directory has to be shared: the heartbeat
+# file read on the master host and on the shadowd host must match within 1. A heartbeat that
+# can't be read as a number is reported as a problem, not as a Tcl error, so that
+# startup_core_system() goes on with the execds.
 #
-#  RESULT
-#     "" (empty string) if there are no problems
-#     "some error text" - if there are problems
-#*******************************************************************************
+# @param shadowd_host the name of the shadowd host
+# @return "" (empty string) if there are no problems, else a text describing the problem
 proc check_shadowd_settings { shadowd_host } {
    global CHECK_USER
    get_current_cluster_config_array ts_config
@@ -11072,22 +11096,16 @@ proc check_shadowd_settings { shadowd_host } {
       ts_log_fine "act_qmaster: \"$act_qmaster\""
 
 
-      # read heartbeat file on qmaster host
-      wait_for_remote_file $ts_config(master_host) $CHECK_USER $heartbeat_file
-      get_file_content $ts_config(master_host) $CHECK_USER $heartbeat_file file_array
-      set heartbeat1 [string trim $file_array(1)]
-      set heartbeat1 [string trimleft $heartbeat1 "0"]
-      ts_log_fine "heartbeat file read on host \"$ts_config(master_host)\": \"$heartbeat1\""
-
-      # read heartbeat file on shadowd host
-      wait_for_remote_file $test_host $CHECK_USER $heartbeat_file
-      get_file_content $test_host $CHECK_USER $heartbeat_file file_array
-      set heartbeat2 [string trim $file_array(1)]
-      set heartbeat2 [string trimleft $heartbeat2 "0"]
-      ts_log_fine "heartbeat file read on host \"$test_host\": \"$heartbeat2\""
+      # read the heartbeat file on the qmaster host and on the shadowd host
+      foreach {var host} [list heartbeat1 $ts_config(master_host) heartbeat2 $test_host] {
+         set $var [ocs_read_heartbeat $host $heartbeat_file]
+         if {[set $var] == ""} {
+            return "heartbeat file $heartbeat_file could not be read as a number on host $host"
+         }
+      }
 
       # diff the contents (allow max + 1)
-      set heart_diff [expr ( $heartbeat2 - $heartbeat1 ) ]
+      set heart_diff [expr {$heartbeat2 - $heartbeat1}]
       if { $heart_diff > 1 || $heart_diff < -1 } {
          return "heartbeat file diff error: heart_diff=$heart_diff - no nfs shared qmaster spool directory found"
       }
