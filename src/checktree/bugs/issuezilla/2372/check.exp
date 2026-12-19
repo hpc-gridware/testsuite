@@ -50,6 +50,7 @@ set check_description(0)  "Testing commlib enhancement for parameterlist feature
 set check_description(1)  "Testing commlib enhancement for parameterlist feature with disabled cl_ping, failing gdi request"
 set check_description(2)  "Testing commlib enhancement for parameterlist feature with enabled cl_ping and request which is successful after 2nd try"
 set check_description(3)  "Testing if scheduler is crashing when no qmaster_params are set"
+set check_description(4)  "Testing that gdi_timeout applies to the first request without gdi_retries (CS-3614)"
 
 # define test's dependencies
 set check_needs           "init_core_system"
@@ -64,10 +65,21 @@ lappend check_functions "issue_2372"
 
 # -------- local test procedures: initialization------------------------------
 
+## @brief set the commlib parameters of the level and restart qmaster with slow spooling
+#
+# Level 4 sets gdi_timeout without gdi_retries; a client applies it to its first request only from
+# 9.2.0 on (CS-3614), the level is reported unsupported before.
+#
+# @return 99 if the level is not supported by the version under test, else the result of startup_qmaster
 proc issue_2372_setup {} {
    global ts_config
    global CHECK_ACT_LEVEL
    global issue_2372_backup issue_2372_cl_ping issue_2372_gdi_timeout issue_2372_gdi_retries
+
+   if {$CHECK_ACT_LEVEL == 4 && ![is_version_in_range "9.2.0"]} {
+      ts_log_config "gdi_timeout applies to the first request without gdi_retries only from 9.2.0 on (CS-3614)"
+      return 99
+   }
 
    # we want to modify the global config - make a backup
    get_config issue_2372_backup
@@ -94,9 +106,18 @@ proc issue_2372_setup {} {
          set issue_2372_gdi_timeout 60
          set issue_2372_gdi_retries 0
       }
+      4 {
+         # qmaster answers after the 80 s of slow spooling, later than the default timeout of 60 s;
+         # every spooling operation sleeps, so leave room for more than one
+         set issue_2372_cl_ping "false"
+         set issue_2372_gdi_timeout 300
+         set issue_2372_gdi_retries ""
+      }
    }
 
-   if {$issue_2372_gdi_retries != 0} {
+   if {$issue_2372_gdi_retries == ""} {
+      set global_conf(qmaster_params) "gdi_timeout=$issue_2372_gdi_timeout"
+   } elseif {$issue_2372_gdi_retries != 0} {
       set global_conf(qmaster_params) "gdi_timeout=$issue_2372_gdi_timeout,gdi_retries=$issue_2372_gdi_retries,cl_ping=$issue_2372_cl_ping"
    } else {
       set global_conf(qmaster_params) "none"
@@ -133,6 +154,13 @@ proc issue_2372_cleanup {} {
 }
 
 
+## @brief submit a job while qmaster spools slowly and check how the client applies the commlib parameters
+#
+# Levels 0 and 1 expect the request to fail after gdi_retries timeouts, level 2 expects it to succeed after
+# some timeouts, level 3 expects it to fail after the default timeout, level 4 expects it to succeed without
+# a single timeout, because gdi_timeout is longer than the slow spooling.
+#
+# @return nothing, errors are reported with ts_log_severe
 proc issue_2372 {} {
    global ts_config CHECK_USER
    global CHECK_ACT_LEVEL
@@ -142,7 +170,8 @@ proc issue_2372 {} {
    #       The first output of gdi_timeout is the default value,
    #       only the second one is the configured value.
    #       Workaround this issue until it is fixed.
-   if {[config_has_product_feature "tls"] && $CHECK_ACT_LEVEL != 3} {
+   #       Fixed with CS-3614 in 9.2.0: the client applies gdi_timeout also when it arrives during the first wait.
+   if {[config_has_product_feature "tls"] && $CHECK_ACT_LEVEL != 3 && ![is_version_in_range "9.2.0"]} {
       set min_runs 1
    } else {
       set min_runs 0
@@ -223,7 +252,7 @@ proc issue_2372 {} {
    }
 
 
-   if {$CHECK_ACT_LEVEL == 2 || $CHECK_ACT_LEVEL == 3} {
+   if {$CHECK_ACT_LEVEL >= 2 && $CHECK_ACT_LEVEL <= 4} {
       set host [host_conf_get_suited_hosts 1 {lx-x86 lx-amd64 lx-ia64 lx24-x86 lx24-amd64 lx24-ia64 lx26-amd64 lx26-x86}]
       set user $CHECK_USER
       set arch [resolve_arch $host]
@@ -239,13 +268,15 @@ proc issue_2372 {} {
       get_qping_dump_output dump_handle
 
       ts_log_fine "doing qsub ..."
+      set qsub_start [clock seconds]
       set qping_closed 0
       set sp_id [open_remote_spawn_process $host $user $binary $args 0 "" envlist]
       set qsub_spawn_id [lindex $sp_id 1]
       set runs 0
       set gdi_timeout ""
       set cl_ping ""
-      set timeout 120
+      # qsub may print nothing while it waits for the answer
+      set timeout [expr max(120, $issue_2372_gdi_timeout + 60)]
       set error_text ""
       log_user 0
       set full_output ""
@@ -269,7 +300,7 @@ proc issue_2372 {} {
                   }
                   append full_output "$line\n"
                   if {[string match "*_exit_status_*" $line]} {
-                     if {$CHECK_ACT_LEVEL == 2} {
+                     if {$CHECK_ACT_LEVEL == 2 || $CHECK_ACT_LEVEL == 4} {
                         if {![string match "*:(0)*" $line]} {
                            append error_text "qsub was not successfull\noutput:\n$full_output"
                         }
@@ -334,6 +365,20 @@ proc issue_2372 {} {
 
       if {$error_text != ""} {
          ts_log_severe $error_text
+      }
+
+      if {$CHECK_ACT_LEVEL == 4} {
+         # the answer arrives within gdi_timeout, the wait must not have timed out once
+         if {$runs != 0} {
+            ts_log_severe "expected no gdi timeout with gdi_timeout=$issue_2372_gdi_timeout, got $runs runs"
+         }
+         # the request has to take longer than the default timeout, else the level proves nothing
+         set qsub_duration [expr [clock seconds] - $qsub_start]
+         ts_log_fine "qsub took $qsub_duration s"
+         if {$qsub_duration <= 60} {
+            ts_log_severe "qsub took $qsub_duration s, expected the slow spooling to delay it beyond 60 s"
+         }
+         return
       }
 
       if {$gdi_timeout != $issue_2372_gdi_timeout} {
