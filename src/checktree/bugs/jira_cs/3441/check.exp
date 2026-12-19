@@ -71,7 +71,7 @@ lappend check_functions "issue_3441_reschedule_on_deleted_host"
 # @return 0 on success, 99 when the check cannot run on this cluster
 proc issue_3441_setup {} {
    global issue_3441_host issue_3441_file issue_3441_groups issue_3441_deleted issue_3441_messages
-   global issue_3441_orphan_objects
+   global issue_3441_orphan_objects issue_3441_slots_backup
 
    set issue_3441_groups {}
    set issue_3441_deleted 0
@@ -104,6 +104,9 @@ proc issue_3441_setup {} {
       return 99
    }
 
+   # both jobs run on the host, the slot capacity of a host with a single core would hold only one
+   setup_host_slots_for_binding $issue_3441_host issue_3441_slots_backup
+
    set issue_3441_messages [get_qmaster_messages_file]
 
    return 0
@@ -114,7 +117,7 @@ proc issue_3441_setup {} {
 # @return none
 proc issue_3441_cleanup {} {
    global issue_3441_host issue_3441_file issue_3441_groups issue_3441_deleted issue_3441_messages
-   global issue_3441_orphan_objects
+   global issue_3441_orphan_objects issue_3441_slots_backup
 
    issue_3441_remove_orphan_objects
    delete_all_jobs 1 1
@@ -127,6 +130,9 @@ proc issue_3441_cleanup {} {
    }
    foreach group $issue_3441_groups {
       start_sge_bin "qconf" "-aattr hostgroup hostlist $issue_3441_host $group"
+   }
+   if {[info exists issue_3441_slots_backup]} {
+      cleanup_host_slots_for_binding issue_3441_slots_backup
    }
 
    # the execd reports the old runs again once its host is back, qmaster then has them killed
