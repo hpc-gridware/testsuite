@@ -372,9 +372,10 @@ proc qconf_addqueues_bulk {} {
    }
 }
 
-## @brief Delete all queues with one request instead of one per queue.
+## @brief Delete all queues with bulk requests instead of one per queue.
 #
-# cluster_delete_object_list() takes a name list for -dq where the product
+# cluster_delete_object_list() sends the names in chunks of
+# cluster_bulk_chunk_size() per -dq request where the product
 # supports it (ge_has_feature "delete-object-lists") and falls back to a loop
 # otherwise, so it stays correct on an older product even though this level is
 # only reached on 9.2+.
@@ -387,7 +388,7 @@ proc qconf_removequeues_bulk {} {
       return
    }
 
-   ts_log_fine "deleting [llength $qconf_arq_queues] queues with one qconf -dq request"
+   ts_log_fine "deleting [llength $qconf_arq_queues] queues with bulk qconf -dq requests"
    if {![cluster_delete_object_list "-dq" $qconf_arq_queues "queue"]} {
       ts_log_severe "bulk delete of [llength $qconf_arq_queues] queues failed"
    }

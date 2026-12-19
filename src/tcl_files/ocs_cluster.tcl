@@ -31,12 +31,31 @@ proc cluster_bulk_timeout {count} {
    return [expr {60 + $count / 10}]
 }
 
-###
-# @brief delete a list of objects with a single qconf request
+## @brief maximum number of objects the bulk helpers send in one request
+#
+# The qconf client waits for the answer of one request at most gdi_timeout
+# seconds (qmaster_params, default 60). qmaster spends about 15 to 20 ms per
+# added or deleted cluster queue on spooling alone (CS-3325), so 8000 queues in
+# one request exceed the default timeout even with linear cost. Larger sets are
+# therefore split into requests of at most this many objects, by the add helpers
+# and by cluster_delete_object_list(). A Debug build on a loaded cluster needed
+# more than 60 s for 1000 queues once 5000 existed, 500 keeps a wide margin.
+#
+# @return number of objects per request
+proc cluster_bulk_chunk_size {} {
+   return 500
+}
+
+## @brief delete a list of objects with as few qconf requests as possible
 #
 # Where the version takes a name list ("-dq a,b,c") a cleanup loop over N objects
-# becomes one request instead of N; where it does not, this falls back to one
-# request per object.
+# becomes one request per cluster_bulk_chunk_size() objects instead of N; where it
+# does not, this falls back to one request per object.
+#
+# A failed request does not stop the deletion: every chunk (or every object in
+# the fallback) is still sent, so as much as possible is removed, and the result
+# is a failure if any of them failed - as a single request over the whole list
+# behaved, where qconf processes every name.
 #
 # Only five options are affected - -dcal, -dckpt, -dhgrp, -dp and -dq - the
 # others have always taken a list. Verified against the 9.1.4 parser
@@ -58,7 +77,6 @@ proc cluster_bulk_timeout {count} {
 # @param as_user    user to start qconf as, default: CHECK_USER
 # @param raise_error do add an error message to the error stack
 # @return 1 on success, 0 on failure
-##
 proc cluster_delete_object_list {qconf_opt names what {on_host ""} {as_user ""} {raise_error 1}} {
    if {[llength $names] == 0} {
       return 1
@@ -79,14 +97,22 @@ proc cluster_delete_object_list {qconf_opt names what {on_host ""} {as_user ""} 
       return $ret
    }
 
-   set output [start_sge_bin "qconf" "$qconf_opt [join $names ,]" $on_host $as_user prg_exit_state \
-                             [cluster_bulk_timeout [llength $names]]]
-   if {$prg_exit_state != 0} {
-      ts_log_severe "deleting [llength $names] $what with qconf $qconf_opt failed:\n$output" $raise_error
-      return 0
+   # one request per chunk, see cluster_bulk_chunk_size(); a failed chunk does not stop the others
+   set chunk [cluster_bulk_chunk_size]
+   set requests 0
+   set ret 1
+   for {set first 0} {$first < [llength $names]} {incr first $chunk} {
+      set part [lrange $names $first [expr {$first + $chunk - 1}]]
+      set output [start_sge_bin "qconf" "$qconf_opt [join $part ,]" $on_host $as_user prg_exit_state \
+                                [cluster_bulk_timeout [llength $part]]]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "deleting [llength $part] $what with qconf $qconf_opt failed:\n$output" $raise_error
+         set ret 0
+      }
+      incr requests
    }
-   ts_log_fine "deleted [llength $names] $what with one qconf $qconf_opt request"
-   return 1
+   ts_log_fine "deleted [llength $names] $what with $requests qconf $qconf_opt request(s)"
+   return $ret
 }
 
 ###
@@ -590,12 +616,15 @@ proc cluster_bulk_write_object {dir is_local name name_attr defaults_proc attr_a
    }
 }
 
-###
-# @brief create several objects of one type that share their attributes
+## @brief create several objects of one type that share their attributes
 #
 # For test setups that need N objects differing only in their name. Before 9.2
 # there is no directory request, so the caller has to say how a single object is
 # created - that call differs per object type and cannot be derived here.
+#
+# From 9.2 the objects go in requests of cluster_bulk_chunk_size() objects. The
+# first failed request ends the creation: the later chunks are not sent, because a
+# test cannot run on a partial setup anyway.
 #
 # @param qconf_opt     add option, e.g. "-Aq"
 # @param names         object names
@@ -604,7 +633,6 @@ proc cluster_bulk_write_object {dir is_local name name_attr defaults_proc attr_a
 # @param attr_array    name of the array with the attributes shared by all of them
 # @param add_proc      script for the per object fallback, the name is appended
 # @return 1 on success, 0 on failure
-##
 proc cluster_bulk_add_objects {qconf_opt names name_attr defaults_proc attr_array add_proc} {
    upvar $attr_array attrs
 
@@ -619,20 +647,28 @@ proc cluster_bulk_add_objects {qconf_opt names name_attr defaults_proc attr_arra
       return 1
    }
 
-   set dir [cluster_bulk_open is_local]
-   foreach name $names {
-      cluster_bulk_write_object $dir $is_local $name $name_attr $defaults_proc attrs
+   # one request per chunk, see cluster_bulk_chunk_size()
+   set chunk [cluster_bulk_chunk_size]
+   for {set first 0} {$first < [llength $names]} {incr first $chunk} {
+      set part [lrange $names $first [expr {$first + $chunk - 1}]]
+      set dir [cluster_bulk_open is_local]
+      foreach name $part {
+         cluster_bulk_write_object $dir $is_local $name $name_attr $defaults_proc attrs
+      }
+      if {![cluster_bulk_commit $dir $qconf_opt [llength $part]]} {
+         return 0
+      }
    }
-   return [cluster_bulk_commit $dir $qconf_opt [llength $names]]
+   return 1
 }
 
-###
-# @brief create several objects of one type, each with its own attributes
+## @brief create several objects of one type, each with its own attributes
 #
 # The counterpart of cluster_bulk_add_objects() for setups where the objects
 # differ - a set of parallel environments varying in their allocation rule, for
-# example. One request still creates all of them, a directory holds one file per
-# object and those may differ freely.
+# example. Requests of cluster_bulk_chunk_size() objects create them, a directory
+# holds one file per object and those may differ freely. As in
+# cluster_bulk_add_objects() the first failed request ends the creation.
 #
 # @param qconf_opt     add option, e.g. "-Ap"
 # @param name_attr     attribute holding the name, e.g. "pe_name"
@@ -641,7 +677,6 @@ proc cluster_bulk_add_objects {qconf_opt names name_attr defaults_proc attr_arra
 # @param add_proc      script for the per object fallback, name and attribute
 #                      list are appended
 # @return 1 on success, 0 on failure
-##
 proc cluster_bulk_add_objects_each {qconf_opt name_attr defaults_proc objects add_proc} {
    if {[llength $objects] == 0} {
       return 1
@@ -654,13 +689,21 @@ proc cluster_bulk_add_objects_each {qconf_opt name_attr defaults_proc objects ad
       return 1
    }
 
-   set dir [cluster_bulk_open is_local]
-   foreach obj $objects {
-      unset -nocomplain attrs
-      array set attrs [lindex $obj 1]
-      cluster_bulk_write_object $dir $is_local [lindex $obj 0] $name_attr $defaults_proc attrs
+   # one request per chunk, see cluster_bulk_chunk_size()
+   set chunk [cluster_bulk_chunk_size]
+   for {set first 0} {$first < [llength $objects]} {incr first $chunk} {
+      set part [lrange $objects $first [expr {$first + $chunk - 1}]]
+      set dir [cluster_bulk_open is_local]
+      foreach obj $part {
+         unset -nocomplain attrs
+         array set attrs [lindex $obj 1]
+         cluster_bulk_write_object $dir $is_local [lindex $obj 0] $name_attr $defaults_proc attrs
+      }
+      if {![cluster_bulk_commit $dir $qconf_opt [llength $part]]} {
+         return 0
+      }
    }
-   return [cluster_bulk_commit $dir $qconf_opt [llength $objects]]
+   return 1
 }
 
 ###
@@ -820,8 +863,8 @@ proc cluster_delete_all_queues {} {
 #
 # Two kinds of host group are left alone, because the qmaster refuses to delete
 # them - and asking anyway does not just fail for them: cluster_delete_object_list()
-# sends one request for the whole list and judges it by the exit status, so a
-# single denied name takes the deletion of every other group down with it.
+# sends one request per chunk of the list and judges it by the exit status, so a
+# single denied name fails the whole deletion.
 #
 #   - "@admin_hosts", "@submit_hosts" and "@exec_hosts" back the admin, submit
 #     and execution host lists since CS-2438. The qmaster answers "remove its

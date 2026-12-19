@@ -82,8 +82,9 @@ proc issue_2411_setup_level {} {
       ts_log_fine "Coverage enabled, setting max_count to $max_count"
    }
 
-   # Add $max_count queues - with one request where the version can do it, this
-   # is up to 8000 objects at runlevel 100
+   # Add $max_count queues - with bulk requests where the version can do them,
+   # split into chunks of cluster_bulk_chunk_size() queues (16 requests for the
+   # 8000 queues of runlevel 100, CS-3325)
    set queue_names {}
    set count 1
    while { $count <= $max_count } {
@@ -108,7 +109,7 @@ proc issue_2411_cleanup_level {} {
    global max_count
    global tcl_total_time
    
-   # Delete now  $max_count queues - del_queue() sends them as one request where
+   # Delete now  $max_count queues - del_queue() sends them in chunks of cluster_bulk_chunk_size() where
    # the version takes a name list
    set queue_names {}
    set count 1
