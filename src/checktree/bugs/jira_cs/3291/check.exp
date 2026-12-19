@@ -139,24 +139,28 @@ proc cs3291_cleanup {} {
 
 ## @brief Make a file or directory immutable as root, remember it for cs3291_make_mutable
 #
-# A file to be created is created and made immutable in one remote command, so that nothing can
-# remove it between the two steps. On failure nothing is left to take back.
+# A file to be created is created with a marker content and made immutable in one remote
+# command, so that nothing can remove it between the two steps. It is never written over: an
+# existing file makes the command fail. On failure nothing is left to take back, a created file
+# is removed only when it still has the marker content.
 #
 # @param path      the file or directory
-# @param do_create 1: create an empty file at path first
+# @param do_create 1: create the file at path first
 # @return 0 on success, 1 on error
 proc cs3291_make_immutable {path {do_create 0}} {
    global cs3291_host cs3291_immutable cs3291_created
 
+   set marker "cs3291_check"
    if {$do_create} {
-      set output [start_remote_prog $cs3291_host "root" "/bin/sh" "-c 'touch $path && chattr +i $path'"]
+      set output [start_remote_prog $cs3291_host "root" "/bin/sh" \
+                                    "-c 'set -C; echo $marker > $path && chattr +i $path'"]
    } else {
       set output [start_remote_prog $cs3291_host "root" "chattr" "+i $path"]
    }
    if {$prg_exit_state != 0} {
-      ts_log_config "cannot make $path immutable on host $cs3291_host:\n$output"
+      ts_log_severe "cannot make $path immutable on host $cs3291_host:\n$output"
       if {$do_create} {
-         start_remote_prog $cs3291_host "root" "rm" "-f $path"
+         start_remote_prog $cs3291_host "root" "/bin/sh" "-c 'grep -qx $marker $path && rm -f $path'"
       }
       return 1
    }
