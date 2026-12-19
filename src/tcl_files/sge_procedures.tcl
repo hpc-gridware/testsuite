@@ -6751,7 +6751,9 @@ proc get_qacct_error {result job_id raise_error} {
 #
 # Runs qacct -j until a complete record is there (or the expected number of records) and parses it
 # into an array: see parser/parse_qacct() for its elements. A record that qacct read while sge_qmaster
-# was still writing it lacks fields; it counts only once exit_status and failed are there.
+# was still writing it lacks fields; it counts only once exit_status and failed are there. Such a
+# record is polled again within the timeout, it never ends in a Tcl error; a timeout is reported
+# with the last qacct output.
 #
 # Example:
 #    if {[get_qacct $job_id] == 0} {
@@ -6770,7 +6772,8 @@ proc get_qacct_error {result job_id raise_error} {
 # @param sum_up_tasks 1 to sum up the task related accounting values
 # @param qacct_output_var name of the variable receiving the raw qacct output
 # @return 0 if the record(s) were found, -1 on a timeout, < 0 on other errors (see get_qacct_error())
-proc get_qacct {job_task_spec {my_variable "qacct_info"} {on_host ""} {as_user ""} {raise_error 1} {expected_amount -1} {atimeout_value 0} {sum_up_tasks 1} {qacct_output_var qacct_output}} {
+proc get_qacct {job_task_spec {my_variable "qacct_info"} {on_host ""} {as_user ""} {raise_error 1}
+                {expected_amount -1} {atimeout_value 0} {sum_up_tasks 1} {qacct_output_var qacct_output}} {
    get_current_cluster_config_array ts_config
 
    upvar $my_variable qacctinfo
@@ -6794,7 +6797,8 @@ proc get_qacct {job_task_spec {my_variable "qacct_info"} {on_host ""} {as_user "
    }
    if {$on_host != $ts_config(master_host)} {
       incr timeout_value 60
-      ts_log_finer "get_qacct(): increasing timeout to $timeout_value because qacct host might not be master host \"$ts_config(master_host)\"!"
+      ts_log_finer "get_qacct(): increasing timeout to $timeout_value because qacct host might not be master host\
+                    \"$ts_config(master_host)\"!"
    }
 
    # The timeout above is sized for a single accounting record. Callers waiting
@@ -6856,9 +6860,17 @@ proc get_qacct {job_task_spec {my_variable "qacct_info"} {on_host ""} {as_user "
             }
             ts_log_finer "accounting record of job $job_id is incomplete, polling again"
          } else {
-            # we want to have $expected_amount accounting data sets
+            # we want to have $expected_amount accounting data sets - a record counts only once
+            # exit_status and failed are there: qacct may have read a record that sge_qmaster was
+            # still writing, or none at all, then the elements are short or missing
             parse_qacct qacct_output qacctinfo $job_id $sum_up_tasks $pe_task_id
-            set num_acct [llength $qacctinfo(exit_status)]
+            set num_acct 0
+            if {[info exists qacctinfo(exit_status)] && [info exists qacctinfo(failed)]} {
+               set num_acct [llength $qacctinfo(exit_status)]
+               if {[llength $qacctinfo(failed)] < $num_acct} {
+                  set num_acct [llength $qacctinfo(failed)]
+               }
+            }
             if {$num_acct == $expected_amount} {
                ts_log_fine "found all $num_acct expected accounting records!"
                return 0
@@ -6871,9 +6883,11 @@ proc get_qacct {job_task_spec {my_variable "qacct_info"} {on_host ""} {as_user "
       # check timeout
       if {[clock seconds] > $my_timeout} {
          if {$expected_amount == -1} {
-            ts_log_severe "timeout while waiting for a complete qacct info for job $job_id! Timeout was $timeout_value" $raise_error
+            ts_log_severe "timeout while waiting for a complete qacct info for job $job_id!\
+                           Timeout was $timeout_value, last qacct output:\n$qacct_output" $raise_error
          } else {
-            ts_log_severe "timeout while waiting for $expected_amount accounting records for job $job_id! Timeout was $timeout_value" $raise_error
+            ts_log_severe "timeout while waiting for $expected_amount complete accounting records for job $job_id!\
+                           Timeout was $timeout_value, last qacct output:\n$qacct_output" $raise_error
          }
          # a timeout is a failure, also when the last qacct call itself exited with 0
          set ret -1
