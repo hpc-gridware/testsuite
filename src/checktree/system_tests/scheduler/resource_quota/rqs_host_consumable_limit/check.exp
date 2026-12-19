@@ -1,0 +1,406 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+# A resource quota limit on a complex with consumable HOST, in a rule that is
+# shared by all hosts (e.g. "users {*}"), has to count one booking per host a
+# parallel job runs on: the job books the complex once on every one of its hosts.
+#
+# For the resource quota layer, ri_slots_by_time() returns INT_MAX slots for a
+# HOST (and JOB) consumable as soon as the limit can be granted once, and
+# parallel_check_and_debit_rqs_slots() debits slots from that, so the limit never
+# runs out while the job is spread over further hosts. A limit of 1 then admits a
+# job on 2 hosts, and qquota shows a usage of 2/1 (GS-115).
+#
+# The check does not require such a job to stay pending: the PE uses
+# $round_robin, and a scheduler that counts the bookings per host may as well put
+# all slots of the job on one host. What must not happen is that the bookings of
+# the running jobs exceed the limit. A JOB consumable is booked once per job, so
+# it is not affected and serves as the control case.
+
+set check_version_range  "9.0.0"
+set check_root_access_needs "no"
+
+set check_name           "rqs_host_consumable_limit"
+set check_category       "RQS SCHEDULER VERIFIED"
+set check_description(0) "a shared resource quota limit on a HOST consumable holds for parallel jobs on several hosts"
+
+set check_needs          "init_core_system"
+
+set check_setup_function   rqs_hc_setup
+set check_cleanup_function rqs_hc_cleanup
+
+set check_functions {}
+lappend check_functions "rqs_hc_int_one_job"
+lappend check_functions "rqs_hc_rsmap_one_job"
+lappend check_functions "rqs_hc_int_several_jobs"
+lappend check_functions "rqs_hc_int_reservation"
+lappend check_functions "rqs_hc_job_consumable_control"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+proc rqs_hc_setup {} {
+   get_current_cluster_config_array ts_config
+   global check_name
+   global rqs_hc_hosts rqs_hc_complex_backup rqs_hc_host_backup
+   global rqs_hc_rqs_name rqs_hc_pe_name rqs_hc_queue_name
+
+   set rqs_hc_rqs_name   "rqs_hc"
+   set rqs_hc_pe_name    "rqshc.pe"
+   set rqs_hc_queue_name "rqshc.q"
+
+   set rqs_hc_hosts [host_conf_get_suited_hosts 2]
+
+   get_complex rqs_hc_complex_backup
+   #                   shortcut type  relop requestable consumable default urgency
+   set complex(rqshi) "rqshi    INT   <=    YES         HOST       0       0"
+   set complex(rqshr) "rqshr    RSMAP <=    YES         HOST       0       0"
+   set complex(rqshj) "rqshj    INT   <=    YES         JOB        0       0"
+   if {[set_complex complex] < 0} {
+      ts_log_config "cannot define the complexes needed by this check"
+      return 99
+   }
+
+   # every host offers plenty, so that only the resource quota can limit the jobs
+   foreach host $rqs_hc_hosts {
+      unset -nocomplain eh_bkup eh1 eh2 eh3 eh
+      get_exechost eh_bkup $host
+      set rqs_hc_host_backup($host) $eh_bkup(complex_values)
+      add_or_replace_array_param eh1 eh_bkup "complex_values" "rqshi" 4
+      add_or_replace_array_param eh2 eh1 "complex_values" "rqshr" 4
+      add_or_replace_array_param eh3 eh2 "complex_values" "rqshj" 4
+      add_or_replace_array_param eh eh3 "complex_values" "slots" 10
+      if {[set_exechost eh $host] < 0} {
+         ts_log_config "cannot set the complex values on host $host"
+         return 99
+      }
+   }
+
+   set pe(slots)             100
+   set pe(allocation_rule)   "\$round_robin"
+   set pe(job_is_first_task) "FALSE"
+   if {[add_pe $rqs_hc_pe_name pe] != 0} {
+      ts_log_config "cannot add the parallel environment $rqs_hc_pe_name"
+      return 99
+   }
+
+   set q(slots)   4
+   set q(pe_list) $rqs_hc_pe_name
+   if {[add_queue $rqs_hc_queue_name $rqs_hc_hosts q] != 0} {
+      ts_log_config "cannot add the queue $rqs_hc_queue_name on hosts $rqs_hc_hosts"
+      return 99
+   }
+
+   # the limit is set by each check function
+   set rqs($rqs_hc_rqs_name,description) "shared HOST consumable limit, generated by $check_name"
+   set rqs($rqs_hc_rqs_name,enabled)     "TRUE"
+   set rqs($rqs_hc_rqs_name,limit)       "{users {*} to slots=100}"
+   if {[add_rqs rqs] != 0} {
+      ts_log_config "cannot add the resource quota set $rqs_hc_rqs_name"
+      return 99
+   }
+}
+
+proc rqs_hc_cleanup {} {
+   global rqs_hc_hosts rqs_hc_complex_backup rqs_hc_host_backup
+   global rqs_hc_rqs_name rqs_hc_pe_name rqs_hc_queue_name
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+
+   # rqs_hc_int_reservation enables resource reservation
+   reset_schedd_config
+   del_rqs $rqs_hc_rqs_name
+   del_queue $rqs_hc_queue_name "" 1 1
+   del_pe $rqs_hc_pe_name
+   foreach host $rqs_hc_hosts {
+      unset -nocomplain eh
+      set eh(complex_values) $rqs_hc_host_backup($host)
+      set_exechost eh $host
+   }
+   reset_complex rqs_hc_complex_backup
+
+   unset -nocomplain rqs_hc_hosts rqs_hc_complex_backup rqs_hc_host_backup
+   unset -nocomplain rqs_hc_rqs_name rqs_hc_pe_name rqs_hc_queue_name
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+##
+# @brief Replace the rule of the test resource quota set
+#
+# @param limit the limit of the rule, e.g. "rqshi=1"
+# @return 0 on success, -1 on error
+proc rqs_hc_set_limit {limit} {
+   global check_name rqs_hc_rqs_name
+
+   set rqs($rqs_hc_rqs_name,description) "shared HOST consumable limit, generated by $check_name"
+   set rqs($rqs_hc_rqs_name,enabled)     "TRUE"
+   set rqs($rqs_hc_rqs_name,limit)       "{users {*} to $limit}"
+   if {[mod_rqs rqs $rqs_hc_rqs_name] < 0} {
+      ts_log_severe "cannot set the limit $limit in the resource quota set $rqs_hc_rqs_name"
+      return -1
+   }
+   return 0
+}
+
+##
+# @brief Submit the given number of parallel jobs requesting one of a complex
+#
+# @param count   number of jobs
+# @param slots   number of slots of each job
+# @param complex the complex requested with an amount of 1
+# @param extra   additional submit options
+# @return list of the job ids, empty on error
+proc rqs_hc_submit {count slots complex {extra ""}} {
+   global rqs_hc_pe_name rqs_hc_queue_name
+
+   set job_ids {}
+   for {set i 0} {$i < $count} {incr i} {
+      set args "-o /dev/null -j y -q $rqs_hc_queue_name -pe $rqs_hc_pe_name $slots $extra"
+      append args " -l $complex=1 -b y /bin/sleep 300"
+      set job_id [submit_job $args]
+      if {$job_id <= 0} {
+         return {}
+      }
+      lappend job_ids $job_id
+   }
+   return $job_ids
+}
+
+##
+# @brief Let the scheduler run until the given jobs had their chance to start
+#
+# The jobs that are expected to start do so within a few scheduling runs. Waiting
+# for the last one with do_tsm set ensures that the scheduler had at least one
+# more run after all of them were submitted.
+#
+# @param job_ids the jobs to wait for
+proc rqs_hc_settle {job_ids} {
+   foreach job_id $job_ids {
+      # a job that stays pending is a valid outcome here, so no error check
+      wait_for_jobstart $job_id "" 15 0 1 3
+   }
+}
+
+##
+# @brief Get the hosts every running job is on
+#
+# Parses qstat -g t: a line beginning with a job id starts a job, every line
+# names the queue instance of one task.
+#
+# @param hosts_var name of an array that gets the host list per job id
+proc rqs_hc_get_job_hosts {hosts_var} {
+   upvar $hosts_var job_hosts
+
+   unset -nocomplain job_hosts
+   set output [start_sge_bin "qstat" "-s r -g t -u '*'"]
+   set job_id ""
+   foreach line [split $output "\n"] {
+      if {[regexp {^\s*(\d+)\s} $line -> id]} {
+         set job_id $id
+      }
+      if {$job_id != "" && [regexp {\S+@(\S+)} $line -> host]} {
+         if {![info exists job_hosts($job_id)]} {
+            set job_hosts($job_id) {}
+         }
+         if {[lsearch -exact $job_hosts($job_id) $host] < 0} {
+            lappend job_hosts($job_id) $host
+         }
+      }
+   }
+}
+
+##
+# @brief Get the usage of a complex in the test resource quota set
+#
+# @param complex the complex
+# @return the highest usage qquota shows for the complex, 0 if none
+proc rqs_hc_get_usage {complex} {
+   global rqs_hc_rqs_name
+
+   set usage 0
+   set output [start_sge_bin "qquota" "-u '*'"]
+   foreach line [split $output "\n"] {
+      if {[regexp "^$rqs_hc_rqs_name/\\S+\\s+.*$complex=(\\d+)/(\\d+)" $line -> used limit]} {
+         if {$used > $usage} {
+            set usage $used
+         }
+      }
+   }
+   return $usage
+}
+
+##
+# @brief Check that the running jobs keep the limit
+#
+# @param label      what to call this case in the log and in a failure
+# @param complex    the limited complex
+# @param limit      the limit of the complex
+# @param job_ids    the jobs of this case
+# @param per_host   1 when the complex is booked once per host of a job (HOST),
+#                   0 when it is booked once per job (JOB)
+# @return the number of running jobs of this case
+proc rqs_hc_evaluate {label complex limit job_ids per_host} {
+   rqs_hc_get_job_hosts job_hosts
+   set usage [rqs_hc_get_usage $complex]
+
+   set running 0
+   set bookings 0
+   set placement ""
+   foreach job_id $job_ids {
+      if {[info exists job_hosts($job_id)]} {
+         incr running
+         if {$per_host} {
+            incr bookings [llength $job_hosts($job_id)]
+         } else {
+            incr bookings
+         }
+         append placement "\n   job $job_id: $job_hosts($job_id)"
+      } else {
+         append placement "\n   job $job_id: pending"
+      }
+   }
+
+   ts_log_fine "$label: limit $complex=$limit, bookings $bookings, qquota usage $usage$placement"
+
+   if {$bookings > $limit || $usage > $limit} {
+      set qquota_output [start_sge_bin "qquota" "-u '*'"]
+      ts_log_severe "$label: the limit $complex=$limit is exceeded, the running jobs book\
+                     $complex $bookings times, qquota shows a usage of $usage:$placement\n$qquota_output"
+   }
+
+   return $running
+}
+
+##
+# @brief One parallel job on two hosts against a shared limit of 1
+#
+# @param complex the HOST complex to test
+proc rqs_hc_one_job {complex} {
+   if {[rqs_hc_set_limit "$complex=1"] != 0} {
+      return
+   }
+   set job_ids [rqs_hc_submit 1 2 $complex]
+   if {$job_ids == {}} {
+      return
+   }
+   rqs_hc_settle $job_ids
+   rqs_hc_evaluate "$complex, one job" $complex 1 $job_ids 1
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+##
+# @brief INT HOST consumable, one job with 2 slots, limit 1
+proc rqs_hc_int_one_job {} {
+   rqs_hc_one_job "rqshi"
+}
+
+##
+# @brief RSMAP HOST consumable, one job with 2 slots, limit 1
+proc rqs_hc_rsmap_one_job {} {
+   rqs_hc_one_job "rqshr"
+}
+
+##
+# @brief Three parallel jobs with 2 slots each against the shared limit rqshi=3
+#
+# Each further job is admitted as long as the usage is below the limit, and then
+# books the complex on both hosts.
+#
+# @param label what to call this case in the log and in a failure
+# @param extra additional submit options
+proc rqs_hc_several_jobs {label extra} {
+   if {[rqs_hc_set_limit "rqshi=3"] != 0} {
+      return
+   }
+   set job_ids [rqs_hc_submit 3 2 "rqshi" $extra]
+   if {$job_ids == {}} {
+      return
+   }
+   rqs_hc_settle $job_ids
+   rqs_hc_evaluate $label "rqshi" 3 $job_ids 1
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+}
+
+##
+# @brief INT HOST consumable, three jobs with 2 slots each, limit 3
+proc rqs_hc_int_several_jobs {} {
+   rqs_hc_several_jobs "rqshi, several jobs" ""
+}
+
+##
+# @brief The same with resource reservation
+#
+# With max_reservation > 0 every job is scheduled schedule based, and the jobs
+# request a reservation, so the amount used is taken from the utilization over
+# the run time of the job instead of the current one.
+proc rqs_hc_int_reservation {} {
+   set sched_conf(max_reservation) 10
+   if {[set_schedd_config sched_conf] < 0} {
+      ts_log_severe "cannot enable resource reservation"
+      return
+   }
+   rqs_hc_several_jobs "rqshi, reservation" "-R y -l h_rt=600"
+   reset_schedd_config
+}
+
+##
+# @brief Control: JOB consumable, two jobs with 2 slots each, limit 1
+#
+# A JOB consumable is booked once per job, so the first job has to run, on as
+# many hosts as the scheduler likes, and the second has to stay pending.
+proc rqs_hc_job_consumable_control {} {
+   if {[rqs_hc_set_limit "rqshj=1"] != 0} {
+      return
+   }
+   set job_ids [rqs_hc_submit 2 2 "rqshj"]
+   if {$job_ids == {}} {
+      return
+   }
+   rqs_hc_settle $job_ids
+   set running [rqs_hc_evaluate "rqshj, control" "rqshj" 1 $job_ids 0]
+   if {$running != 1} {
+      ts_log_severe "rqshj, control: expected 1 running job with the limit rqshj=1, got $running"
+   }
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+}
