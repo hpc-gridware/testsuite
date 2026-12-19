@@ -1477,25 +1477,96 @@ proc scp_remote_file {hostname src dest} {
    ts_run_basic_remote_cmd_retry $hostname [list $start_script $cmd] $cmd
 }
 
-###
-# @brief return locally installed script
+## @brief Return the path of a testsuite script in a shared, pre-filled directory
 #
-# Returns the path to a locally installed testsuite script.
-# If necessary copies the script from testsuite/src/scripts to
-# local_dir/testsuite/scripts
-# We do this currently for 
+# Opt-in for tooling that provides a copy of testsuite/src/scripts on a file
+# system every host sees under the same path, e.g. a runner fleet that fills
+# it on the file server. The directory is named by the environment variable
+# TS_SHARED_SCRIPT_DIR; without it nothing changes.
+#
+# The copy is only used when it is complete and current for the requested
+# script: it has to exist, be readable, be executable if the source is, and
+# have the same content as the source in testsuite_root_dir/scripts. Otherwise
+# the caller falls back to copying the script to the host, and the reason is
+# logged once per script.
+#
+# @param script the file name of the script in testsuite/src/scripts
+# @param source_path the path of the script in testsuite_root_dir/scripts
+# @return the path of the script in the shared directory, or "" if the shared
+#         directory is not configured or cannot be used for this script
+proc get_ts_shared_script {script source_path} {
+   global env
+   global get_ts_shared_script_cache
+
+   if {![info exists env(TS_SHARED_SCRIPT_DIR)] || $env(TS_SHARED_SCRIPT_DIR) == ""} {
+      return ""
+   }
+   if {[info exists get_ts_shared_script_cache($script)]} {
+      return $get_ts_shared_script_cache($script)
+   }
+
+   set shared_dir $env(TS_SHARED_SCRIPT_DIR)
+   set shared_path "$shared_dir/$script"
+   set reason ""
+   if {![file isdirectory $shared_dir]} {
+      set reason "directory $shared_dir does not exist"
+   } elseif {![file isfile $shared_path] || ![file readable $shared_path]} {
+      set reason "$shared_path is missing or not readable"
+   } elseif {[file executable $source_path] && ![file executable $shared_path]} {
+      set reason "$shared_path is not executable"
+   } elseif {[read_file_content_binary $source_path] != [read_file_content_binary $shared_path]} {
+      set reason "$shared_path differs from $source_path"
+   }
+
+   if {$reason != ""} {
+      ts_log_info "TS_SHARED_SCRIPT_DIR not used for $script: $reason - copying it to the hosts instead"
+      set get_ts_shared_script_cache($script) ""
+      return ""
+   }
+
+   if {![info exists get_ts_shared_script_cache(,logged)]} {
+      ts_log_info "using the shared script directory $shared_dir (TS_SHARED_SCRIPT_DIR)"
+      set get_ts_shared_script_cache(,logged) 1
+   }
+   set get_ts_shared_script_cache($script) $shared_path
+   return $shared_path
+}
+
+## @brief Read a whole file as bytes for a comparison
+#
+# @param path the file to read
+# @return the content of the file, or a marker naming the path when it
+#         cannot be read, so that an unreadable file never compares equal
+proc read_file_content_binary {path} {
+   if {[catch {
+      set fd [open $path r]
+      fconfigure $fd -translation binary
+      set content [read $fd]
+      close $fd
+   }]} {
+      return "\0unreadable:$path"
+   }
+   return $content
+}
+
+## @brief Return the path of a testsuite script that a host can run locally
+#
+# Returns the path to a testsuite script for running it on a host without
+# relying on the testsuite source tree, e.g.
 #    - shell_start_output.sh
 #    - file_check.sh
 #    - check_identity.sh
-# but the function will work for any script.
-# The scripts are installed once into the local directory after every
-# testsuite startup, later calls to the function use a cached value.
+# but the function works for any script in testsuite/src/scripts.
 #
-# @param[in] hostname
-# @param[in] script
+# If the environment variable TS_SHARED_SCRIPT_DIR names a pre-filled copy of
+# the scripts that is usable for the script (see get_ts_shared_script), that
+# path is returned without contacting the host. Otherwise the script is copied
+# with ssh and scp to $spooldir/$commd_port/testsuite/scripts on the host once
+# after every testsuite startup; later calls use a cached value.
 #
-# @return path to the local script
-##
+# @param hostname the host that is going to run the script
+# @param script the file name of the script in testsuite/src/scripts
+# @return the path of the script to use on the host
 global get_ts_local_script_cache
 #unset -nocomplain get_ts_local_script_cache
 proc get_ts_local_script {hostname script} {
@@ -1513,6 +1584,14 @@ proc get_ts_local_script {hostname script} {
    }
 
    set source_path "$ts_config(testsuite_root_dir)/scripts/$script"
+
+   # a shared copy provided by the tooling needs no per host copy
+   set shared_path [get_ts_shared_script $script $source_path]
+   if {$shared_path != ""} {
+      ts_log_finer "   -> returning shared $shared_path"
+      set get_ts_local_script_cache($hostname,$script) $shared_path
+      return $shared_path
+   }
 
    # during startup we might not yet have the host config - simply return the original script
    if {![info exists ts_host_config($hostname,spooldir)]} {
