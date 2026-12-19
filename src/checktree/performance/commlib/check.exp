@@ -129,14 +129,15 @@ proc cl_throughput_kill_clients {} {
    }
 }
 
-## @brief Bring the complete core system back: qmaster and all execds
+## @brief Bring the complete core system back: qmaster, all execds and the shadowds
 #
 # cl_throughput_shutdown_sge() stops the cluster and only the last check function,
 # cl_throughput_startup_sge(), starts it again. When a check function in between fails, or the
 # start itself, the cluster is still down here. Leftover virtual clients are stopped first.
 # Without a qmaster the whole core system is started; otherwise every execd that is not running
-# is started. Nothing is started when everything runs. Then all queues have to report load, so
-# that the next check finds a usable cluster.
+# is started, and every shadowd that startup_core_system() would start. Nothing is started when
+# everything runs. Then all queues have to report load, so that the next check finds a usable
+# cluster.
 #
 # @return nothing
 proc cl_throughput_cleanup {} {
@@ -147,6 +148,22 @@ proc cl_throughput_cleanup {} {
       ts_log_fine "the qmaster is down, starting the core system"
       startup_core_system
    } else {
+      if {$ts_config(shadowd_hosts) ne "none"} {
+         foreach host $ts_config(shadowd_hosts) {
+            set pid [get_shadowd_pid $host]
+            if {$pid != 0 && [is_pid_with_name_existing $host $pid "sge_shadowd"] == 0} {
+               continue
+            }
+            # the same condition as in startup_core_system()
+            set info [check_shadowd_settings $host]
+            if {$info != ""} {
+               ts_log_info "the shadowd on host $host is down and is not started: $info"
+               continue
+            }
+            ts_log_fine "the shadowd on host $host is down, starting it"
+            startup_shadowd $host
+         }
+      }
       foreach host $ts_config(execd_nodes) {
          if {![is_execd_alive $host]} {
             ts_log_fine "the execd on host $host is down, starting it"
