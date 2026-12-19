@@ -68,7 +68,7 @@ lappend check_functions "issue_2372"
 ## @brief set the commlib parameters of the level and restart qmaster with slow spooling
 #
 # Level 4 sets gdi_timeout without gdi_retries; a client applies it to its first request only from
-# 9.2.0 on (CS-3614), the level is reported unsupported before.
+# 9.1.10 and 9.2.0 on (CS-3614), the level is reported unsupported before.
 #
 # @return 99 if the level is not supported by the version under test, else the result of startup_qmaster
 proc issue_2372_setup {} {
@@ -76,8 +76,8 @@ proc issue_2372_setup {} {
    global CHECK_ACT_LEVEL
    global issue_2372_backup issue_2372_cl_ping issue_2372_gdi_timeout issue_2372_gdi_retries
 
-   if {$CHECK_ACT_LEVEL == 4 && ![is_version_in_range "9.2.0"]} {
-      ts_log_config "gdi_timeout applies to the first request without gdi_retries only from 9.2.0 on (CS-3614)"
+   if {$CHECK_ACT_LEVEL == 4 && ![is_version_in_range "9.1.10 9.2.0"]} {
+      ts_log_config "gdi_timeout applies to the first request without gdi_retries from 9.1.10 and 9.2.0 on (CS-3614)"
       return 99
    }
 
@@ -170,8 +170,8 @@ proc issue_2372 {} {
    #       The first output of gdi_timeout is the default value,
    #       only the second one is the configured value.
    #       Workaround this issue until it is fixed.
-   #       Fixed with CS-3614 in 9.2.0: the client applies gdi_timeout also when it arrives during the first wait.
-   if {[config_has_product_feature "tls"] && $CHECK_ACT_LEVEL != 3 && ![is_version_in_range "9.2.0"]} {
+   #       Fixed with CS-3614 in 9.1.10 and 9.2.0: gdi_timeout applies also when it arrives during the first wait.
+   if {[config_has_product_feature "tls"] && $CHECK_ACT_LEVEL != 3 && ![is_version_in_range "9.1.10 9.2.0"]} {
       set min_runs 1
    } else {
       set min_runs 0
