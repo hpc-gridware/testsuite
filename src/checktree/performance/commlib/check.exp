@@ -106,18 +106,43 @@ proc cl_throughput_setup_level {} {
    ts_log_fine "running test in runlevel $CHECK_ACT_LEVEL"
 }
 
+## @brief Stop the virtual clients of this cluster that are still running
+#
+# A virtual gdi client which never got a connection to the virtual qmaster waits for one for 15
+# minutes, also after a failed cl_throughput_run(). Only the clients started with the port of
+# this cluster are stopped.
+#
+# @return nothing
+proc cl_throughput_kill_clients {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   set pattern "test_virtual_(gdi|event)_client \[0-9\]+ $ts_config(commd_port) "
+   foreach host [lsort -unique [concat $ts_config(master_host) $ts_config(execd_nodes)]] {
+      set output [start_remote_prog $host $CHECK_USER "pkill" "-f '$pattern'" prg_exit_state 60 0]
+      # pkill: 0 some were stopped, 1 none was running
+      if {$prg_exit_state == 0} {
+         ts_log_fine "stopped leftover virtual clients on host $host"
+      } elseif {$prg_exit_state != 1} {
+         ts_log_fine "pkill of the virtual clients on host $host failed ($prg_exit_state):\n$output"
+      }
+   }
+}
+
 ## @brief Bring the complete core system back: qmaster and all execds
 #
 # cl_throughput_shutdown_sge() stops the cluster and only the last check function,
-# cl_throughput_startup_sge(), starts it again. When a check function in between fails, the
-# cluster is still down here. Without a qmaster the whole core system is started; otherwise
-# every execd that is not running is started. Nothing is started when everything runs. Then
-# all queues have to report load, so that the next check finds a usable cluster.
+# cl_throughput_startup_sge(), starts it again. When a check function in between fails, or the
+# start itself, the cluster is still down here. Leftover virtual clients are stopped first.
+# Without a qmaster the whole core system is started; otherwise every execd that is not running
+# is started. Nothing is started when everything runs. Then all queues have to report load, so
+# that the next check finds a usable cluster.
 #
 # @return nothing
 proc cl_throughput_cleanup {} {
    global ts_config
 
+   cl_throughput_kill_clients
    if {[is_qmaster_alive $ts_config(master_host) [get_qmaster_spool_dir]] == 0} {
       ts_log_fine "the qmaster is down, starting the core system"
       startup_core_system
@@ -142,9 +167,14 @@ proc cl_throughput_shutdown_sge {} {
    shutdown_core_system
 }
 
+## @brief Start the core system again after the virtual qmaster ran
+#
+# Can not be done in the cleanup function, because the testsuite checks for load values before
+# it starts the check functions. Leftover virtual clients are stopped first.
+#
+# @return nothing
 proc cl_throughput_startup_sge {} {
-   # can not be done in cleanup routine because testsuite checks for loadvalues
-   # before starting the test
+   cl_throughput_kill_clients
    startup_core_system
 }
 

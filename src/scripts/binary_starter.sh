@@ -45,6 +45,8 @@ echo "starting $COUNT x $BINARY $ARGUMENTS:"
 
 while [ $COUNT != '0' ]; do
    echo "starting $BINARY $ARGUMENTS &"
-   $BINARY $ARGUMENTS &
+   # the clients run on after the remote session of the testsuite returned: their output must not
+   # go into the session, where it would show up as the output of the next command run in it
+   $BINARY $ARGUMENTS </dev/null >/dev/null 2>&1 &
    COUNT=`expr $COUNT - 1`
 done
