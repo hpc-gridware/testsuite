@@ -507,13 +507,23 @@ proc sharetree_usage_verify {expected_var {tolerance 0.05} {timeout 300} {raise_
 # in memory and the share tree spool handler writes the objects later. Either
 # way it is needed only if an object that stays has usage.
 #
-# @param limit with more remaining objects than this, they are not looked at one by one
+# Up to 9.1 qconf -suser and -sprj show the usage of each object. Since 9.2
+# they do not show it any more (the usage is only in qmaster's memory and in
+# the spool), there "qconf -dry -clearusage" (CS-3612) reports the number of
+# users and projects whose usage a -clearusage would clear, without clearing
+# it. A 9.2 qconf without that dry mode gives -1.
+#
+# @param limit up to 9.1: with more remaining objects than this, they are not looked at one by one
 #
 # @return the number of objects with usage, -1 if there are more objects than
 #         limit or they cannot be read
 proc sharetree_usage_left {{limit 200}} {
    global CHECK_USER
    get_current_cluster_config_array ts_config
+
+   if {[is_version_in_range "9.2.0"]} {
+      return [sharetree_usage_left_dry_run]
+   }
 
    # a usage list counts when one of its values is not zero, e.g. cpu=12.000000
    set body {
@@ -538,6 +548,36 @@ proc sharetree_usage_left {{limit 200}} {
       return $used
    }
    ts_log_fine "the usage of the remaining users and projects was not looked at:\n$output"
+   return -1
+}
+
+## @brief The number of users and projects with usage, as "qconf -dry -clearusage" reports it
+#
+# Used since 9.2, where qconf -suser and -sprj no longer show the usage, see
+# sharetree_usage_left(). The dry run reads qmaster's memory and clears nothing.
+#
+# @return the number of users and projects with usage, -1 if the qconf has no
+#         dry mode of -clearusage or its report cannot be read
+proc sharetree_usage_left_dry_run {} {
+   global CHECK_USER
+
+   set count_msg [translate_macro_if_possible MSG_QCONF_DRYRUNWOULDCLEARUSAGE_UU "*" "*"]
+   if {[string match "MSG_QCONF_DRYRUNWOULDCLEARUSAGE_UU does not exist*" $count_msg]} {
+      ts_log_fine "qconf has no dry mode of -clearusage, the usage of the remaining users and projects is unknown"
+      return -1
+   }
+   set output [start_sge_bin "qconf" "-dry -clearusage" "" $CHECK_USER exit_state 300]
+   if {$exit_state == 0} {
+      foreach line [split $output "\n"] {
+         set line [string trim $line]
+         if {[string match $count_msg $line] && [regexp {([0-9]+)[^0-9]+([0-9]+)[^0-9]*$} $line match users projects]} {
+            ts_log_fine "qconf -dry -clearusage: $users users and $projects projects with usage"
+            return [expr {$users + $projects}]
+         }
+      }
+   }
+   ts_log_fine "qconf -dry -clearusage did not report the usage of the remaining users and projects\
+                (exit $exit_state):\n$output"
    return -1
 }
 

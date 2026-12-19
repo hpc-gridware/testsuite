@@ -64,6 +64,7 @@ lappend check_functions "share_mon_sharetree"
 lappend check_functions "share_mon_permissions"
 lappend check_functions "share_mon_usage_time_stamp"
 lappend check_functions "share_mon_usage_in_spool"
+lappend check_functions "share_mon_usage_cleanup"
 
 # -------- local test procedures: initialization------------------------------
 
@@ -551,3 +552,59 @@ proc share_mon_usage_in_spool {} {
    }
 }
 
+## @brief sharetree_usage_cleanup() clears the usage of the users and projects that stay
+#
+# Two users and a project get usage written into the spool (classic spooling only, see
+# sharetree_usage_write_spool()). sharetree_usage_cleanup() deletes one user only: the other
+# user and the project keep their usage, so sharetree_usage_left() has to find it and the
+# cleanup has to run qconf -clearusage. Since 9.2 qconf -suser and -sprj no longer show the
+# usage, there the helper asks "qconf -dry -clearusage". Runs in level 0 only, the share tree
+# of level 1 plays no part in it.
+#
+# @return nothing, a failure is reported with ts_log_severe
+proc share_mon_usage_cleanup {} {
+   global CHECK_ACT_LEVEL sharetree_usage_cleanup_times
+
+   if {$CHECK_ACT_LEVEL != 0} {
+      ts_log_fine "the usage cleanup is checked in level 0 only"
+      return
+   }
+   set reason [sharetree_usage_unsupported]
+   if {$reason != ""} {
+      ts_log_fine "the usage cleanup is not checked: $reason"
+      return
+   }
+
+   set users {stm_cleanup_u1 stm_cleanup_u2}
+   set projects {stm_cleanup_p1}
+   set spec(users) $users
+   set spec(projects) $projects
+   foreach name $users {
+      set spec(user,$name) 1000
+   }
+   foreach name $projects {
+      set spec(project,$name) 2000
+   }
+   if {[sharetree_usage_write_spool spec 0]} {
+      set left [sharetree_usage_left]
+      if {$left < 2} {
+         ts_log_severe "sharetree_usage_left found $left users and projects with usage, expected at least 2"
+      }
+      sharetree_usage_cleanup [lrange $users 0 0] {}
+      if {$sharetree_usage_cleanup_times(clearusage_run) != 1} {
+         ts_log_severe "sharetree_usage_cleanup did not run qconf -clearusage, though a user and a project\
+                        with usage stay"
+      }
+      set left [sharetree_usage_left]
+      if {$left != 0} {
+         ts_log_severe "$left users and projects still have usage after sharetree_usage_cleanup"
+      }
+   }
+
+   foreach name $users {
+      del_user $name "" "" 0
+   }
+   foreach name $projects {
+      del_project $name "" "" 0
+   }
+}
