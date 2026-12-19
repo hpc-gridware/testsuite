@@ -75,7 +75,10 @@ proc cs363_setup {} {
    set cs363_jobs_per_host 10
    # a sleep 0 job has a wallclock of about 0.15 seconds with the fix
    set cs363_max_wallclock 0.5
-   set cs363_max_median 0.4
+   # not scaled with the timeout factor: unloaded the median is about 0.15 seconds, 0.412 seconds
+   # were seen under the load of 64 runners, the defect gives about 0.65 seconds - a limit scaled
+   # by the factor 3 of the fleet (1.2 seconds) would hide the defect
+   set cs363_max_median 0.45
    # jobs per host allowed above cs363_max_wallclock: a loaded host delays a single job now and
    # then, the defect delays about two thirds of them
    set cs363_max_outliers 2
