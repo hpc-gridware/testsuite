@@ -368,34 +368,28 @@ proc share_mon_sharetree_check_usage_time {sharetree_var node} {
    }
 }
 
-#****** sge_share_mon/share_mon_usage_time_stamp() ******************************
-#  NAME
-#     share_mon_usage_time_stamp() -- verify non-zero usage_time on user and
-#                                     project leaves
+## @brief share_mon_usage_time_stamp() verifies a non-zero usage_time on user and project leaves
 #
-#  SYNOPSIS
-#     share_mon_usage_time_stamp { }
+# Regression coverage for CS-2317: prior to the fix in sge_sharetree_printing.cc,
+# sge_share_mon always reported usage_time=0 for project leaves because the printer
+# fell back to 0 when no user matched, instead of also reading PR_usage_time_stamp.
 #
-#  FUNCTION
-#     Regression coverage for CS-2317: prior to the fix in
-#     sge_sharetree_printing.cc, sge_share_mon always reported
-#     usage_time=0 for project leaves because the printer fell back to 0
-#     when no user matched, instead of also reading PR_usage_time_stamp.
+# The check submits one plain user job and one project job (both as CHECK_USER) so that
+# UU_usage_time_stamp gets set on the CHECK_USER object via the plain user job (drives
+# /CHECK_USER and any UPP leaf using it) and PR_usage_time_stamp gets set on the
+# mytestproject object via the project job (drives /mytestproject). Since 9.2 the usage
+# and the stamps are booked into the qmaster's user and project objects when a job
+# finishes, and the next share tree tick sends them as sgeE_USER_MOD / sgeE_PROJECT_MOD
+# (STREE_TICK_INTERVAL=1 in the setup). sge_share_mon renders its report in a qmaster
+# reader thread from the event mirror these events update (stored procedure, CS-3515),
+# so it sees the booked usage after the next tick. Usage that only decays is sent again
+# only once it changed by 0.1 % (CS-3512). After both jobs have finished it verifies
+# that sge_share_mon reports a non-zero usage_time on the user node, the project node
+# and the UPP leaf.
 #
-#     This check submits one plain user job and one project job (both as
-#     CHECK_USER) so that:
-#        - UU_usage_time_stamp gets set on the CHECK_USER object via the
-#          plain user job (drives /CHECK_USER and any UPP leaf using it),
-#        - PR_usage_time_stamp gets set on the mytestproject object via
-#          the project job (drives /mytestproject).
-#     After both jobs finish (and one share-tree tick has had a chance to
-#     republish, STREE_TICK_INTERVAL=1 in the setup), it verifies that
-#     sge_share_mon reports a non-zero usage_time on the user node, the
-#     project node, and the UPP leaf.
+# The function uses its own job id list so it is independent of share_mon_sharetree().
 #
-#     The function uses its own job-id list so it is independent of
-#     share_mon_sharetree().
-#*******************************************************************************
+# @return nothing, a failure is reported with ts_log_severe
 proc share_mon_usage_time_stamp {} {
    get_current_cluster_config_array ts_config
    global CHECK_USER
@@ -433,8 +427,9 @@ proc share_mon_usage_time_stamp {} {
       wait_for_jobend $jid "" 60 0
    }
 
-   # Let the TET share-tree tick republish (STREE_TICK_INTERVAL pinned to 1 s
-   # in the setup); a couple of ticks is plenty.
+   # Let the share tree tick send the booked usage to the event mirror
+   # sge_share_mon reads (STREE_TICK_INTERVAL pinned to 1 s in the setup);
+   # a couple of ticks is plenty.
    sleep_for_seconds 3
 
    sge_share_mon sharetree

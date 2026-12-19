@@ -64,9 +64,11 @@
 #       at the pinned 10 s cadence. By the time the ping fires the
 #       master UU_/PR_/UPP_ usage has already been decayed; the ping's
 #       sum_usage adds ~ 0 and does not touch the usage_time_stamp.
-#       The TET sharetree publish handler republishes after each tick
-#       so sge_share_mon's read of STN_combined_usage reflects the
-#       decayed state.
+#       The tick sends the decayed usage as sgeE_USER_MOD /
+#       sgeE_PROJECT_MOD to the event mirror sge_share_mon reads, once
+#       it changed by 0.1 % (CS-3512); with the half lives of this check
+#       (1 h, 1 min) that is every few seconds, so sge_share_mon sees
+#       the decayed state.
 #
 #     In both cases the post-wait sge_share_mon read sees the decayed
 #     values; the pinned interval is only needed for the post-refactor
