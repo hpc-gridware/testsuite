@@ -537,21 +537,13 @@ proc show_config { conf_array {short 1} { output "not_set" } } {
    }
 }
 
-#****** config/modify_setup2() *************************************************
-#  NAME
-#     modify_setup2() -- modify testsuite setup files
+## @brief Let the user change the testsuite settings
 #
-#  SYNOPSIS
-#     modify_setup2 { }
+# A change which needs a new installation shuts the old cluster down first,
+# ending its jobs, see shutdown_core_system(). See also check/setup2().
 #
-#  FUNCTION
-#     This procedure is called to let the user change testsuite settings
-#
-#  INPUTS
-#
-#  SEE ALSO
-#     check/setup2()
-#*******************************************************************************
+# @return the change level of the modified settings ("", or a combination of
+#         "compile", "install" and "stop")
 proc modify_setup2 {} {
    global ts_checktree ts_config ts_host_config ts_user_config ts_db_config ts_fs_config
    global CHECK_ACT_LEVEL CHECK_PACKAGE_DIRECTORY check_name
@@ -707,7 +699,7 @@ proc modify_setup2 {} {
       set ts_config(execd_hosts)  $old_exed
       set ts_config(master_host)  $old_master
       set ts_config(product_root) $old_root
-      shutdown_core_system 0 1
+      shutdown_core_system 0 1 1
       delete_tests $ts_config(checktree_root_dir)/install_core_system "all"
       set ts_config(execd_hosts)  $new_exed
       set ts_config(master_host)  $new_master

@@ -560,23 +560,14 @@ proc wait_for_NFS_after_compile_clean { host_list a_report } {
    return $result
 }
 
-#****** compile/compile_source() ***********************************************
-#  NAME
-#     compile_source() -- compile source code
+## @brief Compile the source code and install the binaries
 #
-#  SYNOPSIS
-#     compile_source { { do_only_hooks 0} }
+# Shuts the running cluster down first, ending its jobs, see
+# shutdown_core_system().
 #
-#  FUNCTION
-#     compile all source code
-#
-#  INPUTS
-#     { do_only_hooks 0} - if set, only compile and distinst hooks
-#     { compile_only 0}  - do not remove SGE_ROOT, just replace the binaries
-#
-#  SEE ALSO
-#     ???/???
-#*******************************************************************************
+# @param do_only_hooks if set, only compile and distinst the hooks
+# @param compile_only if set, do not remove SGE_ROOT, just replace the binaries
+# @return 0 on success, -1 on error
 proc compile_source { { do_only_hooks 0} {compile_only 0} } {
    get_current_cluster_config_array ts_config
    global ts_host_config
@@ -728,8 +719,9 @@ proc compile_source { { do_only_hooks 0} {compile_only 0} } {
       }
    }
 
-   # shutdown possibly running system (and additional config clusters)
-   shutdown_core_system $do_only_hooks 1
+   # shutdown possibly running system (and additional config clusters),
+   # its jobs must not survive into the installation of the new binaries
+   shutdown_core_system $do_only_hooks 1 1
    valgrind_analyse_copy_files
 
    # in case we have possibly installed our cluster to the hosts' init system
@@ -2028,8 +2020,12 @@ proc get_preferred_build_host {compile_hosts} {
 }
 
 
-# returns -1: error
-# returns 0 : no error
+## @brief Install the binaries from the tar or zip packages
+#
+# Shuts the running cluster down first, ending its jobs, see
+# shutdown_core_system().
+#
+# @return 0 on success, -1 on error
 proc prepare_packages { } {
    get_current_cluster_config_array ts_config
    global CHECK_PACKAGE_DIRECTORY CHECK_DEFAULTS_FILE
@@ -2076,8 +2072,8 @@ proc prepare_packages { } {
 
    if { $have_tar == 1 && $CHECK_PACKAGE_TYPE == "tar" } {
 
-      # shutdown eventually running system
-      shutdown_core_system
+      # shutdown eventually running system, ending its jobs
+      shutdown_core_system 0 0 1
 
       set tar_files [ check_packages_directory $CHECK_PACKAGE_DIRECTORY check_both tar ]
 
@@ -2214,8 +2210,8 @@ proc prepare_packages { } {
 
    if { $have_zip == 1 && $CHECK_PACKAGE_TYPE == "zip" } {
 
-      # shutdown eventually running system
-      shutdown_core_system
+      # shutdown eventually running system, ending its jobs
+      shutdown_core_system 0 0 1
 
       set zip_files [ check_packages_directory $CHECK_PACKAGE_DIRECTORY check_both zip ]
 

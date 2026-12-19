@@ -707,19 +707,14 @@ proc seek_and_destroy_sge_processes {} {
    wait_for_enter
 }
 
-#****** sge_procedures/full_shutdown_and_csp_cleanup() *************************
-#  NAME
-#     full_shutdown_and_csp_cleanup() -- cleanup on all hosts
+## @brief Clean up on all hosts of the host configuration
 #
-#  SYNOPSIS
-#     full_shutdown_and_csp_cleanup {}
+# - shuts the cluster down, ending its jobs, and the daemons of the product
+#   on every host
+# - deletes the CSP certificates of the current cluster
+# - deletes the contents of the local spool directories
 #
-#  FUNCTION
-#     Does a cleanup on all hosts in the host configuration file:
-#     - shutdown of SGE daemons
-#     - delete CSP certificats of the current cluster
-#     - delete contents of local spooldirectories
-#*******************************************************************************
+# @return nothing
 proc full_shutdown_and_csp_cleanup {} {
    global ts_host_config
    global CHECK_USER
@@ -732,8 +727,8 @@ proc full_shutdown_and_csp_cleanup {} {
       set_root_passwd
    }
 
-   # first do a regular shutdown of our cluster
-   shutdown_core_system
+   # first do a regular shutdown of our cluster, ending its jobs
+   shutdown_core_system 0 0 1
 
    # for each host which is configured in the host config
    # shutdown all sge daemons
@@ -8972,42 +8967,155 @@ proc shutdown_daemon { host service } {
 }
 
 
-#                                                             max. column:     |
-#****** sge_procedures/shutdown_core_system() ******
+## @brief End all jobs of the cluster before its execution daemons go down
 #
-#  NAME
-#     shutdown_core_system -- shutdown complete cluster
+# A job keeps running when its execd is stopped. Before the cell of the
+# cluster is wiped, the jobs are therefore deleted while the execds are still
+# up, so that the execds end them themselves (CS-3628). A regular qdel comes
+# first; jobs which did not end in time, e.g. jobs on an execd which is down,
+# are deleted with force. The processes of jobs which survive this are ended by
+# shutdown_core_system_cleanup_leftovers() once the execds are gone.
 #
-#  SYNOPSIS
-#     shutdown_core_system { }
+# Nothing is done when the qmaster is not running.
 #
-#  FUNCTION
-#     ???
+# @return nothing
+proc shutdown_core_system_end_jobs {} {
+   get_current_cluster_config_array ts_config
+
+   if {![is_qmaster_alive $ts_config(master_host) [get_qmaster_spool_dir]]} {
+      ts_log_fine "qmaster is not running, no jobs to end before the shutdown"
+      return
+   }
+
+   set jobs [string trim [start_sge_bin "qstat" "-u '*'"]]
+   if {$prg_exit_state != 0 || $jobs == ""} {
+      ts_log_fine "no jobs to end before the shutdown"
+      return
+   }
+   ts_log_fine "ending the jobs of the cluster before the shutdown:\n$jobs"
+
+   delete_all_jobs 0 0
+   if {[wait_for_end_of_all_jobs 60 0 0] != 0} {
+      ts_log_fine "jobs did not end in time, deleting them with force"
+      delete_all_jobs 0 1
+      wait_for_end_of_all_jobs 30 0 0
+   }
+}
+
+## @brief End the shepherds of this cluster which are left on a host
 #
-#  INPUTS
+# A shepherd writes its own pid into the file "pid" and the pid of its job
+# into "job_pid", both in its job directory below active_jobs of the execd
+# spool directory of the host, which is also the working directory of the
+# shepherd. Only these files are looked at, and a pid from them is used only
+# while it belongs to a running shepherd - on Linux additionally only while
+# that shepherd works in the job directory the pid file was found in. So a
+# stale pid file whose pid was reused, also by a shepherd of another cluster
+# on the same host, is ignored. The job leads its own process group; the group
+# is killed first, but only while the job is still a child of the shepherd,
+# then the shepherd. Works with and without systemd; on systemd hosts job
+# processes which are left after this are ended with their job scope.
 #
-#  RESULT
-#     ???
+# Every shepherd found is logged as INFO.
 #
-#  EXAMPLE
-#     ???
+# @param host the execution host to look at
+# @return the number of shepherds found
+proc shutdown_core_system_kill_leftover_shepherds {host} {
+   set jobs_dir "[get_spool_dir $host execd]/active_jobs"
+
+   # The script goes into "/bin/sh -c '...'" as one line, so it must not
+   # contain single quotes. Job directories of tasks of tightly integrated
+   # parallel jobs are one level deeper.
+   set script [string map [list @JOBS_DIR@ $jobs_dir] {
+      for pid_file in @JOBS_DIR@/*/pid @JOBS_DIR@/*/*/pid; do
+         [ -f "$pid_file" ] || continue;
+         dir=`dirname "$pid_file"`;
+         shepherd_pid=`cat "$pid_file" 2>/dev/null`;
+         case "$shepherd_pid" in ""|*[!0-9]*) continue;; esac;
+         case "`ps -p $shepherd_pid -o comm= 2>/dev/null`" in *shepherd*) ;; *) continue;; esac;
+         if [ -L /proc/$shepherd_pid/cwd ]; then
+            [ "`readlink /proc/$shepherd_pid/cwd 2>/dev/null`" = "`cd "$dir" && pwd -P`" ] || continue;
+         fi;
+         job_pid=`cat "$dir/job_pid" 2>/dev/null`;
+         echo "LEFTOVER_SHEPHERD pid=$shepherd_pid job_pid=${job_pid:-none} dir=$dir";
+         case "$job_pid" in
+            ""|0|1|*[!0-9]*) ;;
+            *) job_ppid=`ps -p $job_pid -o ppid= 2>/dev/null`;
+               [ "${job_ppid:-0}" -eq "$shepherd_pid" ] 2>/dev/null && kill -9 -$job_pid 2>/dev/null;;
+         esac;
+         kill -9 $shepherd_pid 2>/dev/null;
+      done;
+      echo LEFTOVER_SHEPHERD_SCAN_DONE
+   }]
+   set script [regsub -all {\s+} [string trim $script] " "]
+
+   set output [start_remote_prog $host "root" "/bin/sh" "-c '$script'" prg_exit_state 60 0 "" "" 1 0 0 0]
+   if {[string first "LEFTOVER_SHEPHERD_SCAN_DONE" $output] < 0} {
+      ts_log_fine "cannot look for leftover shepherds on host $host:\n$output"
+      return 0
+   }
+
+   set found {}
+   foreach line [split $output "\n"] {
+      if {[string match "LEFTOVER_SHEPHERD pid=*" [string trim $line]]} {
+         lappend found [string range [string trim $line] 18 end]
+      }
+   }
+   if {[llength $found] == 0} {
+      ts_log_fine "no leftover shepherds of the cluster on host $host"
+   } else {
+      ts_log_info "killed leftover shepherds of the cluster and their jobs on host $host:\n[join $found "\n"]"
+   }
+
+   return [llength $found]
+}
+
+## @brief Remove leftover job processes and job units of this cluster from a host
 #
-#  NOTES
-#     ???
+# Called by shutdown_core_system() with end_jobs once the execution daemons
+# are down and before the cell is wiped. Anything found here is a job which
+# survived the shutdown. It is logged, so that a test leaking jobs into the
+# next installation is visible:
 #
-#  BUGS
-#     ???
+# - running shepherds of this cluster and the process groups of their jobs,
+#   see shutdown_core_system_kill_leftover_shepherds(), on every host;
+# - on hosts with systemd, with a product using it, the job scopes and job
+#   slices of this cluster which are still loaded, see
+#   systemd_cleanup_leftover_job_units().
 #
-#  SEE ALSO
-#     sge_procedures/shutdown_core_system()
-#     sge_procedures/startup_core_system()
-#     sge_procedures/shutdown_all_shadowd()
-#     sge_procedures/shutdown_system_daemon()
-#     sge_procedures/startup_qmaster()
-#     sge_procedures/startup_execd()
-#     sge_procedures/startup_shadowd()
-#*******************************
-proc shutdown_core_system {{only_hooks 0} {with_additional_clusters 0}} {
+# @param host the execution host to clean up
+# @return the number of leftovers found
+proc shutdown_core_system_cleanup_leftovers {host} {
+   set found [shutdown_core_system_kill_leftover_shepherds $host]
+   if {[ge_has_feature "systemd" 1] && [host_has_systemd $host]} {
+      incr found [systemd_cleanup_leftover_job_units $host]
+   }
+   return $found
+}
+
+## @brief Shut the cluster down
+#
+# Stops the execution daemons, the shadow daemons and the qmaster, kills the
+# daemons which did not go away and looks for core files.
+#
+# Without end_jobs, running jobs survive the shutdown of their execd, as they
+# do in a real cluster. Restarts which test the reconnection of an execd to
+# its running jobs rely on this.
+#
+# With end_jobs, all jobs are deleted before the execution daemons go down
+# (and execds stopped with qconf are told to kill their jobs), and leftover
+# job processes and systemd job units of this cluster are removed from every
+# execution host once the execds are gone. Use it before the cell is wiped
+# (install, reinstall, new binaries): a job surviving an installation keeps
+# its systemd scope, and a job of the new cluster with the same job id cannot
+# start its own then ("Unit ... was already loaded", CS-3628).
+#
+# @param only_hooks if not 0, only the shutdown hooks are run
+# @param with_additional_clusters if not 0, the additional clusters are shut
+#        down as well
+# @param end_jobs if not 0, end all jobs and remove their leftovers, see above
+# @return nothing
+proc shutdown_core_system {{only_hooks 0} {with_additional_clusters 0} {end_jobs 0}} {
    global CHECK_USER
    global CHECK_ADMIN_USER_SYSTEM CHECK_INSTALL_RC
    get_current_cluster_config_array ts_config
@@ -9017,6 +9125,10 @@ proc shutdown_core_system {{only_hooks 0} {with_additional_clusters 0}} {
    if {$only_hooks != 0} {
       ts_log_fine "skip shutdown core system, I am in only hooks mode"
       return
+   }
+
+   if {$end_jobs} {
+      shutdown_core_system_end_jobs
    }
 
    # stop with systemd whereever is possible
@@ -9033,8 +9145,12 @@ proc shutdown_core_system {{only_hooks 0} {with_additional_clusters 0}} {
          }
       }
    } else {
-      # shutdown all execds via qconf
-      set result [start_sge_bin "qconf" "-ke all"]
+      # shutdown all execds via qconf, with end_jobs they kill their jobs
+      if {$end_jobs} {
+         set result [start_sge_bin "qconf" "-kej all"]
+      } else {
+         set result [start_sge_bin "qconf" "-ke all"]
+      }
       ts_log_fine $result
    }
 
@@ -9112,6 +9228,13 @@ proc shutdown_core_system {{only_hooks 0} {with_additional_clusters 0}} {
             ts_log_fine "process \"$process\" on host \"$host\" is still running!"
             shutdown_system_daemon $host $proccess_names
          }
+      }
+   }
+
+   # the execds are gone now, remove what is left of their jobs
+   if {$end_jobs} {
+      foreach host $ts_config(execd_nodes) {
+         shutdown_core_system_cleanup_leftovers $host
       }
    }
 

@@ -65,6 +65,14 @@ proc install_spool_database {} {
    spool_database_init
 }
 
+## @brief Shut down the running cluster and wipe its cell before an installation
+#
+# The cluster is shut down with its jobs ended, so that no job of the old
+# installation survives into the new one, see shutdown_core_system(). Unless
+# the installed system is used, the cell directory, the TLS keys of the port
+# and the init system entries of the cluster hosts are removed.
+#
+# @return nothing
 proc kill_running_system {} {
    global ts_config
    global CHECK_USER CORE_INSTALLED
@@ -80,7 +88,8 @@ proc kill_running_system {} {
    set CORE_INSTALLED ""
    write_install_list
 
-   shutdown_core_system
+   # the jobs of the old installation must not survive into the new one
+   shutdown_core_system 0 0 1
 
    if {$check_use_installed_system == 0} {
       if {[remote_file_isdirectory $ts_config(master_host) "$ts_config(product_root)/$ts_config(cell)"]} {

@@ -561,6 +561,98 @@ proc systemd_check_cleanup_failed_units {host} {
    return 0
 }
 
+## @brief Stop the job scopes and job slices of this cluster left on a host
+#
+# Unlike systemd_check_cleanup_job_slices(), the verdict after a test, this is
+# the cleanup before the cell of the cluster is wiped. shutdown_core_system()
+# calls it with end_jobs once the execution daemons are down. Every job scope
+# (`ocs<port>.<job>...scope`), the shepherd scope (`ocs<port>-shepherds.scope`)
+# and every per job slice (`ocs<port>-jobs-<job>...slice`) still loaded is
+# logged with its status as INFO and stopped, which kills the processes left
+# in it. The failed units of the cluster are reset afterwards. A leftover scope
+# keeps a job of the next installation with the same job id from starting
+# ("Unit ... was already loaded", CS-3628).
+#
+# The toplevel slices `ocs<port>.slice` and `ocs<port>-jobs.slice` are left
+# alone, they are no job's own unit.
+#
+# @param host the host to clean up, a host with systemd
+# @return the number of leftover units found
+proc systemd_cleanup_leftover_job_units {host} {
+   set slice_name [systemd_get_slice_name]
+   set patterns "'${slice_name}.*' '${slice_name}-*'"
+
+   set output [start_remote_prog $host "root" "systemctl" \
+                  "list-units --plain --no-legend --no-pager $patterns" \
+                  prg_exit_state 60 0 "" "" 1 0 0 0]
+   if {$prg_exit_state != 0} {
+      ts_log_fine "cannot list the systemd units of the cluster on host $host:\n$output"
+      return 0
+   }
+
+   # Scopes first, slices last: stopping a job slice stops the scopes in it as
+   # well, and a scope stopped that way would be reported as a failed stop.
+   set scopes {}
+   set slices {}
+   foreach line [split $output "\n"] {
+      set unit [lindex [string trim $line] 0]
+      if {[string match "${slice_name}.*.scope" $unit] ||
+          [string match "${slice_name}-*.scope" $unit]} {
+         lappend scopes $unit
+      } elseif {[string match "${slice_name}-jobs-*.slice" $unit]} {
+         lappend slices $unit
+      }
+   }
+   set units [concat $scopes $slices]
+
+   set found 0
+   if {[llength $units] > 0} {
+      set msg "stopped leftover systemd job units of the cluster on host $host:"
+      foreach unit $units {
+         set status [start_remote_prog $host "root" "systemctl" "--no-pager status $unit" \
+                        prg_exit_state 60 0 "" "" 1 0 0 0]
+         set output [start_remote_prog $host "root" "systemctl" "stop $unit" \
+                        prg_exit_state 60 0 "" "" 1 0 0 0]
+         append msg "\n$unit"
+         # exit status 5: the unit went away in the meantime, it is no error
+         if {$prg_exit_state != 0 && $prg_exit_state != 5} {
+            append msg " (stop failed with exit status $prg_exit_state: [string trim $output])"
+         }
+         append msg "\n[string trim $status]\n"
+      }
+      ts_log_info $msg
+      incr found [llength $units]
+   }
+
+   set output [start_remote_prog $host "root" "systemctl" \
+                  "list-units --all --state=failed --plain --no-legend --no-pager $patterns" \
+                  prg_exit_state 60 0 "" "" 1 0 0 0]
+   set failed {}
+   if {$prg_exit_state == 0} {
+      foreach line [split $output "\n"] {
+         set unit [lindex [string trim $line] 0]
+         if {$unit != ""} {
+            lappend failed $unit
+         }
+      }
+   }
+   if {[llength $failed] > 0} {
+      set output [start_remote_prog $host "root" "systemctl" "reset-failed $failed" \
+                     prg_exit_state 60 0 "" "" 1 0 0 0]
+      set msg "reset leftover failed systemd units of the cluster on host $host: [join $failed ", "]"
+      if {$prg_exit_state != 0} {
+         append msg "\nreset-failed failed with exit status $prg_exit_state: [string trim $output]"
+      }
+      ts_log_info $msg
+      incr found [llength $failed]
+   }
+
+   if {$found == 0} {
+      ts_log_fine "no leftover systemd job units of the cluster on host $host"
+   }
+   return $found
+}
+
 ###
 # @brief Wait until no per job systemd slice is left on the given hosts.
 #

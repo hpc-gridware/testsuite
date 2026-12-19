@@ -6795,14 +6795,15 @@ proc get_user_input { what } {
 
 ## @brief Shut the cluster down and leave a clean state behind
 #
-# Stops all daemons of the cluster and of the additional clusters. The
+# Stops all daemons of the cluster and of the additional clusters, and ends
+# the jobs of the cluster, so that none survives into a later installation. The
 # systemd units of the cluster hosts are removed as well, with and without
 # the install_rc option, see remove_from_init_system(). Used by menu item 9
 # and by the kill command line option, with or without check / check_all.
 #
 # @return nothing
 proc shutdown_cluster_and_init_system {} {
-   shutdown_core_system 0 1
+   shutdown_core_system 0 1 1
    remove_cluster_hosts_from_init_system
 }
 
@@ -6850,6 +6851,13 @@ proc ask_user_yes_or_no { question } {
    return 0
 }
 
+## @brief The interactive main menu of the testsuite
+#
+# Loops until the user leaves it. The items which install new binaries or a
+# new cluster shut the old cluster down first, ending its jobs, see
+# shutdown_core_system().
+#
+# @return nothing
 proc menu {} {
    global CHECK_ACT_PATH CHECK_INFORMATION_FILE CHECK_INFORMATION_EXT
    global CHECK_REPORT_FILE
@@ -7030,8 +7038,9 @@ proc menu {} {
             report_create "Installing binaries" report
             report_write_html report
 
-            # shutdown possibly running system (and additional config clusters)
-            shutdown_core_system 0 1
+            # shutdown possibly running system (and additional config clusters),
+            # its jobs must not survive into the new installation
+            shutdown_core_system 0 1 1
             # compile hosts required for master, exec, shadow, submit_only hosts
             set compile_hosts [compile_host_list]
             # eliminate duplicates
