@@ -139,26 +139,29 @@ proc cs3291_cleanup {} {
 
 ## @brief Make a file or directory immutable as root, remember it for cs3291_make_mutable
 #
+# A file to be created is created and made immutable in one remote command, so that nothing can
+# remove it between the two steps. On failure nothing is left to take back.
+#
 # @param path      the file or directory
 # @param do_create 1: create an empty file at path first
 # @return 0 on success, 1 on error
 proc cs3291_make_immutable {path {do_create 0}} {
    global cs3291_host cs3291_immutable cs3291_created
 
-   set cs3291_created $do_create
    if {$do_create} {
-      set output [start_remote_prog $cs3291_host "root" "touch" $path]
-      if {$prg_exit_state != 0} {
-         ts_log_severe "cannot create $path on host $cs3291_host:\n$output"
-         return 1
-      }
+      set output [start_remote_prog $cs3291_host "root" "/bin/sh" "-c 'touch $path && chattr +i $path'"]
+   } else {
+      set output [start_remote_prog $cs3291_host "root" "chattr" "+i $path"]
    }
-   set cs3291_immutable $path
-   set output [start_remote_prog $cs3291_host "root" "chattr" "+i $path"]
    if {$prg_exit_state != 0} {
       ts_log_config "cannot make $path immutable on host $cs3291_host:\n$output"
+      if {$do_create} {
+         start_remote_prog $cs3291_host "root" "rm" "-f $path"
+      }
       return 1
    }
+   set cs3291_created $do_create
+   set cs3291_immutable $path
    return 0
 }
 
@@ -398,11 +401,19 @@ proc cs3291_spool_failure {} {
       return
    }
 
-   # sge_execd writes the spool file of job 12345.1 to jobs/00/0001/.2345.1, then renames it
+   # sge_execd writes the spool file of job 12345.1 to jobs/00/0001/.2345.1, then renames it to
+   # jobs/00/0001/2345.1. Under load it may still be spooling the started job: its rename would
+   # remove the file made here, so wait until the spool file is complete
    set id [format "%010d" $job_id]
-   set spool_file "[get_spool_dir $cs3291_host "execd"]/jobs/[string range $id 0 1]/[string range $id 2 5]"
-   append spool_file "/.[string range $id 6 9].1"
-   if {[cs3291_make_immutable $spool_file 1] != 0} {
+   set spool_dir "[get_spool_dir $cs3291_host "execd"]/jobs/[string range $id 0 1]/[string range $id 2 5]"
+   set spool_file "$spool_dir/[string range $id 6 9].1"
+   set temp_file "$spool_dir/.[string range $id 6 9].1"
+   if {[wait_for_remote_file $cs3291_host "root" $spool_file 60] != 0 ||
+       [wait_for_remote_file $cs3291_host "root" $temp_file 60 1 1] != 0} {
+      delete_job $job_id 1
+      return
+   }
+   if {[cs3291_make_immutable $temp_file 1] != 0} {
       cs3291_make_mutable
       delete_job $job_id 1
       return
