@@ -1,0 +1,177 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3499: a process resolves the name of its own host once, the first time it needs it. The
+# resolution ran while the component mutex was held. A lookup taking longer than 15 seconds makes
+# sge_gethostbyname() log a warning, sge_log() asks for the host name, which takes the same mutex
+# again: the process hangs forever, sge_qmaster at its start and every client before it contacts
+# sge_qmaster.
+#
+# The check builds a preload library (slowres.c) that delays the first gethostbyname_r() call by
+# 16 seconds and runs qconf -sh with it. qconf has to log the slow lookup and list the
+# administrative hosts; before the fix it hung and was killed by timeout.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range {"9.0.16 9.1.9" ""}
+
+set check_root_access_needs "no"
+
+set check_name           "issue_3499"
+set check_category       "BUG QCONF VERIFIED"
+set check_description(0) "a client does not hang when the lookup of its own host name is slow\
+                          (CS-3499)"
+
+set check_needs          "init_core_system"
+
+set check_setup_function issue_3499_setup
+set check_cleanup_function issue_3499_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3499_slow_own_host_lookup"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief find a Linux host with a C compiler and timeout, build the preload library on it
+#
+# @return 0 on success, 99 when the check cannot run on this cluster
+proc issue_3499_setup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_ACTUAL_TEST_PATH CHECK_USER
+   global issue_3499_host issue_3499_lib
+
+   set issue_3499_host ""
+   set issue_3499_lib ""
+
+   # the preload library replaces the glibc gethostbyname_r(), the other systems differ
+   foreach host [lsort -unique [concat $ts_config(master_host) $ts_config(execd_nodes)]] {
+      set arch [resolve_arch $host]
+      if {![string match "lx-*" $arch] && ![string match "ulx-*" $arch]} {
+         ts_log_fine "host $host ($arch) is not a Linux host"
+         continue
+      }
+      start_remote_prog $host $CHECK_USER "cc" "--version" prg_exit_state 60 0 "" "" 1 0 0 0
+      if {$prg_exit_state != 0} {
+         ts_log_fine "host $host has no C compiler"
+         continue
+      }
+      # timeout kills a hanging qconf, see issue_3499_slow_own_host_lookup
+      start_remote_prog $host $CHECK_USER "timeout" "--version" prg_exit_state 60 0 "" "" 1 0 0 0
+      if {$prg_exit_state != 0} {
+         ts_log_fine "host $host has no timeout command"
+         continue
+      }
+      set issue_3499_host $host
+      break
+   }
+   if {$issue_3499_host eq ""} {
+      ts_log_config "the check needs a Linux host with a C compiler (cc) to build its preload\
+                     library and the timeout command"
+      return 99
+   }
+
+   set issue_3499_lib [get_tmp_file_name $issue_3499_host "cs3499" "so" 1]
+   set output [start_remote_prog $issue_3499_host $CHECK_USER "cc" \
+                  "-shared -fPIC -o $issue_3499_lib $CHECK_ACTUAL_TEST_PATH/slowres.c -ldl"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot build the preload library $issue_3499_lib on host\
+                     $issue_3499_host:\n$output"
+      return 99
+   }
+   ts_log_fine "built the preload library $issue_3499_lib on host $issue_3499_host"
+
+   return 0
+}
+
+## @brief remove the preload library
+#
+# @return none
+proc issue_3499_cleanup {} {
+   global CHECK_USER
+   global issue_3499_host issue_3499_lib
+
+   if {$issue_3499_host ne "" && $issue_3499_lib ne ""} {
+      start_remote_prog $issue_3499_host $CHECK_USER "rm" "-f $issue_3499_lib"
+   }
+
+   unset -nocomplain issue_3499_host issue_3499_lib
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief qconf -sh with a slow lookup of the own host name lists the administrative hosts
+#
+# The first gethostbyname_r() call of qconf is the resolution of its own host name. It sleeps
+# 16 seconds, longer than the 15 seconds after which sge_gethostbyname() logs the slow lookup.
+# timeout kills qconf with SIGKILL after 120 seconds: a qconf that hangs on the component mutex
+# does not end on SIGTERM.
+#
+# @return none
+proc issue_3499_slow_own_host_lookup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+   global issue_3499_host issue_3499_lib
+
+   set delay 16
+   set limit 120
+   set qconf "$ts_config(product_root)/bin/[resolve_arch $issue_3499_host]/qconf"
+
+   set envlist(LD_PRELOAD) $issue_3499_lib
+   set envlist(SLOWRES_SECONDS) $delay
+   set envlist(SLOWRES_CALLS) 1
+   set output [start_remote_prog $issue_3499_host $CHECK_USER "timeout" \
+                  "-s KILL $limit $qconf -sh" prg_exit_state [expr {$limit + 60}] 0 "" envlist]
+   set exit_state $prg_exit_state
+   ts_log_fine "qconf -sh with a slow host name lookup exited with $exit_state:\n$output"
+
+   if {![string match "*slowres: gethostbyname_r*" $output]} {
+      ts_log_severe "the preload library $issue_3499_lib did not delay the host name lookup of\
+                     qconf on host $issue_3499_host, the check tested nothing:\n$output"
+      return
+   }
+   if {$exit_state == 137} {
+      ts_log_severe "qconf -sh hung after the lookup of its own host name took $delay seconds,\
+                     it was killed after $limit seconds:\n$output"
+      return
+   }
+   if {$exit_state != 0} {
+      ts_log_severe "qconf -sh with a slow host name lookup exited with $exit_state:\n$output"
+      return
+   }
+   if {![regexp {gethostbyname\(.*\) took [0-9]+ seconds} $output]} {
+      ts_log_severe "qconf -sh did not log the slow lookup of its own host name:\n$output"
+      return
+   }
+   if {[string first [resolve_host $ts_config(master_host)] $output] < 0} {
+      ts_log_severe "qconf -sh did not list the administrative host\
+                     $ts_config(master_host):\n$output"
+   }
+}
