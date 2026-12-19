@@ -592,8 +592,9 @@ proc share_mon_usage_cleanup {} {
       }
       sharetree_usage_cleanup [lrange $users 0 0] {}
       if {$sharetree_usage_cleanup_times(clearusage_run) != 1} {
-         ts_log_severe "sharetree_usage_cleanup did not run qconf -clearusage, though a user and a project\
-                        with usage stay"
+         set msg "sharetree_usage_cleanup did not run qconf -clearusage,"
+         append msg " though a user and a project with usage stay"
+         ts_log_severe $msg
       }
       set left [sharetree_usage_left]
       if {$left != 0} {
