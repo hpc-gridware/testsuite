@@ -104,6 +104,8 @@ lappend commlib_module_tests {test_comm_xml_messages "9.2.0" 0 ""}
 lappend commlib_module_tests {test_comm_handle_lifecycle "9.2.0" 0 ""}
 # CS-3458: an acknowledged message nobody checked does not hold up the close of its connection
 lappend commlib_module_tests {test_comm_close_ack "9.2.0" 0 ""}
+# CS-3158: the last message of a client survives its shutdown with ignored timeouts
+lappend commlib_module_tests {test_comm_shutdown_ccrm "9.1.10" 0 ""}
 
 # the levels of binaries which the version of the cluster does not have are left out
 # when the check tree is read, see ocs_module_test_set_version_ranges
@@ -142,6 +144,7 @@ set check_description(26) "test_comm_ssl_setup"
 set check_description(27) "test_comm_xml_messages"
 set check_description(28) "test_comm_handle_lifecycle"
 set check_description(29) "test_comm_close_ack"
+set check_description(30) "test_comm_shutdown_ccrm"
 
 set check_functions {}
 lappend check_functions "commlib_module_tests_run"

@@ -28,6 +28,11 @@
 #
 # The warnings are written with literal text, not with a message macro, so they are matched as
 # they are.
+#
+# CS-3158: an event client stopped with SIGINT closed its connection right after writing its exit
+# message, and the qmaster deleted the received but not yet handled message with the connection,
+# so the client stayed registered until its acknowledge timeout. Level 1 stops qevent with SIGINT
+# many times and expects every one of them to deregister.
 
 # define global variable in this namespace
 global check_name
@@ -38,11 +43,14 @@ global check_functions
 global check_root_access_needs
 global check_version_range
 
-set check_version_range "9.1.7"
+set check_version_range(0) "9.1.7"
+# the event client exit is reliable for every client only since CS-3158
+set check_version_range(1) "9.1.10"
 
 set check_name           "issue_2899"
 set check_category       "BUG EVENTCLIENT VERIFIED"
 set check_description(0) "registering an event client keeps the GDI request's event master transaction"
+set check_description(1) "qevent stopped with SIGINT deregisters every time (CS-3158)"
 
 set check_needs          "init_core_system"
 
@@ -50,7 +58,7 @@ set check_setup_function issue_2899_setup
 set check_cleanup_function issue_2899_cleanup
 
 set check_functions {}
-lappend check_functions "issue_2899_register_event_client"
+lappend check_functions "issue_2899_run_level"
 
 # ---------------------------------------------------------------------------
 # setup / cleanup
@@ -84,8 +92,8 @@ proc issue_2899_cleanup {} {
 
    # a qevent which did not deregister stays registered until the acknowledge timeout of at least
    # 600 s - do not leave it behind for the following checks
-   if {$issue_2899_ec_id != "" && [lsearch -exact [issue_2899_qevent_ids] $issue_2899_ec_id] >= 0} {
-      del_event_client_list "id" $issue_2899_ec_id "" "" 0
+   foreach id [issue_2899_qevent_ids] {
+      del_event_client_list "id" $id "" "" 0
    }
 
    unset -nocomplain issue_2899_qevent issue_2899_messages issue_2899_warnings issue_2899_ec_id
@@ -133,6 +141,55 @@ proc issue_2899_qevent_ids {} {
 # ---------------------------------------------------------------------------
 # checks
 # ---------------------------------------------------------------------------
+
+## @brief run the check function of the current runlevel
+#
+# @return nothing
+proc issue_2899_run_level {} {
+   global CHECK_ACT_LEVEL
+
+   switch -- $CHECK_ACT_LEVEL {
+      0 {
+         issue_2899_register_event_client
+      }
+      1 {
+         issue_2899_sigint_loop
+      }
+   }
+}
+
+## @brief qevent stopped with SIGINT deregisters every time (CS-3158)
+#
+# Starts "qevent -ts" 30 times on the master host and stops it with SIGINT once it is registered,
+# see qevent_sigint_loop.sh. Before the fix about one in 15 left its event client registered.
+#
+# @return nothing
+proc issue_2899_sigint_loop {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER CHECK_ACTUAL_TEST_PATH issue_2899_qevent
+
+   set cycles 30
+   set settings "$ts_config(product_root)/$ts_config(cell)/common/settings.sh"
+   set output [start_remote_prog $ts_config(master_host) $CHECK_USER "/bin/sh" \
+               "$CHECK_ACTUAL_TEST_PATH/qevent_sigint_loop.sh $settings $issue_2899_qevent $cycles" \
+               prg_exit_state 1200]
+   ts_log_fine $output
+
+   if {![regexp {RESULT cycles=(\d+) registered=(\d+) leftover=(\d+)} $output match \
+         done registered leftover]} {
+      ts_log_severe "the qevent loop did not finish (exit status $prg_exit_state):\n$output"
+      return
+   }
+   if {$registered != $cycles} {
+      ts_log_severe "only $registered of $cycles qevent processes registered at the qmaster:\n$output"
+   }
+   if {[regexp {KILLED} $output]} {
+      ts_log_severe "a qevent did not end within 10 seconds after SIGINT:\n$output"
+   }
+   if {$leftover > 0} {
+      ts_log_severe "$leftover of $cycles qevent processes stopped with SIGINT did not deregister:\n$output"
+   }
+}
 
 ## @brief an event client registering via GDI does not end the worker's transaction
 #
