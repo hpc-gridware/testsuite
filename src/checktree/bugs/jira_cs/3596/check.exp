@@ -1,0 +1,251 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3596: the failure reason of a job or pe task start whose job spool file could not be written
+# was taken from the log buffer of the thread. When only the rename() of the temporary spool file
+# failed, nothing had been written into the buffer, and the reason was the text of an earlier log
+# line.
+#
+# The master task of a tightly integrated job starts a pe task while the spool file of the job is
+# immutable: sge_execd writes the temporary file, the rename() onto the spool file fails with
+# EPERM, and the start of the task fails. The reason sge_execd logs for it has to name the failed
+# rename(). Making a file immutable needs root and a local execd spool directory.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "yes"
+set check_version_range {"9.0.16 9.1.10" ""}
+
+# define test's name and run level descriptions
+set check_name            "cs3596"
+set check_category        "BUG EXECD PARALLEL VERIFIED"
+set check_description(0)  "the start failure of a pe task whose job spool file can't be renamed names the failed\
+                           rename(), not a stale log text"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3596_setup
+set check_cleanup_function cs3596_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3596_rename_failure"
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Create a tightly integrated parallel environment, a queue with 2 slots on one host and
+#         a host local directory for the files which synchronize the job with the check
+#
+# @return 0 on success, 99 when the host has no local execd spool directory or no chattr,
+#         1 on error
+proc cs3596_setup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+   global cs3596_host cs3596_marker_dir cs3596_immutable
+
+   set cs3596_host [lindex $ts_config(execd_nodes) 0]
+   set cs3596_marker_dir "/tmp/cs3596_$ts_config(commd_port)"
+   set cs3596_immutable ""
+
+   if {[get_local_spool_dir $cs3596_host "execd" 0] == ""} {
+      ts_log_config "host $cs3596_host has no local execd spool directory, the check needs one to make\
+                     files in it immutable"
+      return 99
+   }
+   set output [start_remote_prog $cs3596_host "root" "chattr" "--help"]
+   if {[string first "Usage" $output] < 0 && [string first "usage" $output] < 0} {
+      ts_log_config "chattr is not available on host $cs3596_host:\n$output"
+      return 99
+   }
+
+   set output [start_remote_prog $cs3596_host $CHECK_USER "mkdir" "-p $cs3596_marker_dir"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot make the directory $cs3596_marker_dir on host $cs3596_host:\n$output"
+      return 1
+   }
+
+   set pe(slots)               10
+   set pe(allocation_rule)     "\$pe_slots"
+   set pe(control_slaves)      "TRUE"
+   set pe(job_is_first_task)   "TRUE"
+   add_pe "cs3596.pe" pe
+
+   set queue_conf(slots)   2
+   set queue_conf(pe_list) "cs3596.pe"
+   add_queue "cs3596.q" $cs3596_host queue_conf
+
+   return 0
+}
+
+## @brief Make the spool file mutable again, delete the jobs, the queue, the parallel environment
+#         and the files of the check
+#
+# @return nothing
+proc cs3596_cleanup {} {
+   global CHECK_USER
+   global cs3596_host cs3596_marker_dir
+
+   cs3596_make_mutable
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs 60
+
+   del_queue "cs3596.q" "" 1 1
+   del_pe "cs3596.pe"
+
+   start_remote_prog $cs3596_host $CHECK_USER "rm" "-rf $cs3596_marker_dir"
+
+   unset -nocomplain cs3596_host cs3596_marker_dir cs3596_immutable
+}
+
+# -------- helper procedures -------------------------------------------------
+
+## @brief Take back the immutable flag of the spool file, if it is set
+#
+# @return nothing
+proc cs3596_make_mutable {} {
+   global cs3596_host cs3596_immutable
+
+   if {$cs3596_immutable != ""} {
+      set output [start_remote_prog $cs3596_host "root" "chattr" "-i $cs3596_immutable"]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "cannot make $cs3596_immutable mutable again on host $cs3596_host:\n$output"
+      }
+      set cs3596_immutable ""
+   }
+}
+
+## @brief Write a file of the synchronization between the job and the check
+#
+# @param name the name of the file
+# @return nothing
+proc cs3596_signal_job {name} {
+   global CHECK_USER
+   global cs3596_host cs3596_marker_dir
+
+   set output [start_remote_prog $cs3596_host $CHECK_USER "touch" "$cs3596_marker_dir/$name"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot create $cs3596_marker_dir/$name on host $cs3596_host:\n$output"
+   }
+}
+
+## @brief Get the lines of the execd messages file which report a failed start of a job
+#
+# @param job_id the job
+# @return the lines, a list
+proc cs3596_start_failure_lines {job_id} {
+   global cs3596_host
+
+   set messages [get_execd_messages_file $cs3596_host]
+   set output [start_remote_prog $cs3596_host "root" "grep" "-F \"\\\"$job_id\\\":\" $messages"]
+   set lines {}
+   foreach line [split $output "\n"] {
+      if {[string first "can't start job" $line] >= 0} {
+         lappend lines [string trim $line]
+      }
+   }
+   return $lines
+}
+
+# -------- test procedures ---------------------------------------------------
+
+## @brief A pe task whose job spool file can't be renamed is refused, the logged reason names the
+#         failed rename()
+#
+# Before the fix the reason was the text the thread logged before, e.g. an unrelated message.
+#
+# @return nothing, a failure is reported with ts_log_severe
+proc cs3596_rename_failure {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_ACTUAL_TEST_PATH CHECK_USER
+   global cs3596_host cs3596_marker_dir cs3596_immutable
+
+   start_remote_prog $cs3596_host $CHECK_USER "rm" "-f $cs3596_marker_dir/go1 $cs3596_marker_dir/done1\
+                                                     $cs3596_marker_dir/go2"
+
+   set qrsh "$ts_config(product_root)/bin/[resolve_arch $cs3596_host]/qrsh"
+   set job_id [submit_job "-pe cs3596.pe 2 -q cs3596.q -o /dev/null -j y\
+                           $CHECK_ACTUAL_TEST_PATH/cs3596_job.sh $qrsh $cs3596_marker_dir"]
+   if {$job_id <= 0} {
+      return
+   }
+   if {[wait_for_jobstart $job_id "" 60] != 0} {
+      delete_job $job_id 1
+      return
+   }
+
+   # sge_execd spools job 12345.1 into jobs/00/0001/2345.1, through the temporary file .2345.1
+   set id [format "%010d" $job_id]
+   set spool_file "[get_spool_dir $cs3596_host "execd"]/jobs/[string range $id 0 1]/[string range $id 2 5]"
+   append spool_file "/[string range $id 6 9].1"
+   if {[wait_for_remote_file $cs3596_host "root" $spool_file 60] != 0} {
+      delete_job $job_id 1
+      return
+   }
+   set output [start_remote_prog $cs3596_host "root" "chattr" "+i $spool_file"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot make $spool_file immutable on host $cs3596_host:\n$output"
+      delete_job $job_id 1
+      return
+   }
+   set cs3596_immutable $spool_file
+
+   cs3596_signal_job "go1"
+   set ret [wait_for_remote_file $cs3596_host "root" "$cs3596_marker_dir/done1" 120]
+   cs3596_make_mutable
+   cs3596_signal_job "go2"
+   if {$ret != 0} {
+      ts_log_severe "the pe task of job $job_id did not end"
+      delete_job $job_id 1
+      return
+   }
+
+   set lines [cs3596_start_failure_lines $job_id]
+   if {[llength $lines] == 0} {
+      ts_log_severe "the execd messages file of host $cs3596_host reports no failed start of job $job_id"
+   } else {
+      # sge_execd names the files relative to its spool directory, its working directory
+      set file "jobs/[string range $id 0 1]/[string range $id 2 5]/[string range $id 6 9].1"
+      set tmp_file "[file dirname $file]/.[file tail $file]"
+      set found 0
+      foreach line $lines {
+         if {[regexp "rename\\((\\S*/)?[string map {. \\.} $tmp_file], (\\S*/)?[string map {. \\.} $file]\\) failed:" \
+               $line]} {
+            set found 1
+         }
+      }
+      if {!$found} {
+         ts_log_severe "the failed start of a pe task of job $job_id doesn't name the failed rename() of\
+                        $tmp_file:\n[join $lines "\n"]"
+      }
+   }
+
+   # the queue instance, which may be in error state now, is deleted by the cleanup
+   wait_for_job_end $job_id 120
+}
