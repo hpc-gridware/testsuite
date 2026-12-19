@@ -1,0 +1,245 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+# A resource quota limit on slots that is restricted to one cluster queue
+# ("queues a.q to slots=5") has to hold for parallel jobs also when the hosts
+# carry a second queue instance the rule does not cover.
+#
+# parallel_rqs_slots_by_time() caches the result of a limit in a->limit_list.
+# When the limit is found exceeded, the entry holds the result, but its slot
+# count is still INT_MAX. parallel_check_and_debit_rqs_slots() only took the
+# minimum of the slot count and booked the queue instance anyway, when the host
+# was still evaluated because of its second queue instance (CS-3621). A master
+# queue request (-masterq) leads to this path every time.
+#
+# The limited queue is on 4 hosts, the second queue on 2 of them. With the
+# queue sort method seqno the hosts without the second queue come first, so the
+# limit is found exceeded there while a host with both queue instances is still
+# to come, as in the layout of the report.
+#
+# The check fails if qquota shows a usage of the limit above the limit.
+
+set check_version_range     "9.0.0"
+set check_root_access_needs "no"
+
+set check_name           "rqs_queue_slots_limit"
+set check_category       "RQS SCHEDULER VERIFIED"
+set check_description(0) "a resource quota slots limit on one cluster queue holds when the hosts have a second queue"
+
+set check_needs          "init_core_system"
+
+set check_setup_function   rqs_qs_setup
+set check_cleanup_function rqs_qs_cleanup
+
+set check_functions {}
+lappend check_functions "rqs_qs_masterq_other_queue"
+lappend check_functions "rqs_qs_masterq_limited_queue"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+proc rqs_qs_setup {} {
+   get_current_cluster_config_array ts_config
+   global check_name
+   global rqs_qs_hosts rqs_qs_host_backup rqs_qs_rqs_name rqs_qs_pe_name
+   global rqs_qs_queue_a rqs_qs_queue_b rqs_qs_limit
+
+   set rqs_qs_rqs_name "rqs_qs"
+   set rqs_qs_pe_name  "rqsqs.pe"
+   set rqs_qs_queue_a  "rqsqsa.q"
+   set rqs_qs_queue_b  "rqsqsb.q"
+   set rqs_qs_limit    5
+
+   set rqs_qs_hosts [host_conf_get_suited_hosts 4]
+   if {[llength $rqs_qs_hosts] < 4} {
+      ts_log_config "this check needs 4 execution hosts, got $rqs_qs_hosts"
+      return 99
+   }
+   # the second queue only on the last 2 hosts
+   set hosts_b [lrange $rqs_qs_hosts 2 3]
+
+   # hosts are visited in the order of the queue sequence numbers
+   set sched_conf(queue_sort_method) "seqno"
+   if {[set_schedd_config sched_conf] < 0} {
+      ts_log_config "cannot set the queue sort method seqno"
+      return 99
+   }
+
+   # the hosts offer enough slots for both queues
+   foreach host $rqs_qs_hosts {
+      unset -nocomplain eh_bkup eh
+      get_exechost eh_bkup $host
+      set rqs_qs_host_backup($host) $eh_bkup(complex_values)
+      add_or_replace_array_param eh eh_bkup "complex_values" "slots" 10
+      if {[set_exechost eh $host] < 0} {
+         ts_log_config "cannot set the slots on host $host"
+         return 99
+      }
+   }
+
+   set pe(slots)             100
+   set pe(allocation_rule)   "\$round_robin"
+   set pe(job_is_first_task) "FALSE"
+   if {[add_pe $rqs_qs_pe_name pe] != 0} {
+      ts_log_config "cannot add the parallel environment $rqs_qs_pe_name"
+      return 99
+   }
+
+   # the limited queue, and a second queue on the same hosts that the rule does not cover
+   # the hosts without the second queue get the lower sequence number
+   set qa(slots)   4
+   set qa(seq_no)  "0"
+   foreach host $hosts_b {
+      append qa(seq_no) ",\[$host=1\]"
+   }
+   set qa(pe_list) $rqs_qs_pe_name
+   if {[add_queue $rqs_qs_queue_a $rqs_qs_hosts qa] != 0} {
+      ts_log_config "cannot add the queue $rqs_qs_queue_a on hosts $rqs_qs_hosts"
+      return 99
+   }
+   set qb(slots)   2
+   set qb(seq_no)  2
+   set qb(pe_list) $rqs_qs_pe_name
+   if {[add_queue $rqs_qs_queue_b $hosts_b qb] != 0} {
+      ts_log_config "cannot add the queue $rqs_qs_queue_b on hosts $hosts_b"
+      return 99
+   }
+
+   set rqs($rqs_qs_rqs_name,description) "slots limit on one cluster queue, generated by $check_name"
+   set rqs($rqs_qs_rqs_name,enabled)     "TRUE"
+   set rqs($rqs_qs_rqs_name,limit)       "{queues $rqs_qs_queue_a to slots=$rqs_qs_limit}"
+   if {[add_rqs rqs] != 0} {
+      ts_log_config "cannot add the resource quota set $rqs_qs_rqs_name"
+      return 99
+   }
+}
+
+proc rqs_qs_cleanup {} {
+   global rqs_qs_hosts rqs_qs_host_backup rqs_qs_rqs_name rqs_qs_pe_name
+   global rqs_qs_queue_a rqs_qs_queue_b rqs_qs_limit
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+
+   reset_schedd_config
+   del_rqs $rqs_qs_rqs_name
+   del_queue $rqs_qs_queue_a "" 1 1
+   del_queue $rqs_qs_queue_b "" 1 1
+   del_pe $rqs_qs_pe_name
+   foreach host $rqs_qs_hosts {
+      unset -nocomplain eh
+      set eh(complex_values) $rqs_qs_host_backup($host)
+      set_exechost eh $host
+   }
+
+   unset -nocomplain rqs_qs_hosts rqs_qs_host_backup rqs_qs_rqs_name rqs_qs_pe_name
+   unset -nocomplain rqs_qs_queue_a rqs_qs_queue_b rqs_qs_limit
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+##
+# @brief Get the usage of slots in the test resource quota set
+#
+# @return the highest slots usage qquota shows, 0 if none
+proc rqs_qs_get_usage {} {
+   global rqs_qs_rqs_name
+
+   set usage 0
+   set output [start_sge_bin "qquota" "-u '*'"]
+   foreach line [split $output "\n"] {
+      if {[regexp "^$rqs_qs_rqs_name/\\S+\\s+slots=(\\d+)/(\\d+)" $line -> used limit]} {
+         if {$used > $usage} {
+            set usage $used
+         }
+      }
+   }
+   return $usage
+}
+
+##
+# @brief Submit parallel jobs with a master queue request and check the limit
+#
+# @param label   what to call this case in the log and in a failure
+# @param masterq the master queue the jobs request
+proc rqs_qs_masterq {label masterq} {
+   global rqs_qs_pe_name rqs_qs_queue_a rqs_qs_queue_b rqs_qs_limit
+
+   set job_ids {}
+   for {set i 0} {$i < 4} {incr i} {
+      # the PE exists only in the two test queues, so the jobs run nowhere else
+      set args "-o /dev/null -j y -pe $rqs_qs_pe_name 3"
+      append args " -masterq $masterq -b y /bin/sleep 300"
+      set job_id [submit_job $args]
+      if {$job_id <= 0} {
+         delete_all_jobs
+         wait_for_end_of_all_jobs
+         return
+      }
+      lappend job_ids $job_id
+   }
+
+   # a job that stays pending is a valid outcome here, so no error check
+   foreach job_id $job_ids {
+      wait_for_jobstart $job_id "" 15 0 1 3
+   }
+
+   set usage [rqs_qs_get_usage]
+   set qstat_output [start_sge_bin "qstat" "-s r -g t -u '*'"]
+   ts_log_fine "$label: limit slots=$rqs_qs_limit in $rqs_qs_queue_a, qquota usage $usage\n$qstat_output"
+   if {$usage > $rqs_qs_limit} {
+      set qquota_output [start_sge_bin "qquota" "-u '*'"]
+      ts_log_severe "$label: the limit slots=$rqs_qs_limit for queue $rqs_qs_queue_a is exceeded,\
+                     qquota shows a usage of $usage:\n$qquota_output\n$qstat_output"
+   }
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+##
+# @brief The master task is requested in the queue the rule does not cover
+proc rqs_qs_masterq_other_queue {} {
+   global rqs_qs_queue_b
+   rqs_qs_masterq "master in the other queue" $rqs_qs_queue_b
+}
+
+##
+# @brief The master task is requested in the limited queue
+proc rqs_qs_masterq_limited_queue {} {
+   global rqs_qs_queue_a
+   rqs_qs_masterq "master in the limited queue" $rqs_qs_queue_a
+}
