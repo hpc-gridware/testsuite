@@ -300,28 +300,32 @@ proc del_calendar {calendar {on_host ""} {as_user ""} {raise_error 1}} {
 
 }
 
-#****** sge_calendar/get_calendar_messages() *************************************
-#  NAME
-#     get_calendar_messages() -- returns the set of messages related to action
-#                              on calendar, i.e. add, modify, delete, get
+## @brief Return the pattern of the message for a syntax error in a year calendar
 #
-#  SYNOPSIS
-#     get_calendar_messages {msg_var action obj_name result {on_host ""} {as_user ""}}
+# VD: 9.1.10 and 9.2.0 name the calendar first and then the reason, like the
+# message for the week calendar (CS-3584); older versions swap the arguments.
 #
-#  FUNCTION
-#     Returns the set of messages related to action on sge object. This function
-#     is a wrapper of sge_object_messages which is general for all types of objects
+# @param obj_name the name of the calendar
+# @return the message pattern, the reason given as "*"
+proc get_calendar_disabled_year_message {obj_name} {
+   if {[is_version_in_range "9.1.10"]} {
+      return [translate_macro MSG_ANSWER_ERRORINDISABLYEAROFCALENDARXY_SS $obj_name "*"]
+   }
+   return [translate_macro MSG_ANSWER_ERRORINDISABLYEAROFCALENDARXY_SS "*" $obj_name]
+}
+
+## @brief Return the messages qconf gives for an action on a calendar
 #
-#  INPUTS
-#     msg_var       - array of messages (the pair of message code and message value)
-#     action        - action examples: add, modify, delete,...
-#     obj_name      - sge object name
-#     {on_host ""}  - execute on this host, default is master host
-#     {as_user ""}  - execute qconf as this user, default is $CHECK_USER
+# A wrapper of sge_client_messages() that adds the calendar specific messages.
+# The year syntax error names the calendar first and then the reason since
+# 9.1.10 and 9.2.0 (CS-3584); before, the two arguments were swapped.
 #
-#  SEE ALSO
-#     sge_procedures/sge_client_messages()
-#*******************************************************************************
+# @param msg_var  name of the array that receives the messages (code and pattern)
+# @param action   the action: add, get, mod, del or list
+# @param obj_name the name of the calendar
+# @param on_host  execute on this host, default is the master host
+# @param as_user  execute qconf as this user, default is $CHECK_USER
+# @return nothing, the messages are written to the array named by msg_var
 proc get_calendar_messages {msg_var action obj_name {on_host ""} {as_user ""}} {
    get_current_cluster_config_array ts_config
 
@@ -341,7 +345,7 @@ proc get_calendar_messages {msg_var action obj_name {on_host ""} {as_user ""}} {
    # see sge_procedures/sge_client_messages
    switch -exact $action {
       "add" {
-         set DISABLED_YEAR [translate_macro MSG_ANSWER_ERRORINDISABLYEAROFCALENDARXY_SS "*" $obj_name]
+         set DISABLED_YEAR [get_calendar_disabled_year_message $obj_name]
          add_message_to_container messages -4 $DISABLED_YEAR
          set DISABLED_WEEK [translate_macro MSG_PARSE_ERRORINDISABLEDWEEKOFCALENDAR_SS $obj_name "*"]
          add_message_to_container messages -5 $DISABLED_WEEK
@@ -352,7 +356,7 @@ proc get_calendar_messages {msg_var action obj_name {on_host ""} {as_user ""}} {
          add_message_to_container messages -1 $NOT_EXISTS
       }
       "mod" {
-         set DISABLED_YEAR [translate_macro MSG_ANSWER_ERRORINDISABLYEAROFCALENDARXY_SS "*" $obj_name]
+         set DISABLED_YEAR [get_calendar_disabled_year_message $obj_name]
          add_message_to_container messages -6 $DISABLED_YEAR
          set DISABLED_WEEK [translate_macro MSG_PARSE_ERRORINDISABLEDWEEKOFCALENDAR_SS $obj_name "*"]
          add_message_to_container messages -7 $DISABLED_WEEK
