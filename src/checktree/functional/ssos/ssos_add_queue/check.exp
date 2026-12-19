@@ -1,0 +1,189 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_need_running_system
+global check_version_range
+
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name             "ssos_add_queue"
+set check_category         "SCHEDULER VERIFIED"
+set check_description(0)   "slot-wise subordination takes effect at once for new queue instances"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_level_function "ssos_add_queue_level_setup"
+set check_cleanup_level_function "ssos_add_queue_level_cleanup"
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "ssos_add_queue_add_superordinate"
+lappend check_functions "ssos_add_queue_extend_hostlist"
+
+## @brief Create the slot-wise subordinate queue sub.q on one execution host
+#
+# @return nothing
+proc ssos_add_queue_level_setup {} {
+   get_current_cluster_config_array ts_config
+   global ssos_add_queue_host
+
+   set ssos_add_queue_host [lindex $ts_config(execd_nodes) 0]
+
+   set queue_conf(slots) 3
+   add_queue "sub.q" $ssos_add_queue_host queue_conf
+}
+
+## @brief Delete all jobs and the test queues
+#
+# @return nothing
+proc ssos_add_queue_level_cleanup {} {
+   global ssos_add_queue_host
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+
+   del_queue "super.q" "" 1 1 "" "" 0
+   del_queue "sub.q" "" 1 1 "" "" 0
+   unset -nocomplain ssos_add_queue_host
+}
+
+## @brief Submit sleeper jobs into sub.q and wait until they all run
+#
+# @param host the execution host
+# @param count the number of jobs
+# @return the list of job ids, or an empty list on error
+proc ssos_add_queue_fill_sub {host count} {
+   get_current_cluster_config_array ts_config
+
+   set job_list {}
+   set arguments "-o /dev/null -e /dev/null -N ssos -q sub.q@$host $ts_config(product_root)/examples/jobs/sleeper.sh 1000"
+   for {set i 0} {$i < $count} {incr i} {
+      set job_id [submit_job $arguments]
+      if {$job_id <= 0} {
+         return {}
+      }
+      lappend job_list $job_id
+   }
+   foreach job_id $job_list {
+      if {[wait_for_job_state $job_id "r" 60] == -1} {
+         return {}
+      }
+   }
+   return $job_list
+}
+
+## @brief Wait until a given number of jobs is suspended
+#
+# @param job_list the jobs to watch
+# @param expected the number of jobs expected in state S
+# @param wait_timeout timeout in seconds, scaled
+# @return the number of suspended jobs when the wait ended
+proc ssos_add_queue_wait_suspended {job_list expected wait_timeout} {
+   set end [expr [clock seconds] + [ts_scale_timeout $wait_timeout]]
+   while {1} {
+      set suspended 0
+      foreach job_id $job_list {
+         if {[string first "S" [get_job_state $job_id]] >= 0} {
+            incr suspended
+         }
+      }
+      if {$suspended == $expected || [clock seconds] > $end} {
+         return $suspended
+      }
+      after 1000
+   }
+}
+
+## @brief Add a slot-wise superordinate queue over a sub.q that runs above its threshold
+#
+# Three jobs run in sub.q. super.q is added with a slot-wise threshold of 2
+# over sub.q, so one sub.q task has to be suspended at once.
+#
+# @return nothing
+proc ssos_add_queue_add_superordinate {} {
+   global ssos_add_queue_host
+
+   set job_list [ssos_add_queue_fill_sub $ssos_add_queue_host 3]
+   if {[llength $job_list] != 3} {
+      ts_log_severe "could not start 3 jobs in sub.q@$ssos_add_queue_host"
+      return
+   }
+
+   set queue_conf(slots) 2
+   set queue_conf(subordinate_list) "slots=2(sub.q:1:sr)"
+   if {[add_queue "super.q" $ssos_add_queue_host queue_conf] < 0} {
+      return
+   }
+
+   set suspended [ssos_add_queue_wait_suspended $job_list 1 15]
+   if {$suspended != 1} {
+      ts_log_severe "added super.q with slots=2(sub.q): expected 1 suspended sub.q task, found $suspended"
+   }
+
+   del_queue "super.q" "" 1 1
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+}
+
+## @brief Give an existing slot-wise superordinate queue a new host
+#
+# super.q exists without hosts; three jobs run in sub.q. Adding the host to the
+# host list of super.q creates the instance, one sub.q task has to be
+# suspended at once.
+#
+# @return nothing
+proc ssos_add_queue_extend_hostlist {} {
+   global ssos_add_queue_host
+
+   set queue_conf(slots) 2
+   set queue_conf(subordinate_list) "slots=2(sub.q:1:sr)"
+   if {[add_queue "super.q" "NONE" queue_conf] < 0} {
+      return
+   }
+
+   set job_list [ssos_add_queue_fill_sub $ssos_add_queue_host 3]
+   if {[llength $job_list] != 3} {
+      ts_log_severe "could not start 3 jobs in sub.q@$ssos_add_queue_host"
+      return
+   }
+
+   if {[mod_attr "queue" "hostlist" $ssos_add_queue_host "super.q"] != 0} {
+      return
+   }
+
+   set suspended [ssos_add_queue_wait_suspended $job_list 1 15]
+   if {$suspended != 1} {
+      ts_log_severe "added $ssos_add_queue_host to super.q: expected 1 suspended sub.q task, found $suspended"
+   }
+
+   del_queue "super.q" "" 1 1
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+}
