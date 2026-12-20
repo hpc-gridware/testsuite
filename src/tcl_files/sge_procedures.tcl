@@ -10538,7 +10538,26 @@ proc get_write_no_change_message {} {
    return [translate_macro MSG_CENTRY_NOTCHANGED]
 }
 
-if {[info procs lassign] == ""} {
+## @brief Assign list elements to variables, for Tcl versions before 8.5 without lassign
+#
+# Sets the variables named in args in the caller's frame to the successive elements of values,
+# like the lassign command of Tcl 8.5 and later. Variables without a corresponding element are
+# set to the empty string.
+#
+# foreach with several loop variables takes as many elements per iteration as it has variables
+# and fills missing ones with the empty string; break ends it after the first iteration, so the
+# variables get the first elements of values. The empty element appended to values makes
+# foreach run that one iteration even if values is empty, so the variables are set then, too.
+# uplevel runs foreach in the caller's frame, where the variables are to be set.
+#
+# The guard checks info commands, not info procs: the lassign of Tcl 8.5 and later is a built-in
+# command, which info procs does not list, so the fallback would replace it.
+#
+# @param values list whose elements are assigned
+# @param args names of the variables to set, at least one
+# @return the elements of values which were not assigned to a variable, an empty list if there
+#         are none
+if {[info commands lassign] == ""} {
     proc lassign {values args} {
         uplevel 1 [list foreach $args [linsert $values end {}] break]
         lrange $values [llength $args] end
