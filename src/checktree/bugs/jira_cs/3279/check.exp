@@ -1,0 +1,263 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3279: a job that ran, was rescheduled with qmod -rj and is then put on hold kept the tickets, the
+# normalized tickets and the priority of its last scheduling run while it was running. A held job that never
+# ran shows 0.
+#
+# For a job that cannot be dispatched (hold, wait, error, maxujobs) the scheduler sends ORT_clear_pri_info
+# without a task number. qmaster reset only the urgency of the job and the template task; the enrolled task of
+# the rescheduled job kept its values.
+#
+# The check runs a job with override tickets, reschedules it into a disabled queue, holds it and waits until
+# qstat -ext shows 0 for tckts, ntckts and prior.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range "9.1.10"
+
+set check_name           "issue_3279"
+set check_category       "BUG SCHEDULER RESCHEDULE VERIFIED"
+set check_description(0) "a rescheduled and held job shows 0 tickets and priority (CS-3279)"
+
+set check_needs          "init_core_system"
+
+set check_setup_function issue_3279_setup
+set check_cleanup_function issue_3279_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3279_rescheduled_and_held"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief set the scheduler configuration of the bug report and add a queue with one slot on one host
+#
+# Tickets and urgency get the weights of the bug report, the waiting time none. The previous scheduler
+# configuration is saved for the cleanup.
+#
+# @return 0 on success, 99 when the queue cannot be added
+proc issue_3279_setup {} {
+   get_current_cluster_config_array ts_config
+   global issue_3279_queue issue_3279_job issue_3279_schedd_backup
+
+   set issue_3279_job 0
+   set issue_3279_queue ""
+
+   get_schedd_config issue_3279_schedd_backup
+   set schedd_conf(report_pjob_tickets) "true"
+   set schedd_conf(weight_ticket) "0.010000"
+   set schedd_conf(weight_urgency) "0.100000"
+   set schedd_conf(weight_waiting_time) "0.000000"
+   set_schedd_config schedd_conf
+
+   set queue_conf(slots) 1
+   if {[add_queue "cs3279.q" [lindex $ts_config(execd_nodes) 0] queue_conf] < 0} {
+      ts_log_config "cannot add the queue cs3279.q"
+      return 99
+   }
+   set issue_3279_queue "cs3279.q"
+
+   return 0
+}
+
+## @brief delete the job and the queue of the check and restore the scheduler configuration
+#
+# @return none
+proc issue_3279_cleanup {} {
+   global issue_3279_queue issue_3279_job issue_3279_schedd_backup
+
+   # the setup may have stopped before it set every variable, e.g. when qmaster was not alive
+   if {[info exists issue_3279_job] && $issue_3279_job > 0} {
+      delete_job $issue_3279_job 1
+   }
+   if {[info exists issue_3279_queue] && $issue_3279_queue != ""} {
+      del_queue $issue_3279_queue "" 1 1
+   }
+   if {[info exists issue_3279_schedd_backup]} {
+      set_schedd_config issue_3279_schedd_backup
+   }
+
+   unset -nocomplain issue_3279_queue issue_3279_job issue_3279_schedd_backup
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief read prior, ntckts and tckts of a job that is not an array job from qstat -g d -ext
+#
+# The first eight columns are job-ID prior ntckts name user project department state. The columns cpu, mem and
+# io follow for a running job - as values, or as NA before its first usage report - so the tckts column is the
+# twelfth for a running job and the ninth otherwise.
+#
+# @param job_id the job id
+# @param values_var name of an array that gets prior, ntckts, tckts and state; all are empty when qstat shows
+#                   no line of the job
+# @return 1 when qstat shows a line of the job, 0 otherwise
+proc issue_3279_read_values {job_id values_var} {
+   upvar $values_var values
+
+   array set values {prior "" ntckts "" tckts "" state ""}
+   set output [start_sge_bin "qstat" "-u '*' -g d -ext"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qstat -g d -ext failed:\n$output"
+      return 0
+   }
+   foreach line [split $output "\n"] {
+      if {[lindex $line 0] != $job_id} {
+         continue
+      }
+      set values(prior) [lindex $line 1]
+      set values(ntckts) [lindex $line 2]
+      set values(state) [lindex $line 7]
+      set column [lindex $line 8]
+      if {[string first ":" $column] >= 0 || $column == "NA"} {
+         set values(tckts) [lindex $line 11]
+      } else {
+         set values(tckts) $column
+      }
+      return 1
+   }
+
+   return 0
+}
+
+## @brief whether every value of a list is a number equal to 0
+#
+# @param values the values
+# @return 1 when all values are 0, 0 otherwise
+proc issue_3279_all_zero {values} {
+   foreach value $values {
+      if {![string is double -strict $value] || $value != 0} {
+         return 0
+      }
+   }
+
+   return 1
+}
+
+## @brief wait until a job shows tickets, or until its tickets and priority are 0
+#
+# Every two seconds a scheduling run is triggered and qstat -ext is read again.
+#
+# @param job_id the job id
+# @param want_zero 1 to wait for tckts, ntckts and prior 0, 0 to wait for tckts greater than 0
+# @param timeout timeout in seconds, scaled with the timeout factor
+# @param values_var name of an array that gets the values of the last reading, see issue_3279_read_values
+# @return 1 when the values were reached, 0 on timeout
+proc issue_3279_wait_for_tickets {job_id want_zero timeout values_var} {
+   upvar $values_var values
+
+   set timeout [ts_scale_timeout $timeout]
+   if {$want_zero} {
+      set condition "job $job_id with tckts, ntckts and prior 0"
+   } else {
+      set condition "job $job_id with tckts > 0"
+   }
+   tsrec_poll_begin $condition $timeout
+   set end [expr {[clock seconds] + $timeout}]
+   while {1} {
+      trigger_scheduling
+      issue_3279_read_values $job_id values
+      if {$want_zero} {
+         if {[issue_3279_all_zero [list $values(tckts) $values(ntckts) $values(prior)]]} {
+            return 1
+         }
+      } elseif {[string is double -strict $values(tckts)] && $values(tckts) > 0} {
+         return 1
+      }
+      if {[clock seconds] > $end} {
+         return 0
+      }
+      ts_log_progress
+      after 2000
+   }
+}
+
+# ---------------------------------------------------------------------------
+# check functions
+# ---------------------------------------------------------------------------
+
+## @brief a rescheduled job put on hold shows 0 tickets, normalized tickets and priority
+#
+# The job gets override tickets while it runs. The queue is disabled and the job is rescheduled with qmod -rj, so
+# it does not start again and its task stays enrolled with the values it had while running. After qhold the
+# scheduler has to reset them like for a held job that never ran.
+#
+# @return none
+proc issue_3279_rescheduled_and_held {} {
+   global issue_3279_queue issue_3279_job
+
+   set issue_3279_job [submit_job "-r y -q $issue_3279_queue -N cs3279 -b y /bin/sleep 3600"]
+   if {$issue_3279_job <= 0} {
+      return
+   }
+   set job_id $issue_3279_job
+   trigger_scheduling
+   if {[wait_for_jobstart $job_id "cs3279" 120] != 0} {
+      return
+   }
+
+   # the running job gets tickets
+   set output [start_sge_bin "qalter" "-ot 1000 $job_id"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qalter -ot 1000 $job_id failed:\n$output"
+      return
+   }
+   if {![issue_3279_wait_for_tickets $job_id 0 60 values]} {
+      ts_log_severe "the running job $job_id with override tickets shows tckts '$values(tckts)', expected > 0"
+      return
+   }
+
+   # reschedule it into the disabled queue and hold it
+   disable_queue $issue_3279_queue
+   set output [start_sge_bin "qmod" "-rj $job_id"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qmod -rj $job_id failed:\n$output"
+      return
+   }
+   if {[wait_for_job_state $job_id "q" 120] == -1} {
+      return
+   }
+   set output [start_sge_bin "qhold" "$job_id"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qhold $job_id failed:\n$output"
+      return
+   }
+   if {[wait_for_job_state $job_id "h" 60] == -1} {
+      return
+   }
+
+   # the rescheduled task waits until its execd reported the end of the job (up to load_report_time),
+   # only then the scheduler sees it in the hold split
+   if {![issue_3279_wait_for_tickets $job_id 1 120 values]} {
+      ts_log_severe "the rescheduled and held job $job_id (state $values(state)) shows tckts '$values(tckts)',\
+                     ntckts '$values(ntckts)' and prior '$values(prior)' of its run, expected 0"
+   }
+}
