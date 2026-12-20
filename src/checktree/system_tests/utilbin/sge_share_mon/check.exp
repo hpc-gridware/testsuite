@@ -557,9 +557,9 @@ proc share_mon_usage_in_spool {} {
 # Two users and a project get usage written into the spool (classic spooling only, see
 # sharetree_usage_write_spool()). sharetree_usage_cleanup() deletes one user only: the other
 # user and the project keep their usage, so sharetree_usage_left() has to find it and the
-# cleanup has to run qconf -clearusage. Since 9.2 qconf -suser and -sprj no longer show the
-# usage, there the helper asks "qconf -dry -clearusage". Runs in level 0 only, the share tree
-# of level 1 plays no part in it.
+# cleanup has to run qconf -clearusage. qconf -suser and -sprj never show the usage, so up to
+# 9.1 the helper reads the classic spool files, since 9.2 it asks "qconf -dry -clearusage". Runs
+# in level 0 only, the share tree of level 1 plays no part in it.
 #
 # @return nothing, a failure is reported with ts_log_severe
 proc share_mon_usage_cleanup {} {

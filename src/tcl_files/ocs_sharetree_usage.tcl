@@ -507,13 +507,21 @@ proc sharetree_usage_verify {expected_var {tolerance 0.05} {timeout 300} {raise_
 # in memory and the share tree spool handler writes the objects later. Either
 # way it is needed only if an object that stays has usage.
 #
-# Up to 9.1 qconf -suser and -sprj show the usage of each object. Since 9.2
-# they do not show it any more (the usage is only in qmaster's memory and in
-# the spool), there "qconf -dry -clearusage" (CS-3612) reports the number of
-# users and projects whose usage a -clearusage would clear, without clearing
-# it. A 9.2 qconf without that dry mode gives -1.
+# qconf -suser and -sprj never show the usage, in no version: qconf builds the
+# field list of users and projects without the spool only fields, and usage,
+# long_term_usage and project are such fields (sge_build_UU_field_list() and
+# sge_build_PR_field_list() with spool=false). Up to 9.1 the usage is therefore
+# read from the classic spool files of the users and projects, which qmaster
+# writes again on every change of an object, -clearusage included. Like the
+# dry run, only usage and the per project usage count: -clearusage empties
+# those two and keeps long_term_usage. With another spooling method the usage
+# cannot be read and -1 is returned. Since 9.2
+# "qconf -dry -clearusage" (CS-3612) reports the number of users and projects
+# whose usage a -clearusage would clear, without clearing it. A 9.2 qconf
+# without that dry mode gives -1.
 #
-# @param limit up to 9.1: with more remaining objects than this, they are not looked at one by one
+# @param limit up to 9.1: with more spool files of users and projects than
+#              this, they are not looked at one by one
 #
 # @return the number of objects with usage, -1 if there are more objects than
 #         limit or they cannot be read
@@ -525,26 +533,30 @@ proc sharetree_usage_left {{limit 200}} {
       return [sharetree_usage_left_dry_run]
    }
 
-   # a usage list counts when one of its values is not zero, e.g. cpu=12.000000
+   if {$ts_config(spooling_method) != "classic"} {
+      ts_log_fine "the usage of the remaining users and projects can only be read from a classic spool,\
+                   the spooling method is $ts_config(spooling_method)"
+      return -1
+   }
+
+   # a usage list counts when one of its values is not zero, e.g. cpu=12.000000;
+   # long_term_usage does not count, -clearusage keeps it in every version
    set body {
-      . "$1"; limit=$2
-      users=$(qconf -suserl 2>/dev/null); projects=$(qconf -sprjl 2>/dev/null)
-      if [ $(echo "$users $projects" | wc -w) -gt "$limit" ]; then echo "RESULT many"; exit 0; fi
+      spool=$1; limit=$2
+      files=$(ls -d "$spool"/users/* "$spool"/projects/* 2>/dev/null)
+      if [ $(echo "$files" | wc -w) -gt "$limit" ]; then echo "RESULT many"; exit 0; fi
       objects=0; used=0
-      for kind in user prj; do
-         list=$users; [ $kind = prj ] && list=$projects
-         for name in $list; do
-            out=$(qconf -s$kind "$name" 2>/dev/null) || continue
-            objects=$((objects + 1))
-            echo "$out" | grep -Eq '^(usage|long_term_usage|project) .*=[0-9]*\.?[0-9]*[1-9]' && used=$((used + 1))
-         done
+      for file in $files; do
+         [ -f "$file" ] || continue
+         objects=$((objects + 1))
+         grep -Eq '^(usage|project) .*=[0-9]*\.?[0-9]*[1-9]' "$file" && used=$((used + 1))
       done
       echo "RESULT objects $objects used $used"
    }
    set output [perf_remote_script $ts_config(master_host) $CHECK_USER "usage_left" $body \
-                  "$ts_config(product_root)/$ts_config(cell)/common/settings.sh $limit" [expr {60 + $limit}] exit_state]
+                  "[get_qmaster_spool_dir] $limit" 60 exit_state]
    if {$exit_state == 0 && [regexp {RESULT objects ([0-9]+) used ([0-9]+)} $output match objects used]} {
-      ts_log_fine "$objects remaining users and projects, $used of them with usage"
+      ts_log_fine "$objects remaining users and projects in the spool, $used of them with usage"
       return $used
    }
    ts_log_fine "the usage of the remaining users and projects was not looked at:\n$output"
