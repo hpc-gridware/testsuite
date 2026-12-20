@@ -1,0 +1,260 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-1577: sge_shadowd asks the previous qmaster through a plain TCP handle whether it still runs.
+#
+# Before sge_shadowd starts a qmaster on its host, it sends a status request to the qmaster named in act_qmaster.
+# The handle for that request was always a TCP handle, whatever security mode the bootstrap file names. With
+# security mode tls the qmaster accepts TLS connections only, so the request was never answered, and the shadowd
+# took over every qmaster whose heartbeat stood still, also one that was running. shadowd_migrate did not see it,
+# as it stops the qmaster before the takeover. Now the handle uses TLS as the bootstrap file demands.
+#
+# The check starts qmaster with every unit of its startup slowed down, so its heartbeat stands still for longer
+# than a shadowd with short intervals waits, while qmaster answers status requests. The shadowd must not start a
+# qmaster on its host. The check needs a cluster with tls: without it the request worked before the fix as well.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs1577"
+set check_category        "BUG SHADOWD TLS VERIFIED"
+set check_description(0)  "sge_shadowd reaches a running qmaster with the security mode of the bootstrap file"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+# the check restarts qmaster and the shadowds, which run as root
+set check_root_access_needs "yes"
+
+# setup and cleanup functions
+set check_setup_function cs1577_setup
+set check_cleanup_function cs1577_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs1577_running_qmaster_not_taken_over"
+
+global cs1577_shadow_host cs1577_changed
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Find the shadow host, the first shadowd host that is not the master host
+#
+# @return 0, or 99 if the cluster has no such host, does not use TLS, or the messages cannot be translated
+proc cs1577_setup {} {
+   get_current_cluster_config_array ts_config
+   global cs1577_shadow_host cs1577_changed
+
+   if {$ts_config(source_dir) == "none"} {
+      ts_log_config "source directory is set to \"none\" - cannot translate the messages"
+      return 99
+   }
+   # without TLS the status request worked before the fix as well: the check would prove nothing
+   if {[lsearch -exact $ts_config(product_feature) "tls"] < 0} {
+      ts_log_config "the cluster does not use TLS (product_feature \"$ts_config(product_feature)\")"
+      return 99
+   }
+   set cs1577_changed 0
+   set cs1577_shadow_host ""
+   if {$ts_config(shadowd_hosts) ne "none"} {
+      foreach host $ts_config(shadowd_hosts) {
+         if {[resolve_host $host] ne [resolve_host $ts_config(master_host)]} {
+            set cs1577_shadow_host $host
+            break
+         }
+      }
+   }
+   if {$cs1577_shadow_host eq ""} {
+      ts_log_config "need a shadowd host other than the master host"
+      return 99
+   }
+   return 0
+}
+
+## @brief Restore the cluster: a qmaster without test hooks on the master host, act_qmaster, every shadowd
+#
+# @return nothing
+proc cs1577_cleanup {} {
+   get_current_cluster_config_array ts_config
+   global cs1577_shadow_host cs1577_changed
+
+   if {$cs1577_changed} {
+      foreach host $ts_config(shadowd_hosts) {
+         if {[is_daemon_running $host "sge_shadowd"] > 0} {
+            shutdown_shadowd $host
+         }
+      }
+      # a qmaster the shadowd may have started on its host
+      if {[is_daemon_running $cs1577_shadow_host "sge_qmaster"] > 0} {
+         shutdown_qmaster $cs1577_shadow_host
+      }
+      if {[is_daemon_running $ts_config(master_host) "sge_qmaster"] > 0} {
+         shutdown_qmaster
+      }
+      # the lock a takeover leaves behind, and act_qmaster
+      cs1577_on_master "rm -f [get_qmaster_spool_dir]/lock;\
+                        echo $ts_config(master_host) > $ts_config(product_root)/$ts_config(cell)/common/act_qmaster"
+      startup_qmaster
+      wait_for_load_from_all_queues 60
+      foreach host $ts_config(shadowd_hosts) {
+         if {[is_daemon_running $host "sge_shadowd"] == 0} {
+            startup_shadowd $host
+         }
+      }
+   }
+   unset -nocomplain cs1577_shadow_host cs1577_changed
+}
+
+# -------- helpers ------------------------------------------------------------
+
+## @brief Run a shell command line on the master host as the check user
+#
+# @param command_line the command line, run by sh
+# @return the output; the exit status is in prg_exit_state of the caller
+proc cs1577_on_master {command_line} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+   upvar prg_exit_state prg_exit_state
+
+   set script [get_tmp_file_name "" "cs1577" "sh"]
+   set f [open $script "w"]
+   puts $f $command_line
+   close $f
+   wait_for_remote_file $ts_config(master_host) $CHECK_USER $script
+
+   return [start_remote_prog $ts_config(master_host) $CHECK_USER "sh" $script]
+}
+
+## @brief The line count of a file on the master host, 0 if it does not exist
+#
+# @param file the file
+# @return the line count
+proc cs1577_line_count {file} {
+   return [string trim [cs1577_on_master "test -f $file && wc -l < $file || echo 0"]]
+}
+
+## @brief The lines of a file on the master host after a given line
+#
+# @param file the file
+# @param after the line count before
+# @return the new lines
+proc cs1577_new_lines {file after} {
+   return [cs1577_on_master "test -f $file && tail -n +[expr {$after + 1}] $file"]
+}
+
+# -------- the check ----------------------------------------------------------
+
+## @brief A qmaster that answers status requests is not taken over while its heartbeat stands still
+#
+# A shadowd on the shadow host checks every 5 s and asks the previous qmaster after 15 s of an unchanged heartbeat.
+# qmaster starts with every unit of its startup slowed down, so it writes no heartbeat for far longer than 15 s,
+# but answers status requests from the start. Without the fix the request fails in a tls cluster and the shadowd
+# starts a qmaster on its host.
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs1577_running_qmaster_not_taken_over {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER CHECK_ADMIN_USER_SYSTEM cs1577_shadow_host cs1577_changed
+
+   set shadow_log "[get_qmaster_spool_dir]/messages_shadowd.[lindex [split $cs1577_shadow_host "."] 0]"
+   set qmaster_log [get_qmaster_messages_file]
+   set starting_pattern "*[translate_macro MSG_STARTUP_STARTINGPROGRAMMX_S "*"]*"
+   set unknown_pattern "*[translate_macro MSG_SHADOWD_STATUSUNKNOWN_SS "*" "*"]*"
+   set phases_pattern "*[translate_macro MSG_QMASTER_STARTUP_PHASES_LS "*" "*"]*"
+
+   set cs1577_changed 1
+   if {[shutdown_qmaster] != 0} {
+      ts_log_severe "cannot shut down qmaster"
+      return
+   }
+   foreach host $ts_config(shadowd_hosts) {
+      if {[is_daemon_running $host "sge_shadowd"] > 0} {
+         shutdown_shadowd $host
+      }
+   }
+   set shadow_after [cs1577_line_count $shadow_log]
+   set shadow_env(SGE_CHECK_INTERVAL) 5
+   set shadow_env(SGE_GET_ACTIVE_INTERVAL) 15
+   set shadow_env(SGE_DELAY_TIME) 30
+   if {[startup_shadowd $cs1577_shadow_host shadow_env] != 0} {
+      ts_log_severe "cannot start sge_shadowd on host $cs1577_shadow_host"
+      return
+   }
+
+   # qmaster runs as root unless the cluster has an admin user system
+   set user $CHECK_USER
+   if {$CHECK_ADMIN_USER_SYSTEM == 0} {
+      set user "root"
+   }
+   set qmaster_after [cs1577_line_count $qmaster_log]
+   set envlist(SGE_TEST_STARTUP_TICK_DELAY) 200000
+   set arch [resolve_arch $ts_config(master_host)]
+   set start [clock seconds]
+   set output [start_remote_prog $ts_config(master_host) $user "$ts_config(product_root)/bin/$arch/sge_qmaster" \
+               ";sleep 2" prg_exit_state 60 0 "" envlist]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot start sge_qmaster: $output"
+      return
+   }
+
+   # wait for the end of the slowed down startup
+   set deadline [expr {[clock seconds] + [ts_scale_timeout 300]}]
+   set finished 0
+   while {!$finished && [clock seconds] < $deadline} {
+      after 2000
+      set log [cs1577_new_lines $qmaster_log $qmaster_after]
+      if {[lsearch -glob [split $log "\n"] $phases_pattern] >= 0} {
+         set finished 1
+      }
+   }
+   set duration [expr {[clock seconds] - $start}]
+   if {!$finished} {
+      ts_log_severe "qmaster did not finish its slowed down startup within $duration s"
+      return
+   }
+   ts_log_fine "the slowed down startup took about $duration s"
+   if {$duration < 35} {
+      ts_log_severe "the slowed down startup took only $duration s, not long enough for the shadowd to ask qmaster"
+      return
+   }
+
+   set log [cs1577_new_lines $shadow_log $shadow_after]
+   # a shadowd that cannot ask does not take over either: it must have reached the qmaster through TLS
+   if {[lsearch -glob [split $log "\n"] $unknown_pattern] >= 0} {
+      ts_log_severe "the shadowd on $cs1577_shadow_host could not ask the qmaster on $ts_config(master_host)\
+                     (CS-1577):\n$log"
+   }
+   if {[lsearch -glob [split $log "\n"] $starting_pattern] >= 0} {
+      ts_log_severe "the shadowd on $cs1577_shadow_host started a qmaster although the qmaster on\
+                     $ts_config(master_host) answered (CS-1577):\n$log"
+   }
+   set act [string trim [cs1577_on_master "cat $ts_config(product_root)/$ts_config(cell)/common/act_qmaster"]]
+   if {[resolve_host $act] ne [resolve_host $ts_config(master_host)]} {
+      ts_log_severe "act_qmaster names $act instead of $ts_config(master_host) (CS-1577)"
+   }
+}
