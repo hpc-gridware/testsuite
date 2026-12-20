@@ -30,6 +30,10 @@
 # The repair used here is the host group of a cluster queue (CS-2677): its spool entry is removed while
 # qmaster is down, and qmaster seeds the group again at its next start. SGE_TEST_STARTUP_COMMIT_DELAY holds
 # qmaster between the load and the check of act_qmaster, as a qmaster that hangs there.
+#
+# While qmaster starts, qping -info reports status 4 with its startup progress, "STARTING: phase <n>/<total>
+# (<name>) <counter>". SGE_TEST_STARTUP_TICK_DELAY slows every unit of the startup down, so that a short startup
+# becomes a long one with a growing counter.
 
 # define global variable in this namespace
 global check_name
@@ -45,7 +49,7 @@ set check_version_range "9.2.0"
 # define test's name and run level descriptions
 set check_name            "cs3623"
 set check_category        "BUG QMASTER SPOOLING VERIFIED"
-set check_description(0)  "qmaster writes what it repaired at startup only after it has verified that it may start"
+set check_description(0)  "staged qmaster startup and the startup progress in the status of qmaster"
 
 # define test's dependencies
 set check_needs           "init_core_system"
@@ -60,6 +64,7 @@ set check_cleanup_function cs3623_cleanup
 set check_functions {}
 lappend check_functions "cs3623_commit_after_load"
 lappend check_functions "cs3623_taken_over_during_startup"
+lappend check_functions "cs3623_progress_in_status"
 
 global cs3623_queue cs3623_group cs3623_restarted cs3623_act_qmaster_changed
 
@@ -282,6 +287,59 @@ proc cs3623_wait_for_qmaster_gone_or_up {} {
    }
 }
 
+## @brief Ask the qmaster for its status with qping -info
+#
+# @param status_var name of a variable in the caller's scope receiving the status number, or "" without answer
+# @param info_var name of a variable in the caller's scope receiving the info line
+# @return the exit status of qping, 0 if the qmaster answered
+proc cs3623_qping {status_var info_var} {
+   get_current_cluster_config_array ts_config
+   upvar $status_var status
+   upvar $info_var info
+
+   set status ""
+   set info ""
+   set output [start_sge_bin "qping" "-info $ts_config(master_host) $ts_config(commd_port) qmaster 1" \
+               $ts_config(master_host) "" qping_exit 30]
+   foreach line [split $output "\n"] {
+      if {[regexp {^status:\s+(\d+)} $line -> value]} {
+         set status $value
+      } elseif {[regexp {^info:\s+(.*)$} $line -> value]} {
+         set info [string trim $value]
+      }
+   }
+   return $qping_exit
+}
+
+## @brief Shut qmaster down and start the binary directly with test hooks
+#
+# @param env_array name of an array in the caller's scope with the environment of qmaster
+# @return the line count of the messages file before the start, or -1 after a failure that was reported
+proc cs3623_start_qmaster_with_env {env_array} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER CHECK_ADMIN_USER_SYSTEM cs3623_restarted
+   upvar $env_array envlist
+
+   set user $CHECK_USER
+   if {$CHECK_ADMIN_USER_SYSTEM == 0} {
+      set user "root"
+   }
+   if {[is_daemon_running $ts_config(master_host) "sge_qmaster"] > 0 && [shutdown_qmaster] != 0} {
+      ts_log_severe "cannot shut down qmaster"
+      return -1
+   }
+   set cs3623_restarted 1
+   set after [cs3623_log_lines]
+   set arch [resolve_arch $ts_config(master_host)]
+   set output [start_remote_prog $ts_config(master_host) $user "$ts_config(product_root)/bin/$arch/sge_qmaster" \
+               ";sleep 2" prg_exit_state 60 0 "" envlist]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot start sge_qmaster: $output"
+      return -1
+   }
+   return $after
+}
+
 # -------- test procedures ---------------------------------------------------
 
 ## @brief Nothing is written during the load, the repair is written once after the check
@@ -411,4 +469,73 @@ proc cs3623_taken_over_during_startup {} {
    } elseif {$ts_config(spooling_method) == "classic" && ![cs3623_group_file_exists]} {
       ts_log_severe "host group $cs3623_group is not in the spool after the start that followed the takeover"
    }
+}
+
+## @brief The startup progress grows in the status of a starting qmaster
+#
+# qmaster starts with every unit of its startup slowed down by 0.1 s and held for 10 s before its commit.
+# qping -info is asked repeatedly: it has to report status 4 with the progress, the phase and the counter
+# must never go back, the counter must grow, and the verify phase must be reported while qmaster is held.
+# Afterwards the messages file holds the line with the phase times.
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3623_progress_in_status {} {
+   set phases_pattern "*[translate_macro MSG_QMASTER_STARTUP_PHASES_LS "*" "*"]*"
+
+   set envlist(SGE_TEST_STARTUP_TICK_DELAY) 100000
+   set envlist(SGE_TEST_STARTUP_COMMIT_DELAY) 10
+   set after [cs3623_start_qmaster_with_env envlist]
+   if {$after < 0} {
+      return
+   }
+
+   set last_phase 0
+   set last_counter -1
+   set counters {}
+   set saw_commit 0
+   set deadline [expr {[clock seconds] + [ts_scale_timeout 180]}]
+   while {[clock seconds] < $deadline} {
+      if {[cs3623_qping status info] != 0} {
+         after 500
+         continue
+      }
+      if {$status != 4} {
+         break
+      }
+      if {![regexp {^STARTING: phase (\d+)/(\d+) \((.*)\) (\d+)$} $info -> phase total name counter]} {
+         ts_log_severe "qping -info reports a starting qmaster with the info \"$info\", expected\
+                        \"STARTING: phase <n>/<total> (<name>) <counter>\" (CS-3623)"
+         return
+      }
+      ts_log_fine "status 4: phase $phase/$total ($name) $counter"
+      if {$phase < $last_phase || $counter < $last_counter} {
+         ts_log_severe "the startup progress went back from phase $last_phase counter $last_counter to\
+                        \"$info\" (CS-3623)"
+         return
+      }
+      if {$phase > $total} {
+         ts_log_severe "the startup progress reports phase $phase of $total (CS-3623)"
+      }
+      if {[string match "verify*" $name]} {
+         set saw_commit 1
+      }
+      if {$counter != $last_counter} {
+         lappend counters $counter
+      }
+      set last_phase $phase
+      set last_counter $counter
+      after 1000
+   }
+   if {[llength $counters] < 3} {
+      ts_log_severe "the startup progress counter took only the values $counters while qmaster was starting up,\
+                     expected it to grow (CS-3623)"
+   }
+   if {!$saw_commit} {
+      ts_log_severe "qping -info did not report the verify phase while qmaster was held before its commit (CS-3623)"
+   }
+   set log [cs3623_wait_for_log $after $phases_pattern 120]
+   if {[lsearch -glob [split $log "\n"] $phases_pattern] < 0} {
+      ts_log_severe "qmaster did not log the times of its startup phases (CS-3623):\n$log"
+   }
+   cs3623_wait_for_qmaster_gone_or_up
 }
