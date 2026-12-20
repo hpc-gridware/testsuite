@@ -43,7 +43,8 @@ global check_version_range
 # the running jobs exceed the limit. A JOB consumable is booked once per job, so
 # it is not affected and serves as the control case.
 
-set check_version_range  "9.0.0"
+# The fix is in 9.1.10 (CS-3608), older versions fail.
+set check_version_range  "9.1.10"
 set check_root_access_needs "no"
 
 set check_name           "rqs_host_consumable_limit"
@@ -390,10 +391,6 @@ proc rqs_hc_int_reservation {} {
 # The slave tasks book the complex on every host they run on, like a global
 # request does.
 proc rqs_hc_int_scope_slave {} {
-   if {![is_version_in_range "9.1.0"]} {
-      ts_log_config "-scope requests are available from 9.1.0 on, skipping"
-      return
-   }
    if {[rqs_hc_set_limit "rqshi=1"] != 0} {
       return
    }
@@ -414,10 +411,6 @@ proc rqs_hc_int_scope_slave {} {
 # Only the master task books the complex, once, so the limit 1 must not keep a
 # job from running that needs both hosts (6 slots, 4 per queue instance).
 proc rqs_hc_int_scope_master {} {
-   if {![is_version_in_range "9.1.0"]} {
-      ts_log_config "-scope requests are available from 9.1.0 on, skipping"
-      return
-   }
    if {[rqs_hc_set_limit "rqshi=1"] != 0} {
       return
    }
