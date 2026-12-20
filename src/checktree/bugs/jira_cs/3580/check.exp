@@ -1,0 +1,94 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3580: drmaa_run_job() and drmaa_run_bulk_jobs() reject an empty working directory.
+#
+# CS-3355 made qsub, qrsh and qalter reject an empty -wd. The DRMAA attribute drmaa_wd is turned into
+# -wd without the command line parser, so an empty one was submitted: it reaches qmaster as no working
+# directory at all, and the job ran in the home directory. Now the DRMAA library refuses it with
+# DRMAA_ERRNO_INVALID_ATTRIBUTE_VALUE.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+set check_name            "cs3580"
+set check_category        "BUG DRMAA TESTBIN VERIFIED"
+set check_description(0)  "drmaa_run_job() and drmaa_run_bulk_jobs() reject an empty drmaa_wd"
+
+set check_needs           "init_core_system"
+
+set check_setup_function cs3580_setup
+set check_cleanup_function cs3580_cleanup
+
+set check_functions {}
+lappend check_functions "cs3580_empty_wd"
+
+## @brief Setup of the CS-3580 check, nothing to prepare
+# @return 0
+proc cs3580_setup {} {
+   return 0
+}
+
+## @brief Cleanup of the CS-3580 check: removes jobs that were submitted although they should not have been
+# @return nothing
+proc cs3580_cleanup {} {
+   delete_all_jobs
+   wait_for_end_of_all_jobs 60
+}
+
+## @brief Runs test_drmaa ST_EMPTY_WD, which expects DRMAA_ERRNO_INVALID_ATTRIBUTE_VALUE for an empty drmaa_wd
+#
+# A job that was submitted anyway is shown with its working directory as qmaster stored it.
+# @return nothing
+proc cs3580_empty_wd {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   set host [host_conf_get_suited_hosts]
+   set job "$ts_config(product_root)/examples/jobs/sleeper.sh"
+   set output [start_test_bin "test_drmaa" "ST_EMPTY_WD $job" $host $CHECK_USER prg_exit_state 120]
+   ts_log_fine "test_drmaa ST_EMPTY_WD exit state $prg_exit_state\n$output"
+
+   if {$prg_exit_state != 0} {
+      set jobs ""
+      set job_ids {}
+      foreach line [split $output "\n"] {
+         if {[regexp {submitted job with empty working directory "([0-9]+)} $line match job_id] &&
+             [lsearch -exact $job_ids $job_id] < 0} {
+            lappend job_ids $job_id
+            set qstat [start_sge_bin "qstat" "-j $job_id"]
+            set cwd "qmaster stored no working directory, the job runs in the home directory"
+            regexp -line {^cwd:.*$} $qstat cwd
+            append jobs "job $job_id: $cwd\n"
+         }
+      }
+      ts_log_severe "an empty drmaa_wd was not rejected with DRMAA_ERRNO_INVALID_ATTRIBUTE_VALUE on host $host\
+                     (exit state $prg_exit_state):\n$output\n$jobs"
+   }
+}
