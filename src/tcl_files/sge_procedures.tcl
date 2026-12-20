@@ -4413,6 +4413,9 @@ proc shutdown_execd {host_list {soft 0} {timeout 120} {wait_for_unknown_load 1}}
          if {$load == 0} {
             ts_log_finer "execd on host $host reports 99.99 load value"
             #execd might not be down yet, let's check!
+         } elseif {$load == -2} {
+            # a host in no queue has no load value to wait for, the pid check below still waits
+            ts_log_fine "host $host has no queue instance, waiting for the execd process only"
          } else {
             set qhost_output [start_sge_bin "qhost" "-h $host"]
             ts_log_severe "timeout while waiting for unknown load for host $host:\n$qhost_output"
@@ -4459,16 +4462,58 @@ proc shutdown_execd {host_list {soft 0} {timeout 120} {wait_for_unknown_load 1}}
    return 0
 }
 
+## @brief Check whether a queue instance name matches a wait_for_unknown_load pattern
+#
+# A pattern without "@" names cluster queues and matches all of their queue instances. The host
+# part of a pattern is matched against the host name qstat prints and against its short name, so
+# *@host matches the queue instances of host on a cluster resolving host names fully qualified.
+# A host part without wildcards is compared by its short name, so a fully qualified host part
+# matches a short queue instance name. Host names are compared case-insensitively.
+#
+# @param pattern queue instance pattern, e.g. all.q, *@host, all.q@host.domain
+# @param qinstance queue instance name as printed by qstat -f, e.g. all.q@host.domain
+# @return 1 if the queue instance matches the pattern, else 0
+proc wait_for_unknown_load_match {pattern qinstance} {
+   set at [string first "@" $qinstance]
+   if {$at < 0} {
+      return 0
+   }
+   set cqueue [string range $qinstance 0 [expr $at - 1]]
+   set host [string range $qinstance [expr $at + 1] end]
+
+   set at [string first "@" $pattern]
+   if {$at < 0} {
+      return [string match $pattern $cqueue]
+   }
+   set cqueue_pattern [string range $pattern 0 [expr $at - 1]]
+   set host_pattern [string range $pattern [expr $at + 1] end]
+   if {![string match $cqueue_pattern $cqueue]} {
+      return 0
+   }
+
+   set short_host [lindex [split $host "."] 0]
+   if {[regexp {[][*?\\]} $host_pattern]} {
+      return [expr {[string match -nocase $host_pattern $host] ||
+                    [string match -nocase $host_pattern $short_host]}]
+   }
+   return [string equal -nocase [lindex [split $host_pattern "."] 0] $short_host]
+}
+
 ## @brief Wait until a list of queues reports unknown load (>= 99)
 #
 # Parses the load values from qstat -f until every given queue reports a
 # load of 99 or more. Opens a poll context in the report record stream
 # (CS-2936). See also wait_for_load_from_all_queues.
 #
+# The patterns are matched with wait_for_unknown_load_match: a cluster queue name matches all of
+# its queue instances, the host part matches the short and the fully qualified host name. qstat
+# runs with SGE_LONG_QNAMES=-1, so long queue instance names are not truncated.
+#
 # @param seconds timeout in seconds
-# @param queue_array list of the queue names to wait for
+# @param queue_array list of the queue names or patterns to wait for
 # @param do_error_check if 1, report errors
-# @return 0 when all queues report unknown load, -1 on error or timeout
+# @return 0 when all queues report unknown load, -1 on error or timeout,
+#         -2 if a pattern matches no queue instance
 proc wait_for_unknown_load { seconds queue_array { do_error_check 1 } } {
    get_current_cluster_config_array ts_config
    set seconds [ts_scale_timeout $seconds]
@@ -4484,10 +4529,14 @@ proc wait_for_unknown_load { seconds queue_array { do_error_check 1 } } {
       return -1
    }
 
+   # the default queue column truncates names to 30 characters, -1 sizes it to the longest name
+   set qstat_env(SGE_LONG_QNAMES) -1
+
    while {1} {
       after 500
       ts_log_progress
-      set result [start_sge_bin "qstat" "-f"]
+      set result [start_sge_bin "qstat" "-f" "" "" prg_exit_state 60 "" "bin" \
+                  output_lines qstat_env]
       if {$prg_exit_state == 0} {
          # split each line as listelement
          set help [split $result "\n"]
@@ -4520,14 +4569,36 @@ proc wait_for_unknown_load { seconds queue_array { do_error_check 1 } } {
 
          # check if load of an host is set > 99 (no exed report)
          set failed 0
-         set q_r ""
+         set q_r {}
+         set unmatched {}
          foreach queue $queue_array {
             # A pattern like *@host matches every queue instance on the host: add each of them.
-            # Appended as one element, a host with several queue instances was looked up under a
-            # name no queue has, nothing counted as failed, and this returned on the first poll.
-            lappend q_r {*}[array names load_values "$queue"]
+            set matched 0
+            foreach qinstance [array names load_values] {
+               if {[wait_for_unknown_load_match $queue $qinstance]} {
+                  if {[lsearch -exact $q_r $qinstance] < 0} {
+                     lappend q_r $qinstance
+                  }
+                  set matched 1
+               }
+            }
+            if {!$matched} {
+               lappend unmatched $queue
+            }
          }
          ts_log_finest "queue_list=$q_r"
+
+         # Nothing to wait for is not a success: the caller would believe the hosts are down
+         # although no load value was checked.
+         if {[llength $unmatched] > 0} {
+            set msg "no queue instance matches \"$unmatched\":\n$result"
+            if {$do_error_check} {
+               ts_log_severe $msg
+            } else {
+               ts_log_fine $msg
+            }
+            return -2
+         }
 
          foreach queue $q_r {
             if {[info exists load_values($queue)] == 1} {

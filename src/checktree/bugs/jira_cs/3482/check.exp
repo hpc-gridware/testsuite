@@ -128,16 +128,16 @@ proc issue_3482_queue_patterns {hosts} {
 
 ## @brief the qstat -f queue name patterns of hosts, for wait_for_unknown_load
 #
-# wait_for_unknown_load matches the patterns against the queue names qstat -f prints, which carry the
-# domain when the cluster resolves host names fully qualified: *@<host> matches nothing there, the wait
-# then returns at once and the states are read before the qmaster saw the sge_execd go.
+# wait_for_unknown_load matches the host part of a pattern against the short and the fully qualified
+# host name, so *@<host> also matches the queue instances on a cluster resolving host names fully
+# qualified. Every pattern has to match a queue instance.
 #
 # @param hosts the hosts
-# @return a list with *@<host> and *@<host>.* for each host
+# @return a list with *@<host> for each host
 proc issue_3482_wait_patterns {hosts} {
    set patterns {}
    foreach host $hosts {
-      lappend patterns "*@$host" "*@$host.*"
+      lappend patterns "*@$host"
    }
    return $patterns
 }
