@@ -272,11 +272,7 @@ proc basic_test {report_var} {
    install_qmaster
    install_execd
 
-   set arch [resolve_arch $host]
    if {[sge_check_system_running report]} {
-      if {[string first "win" $arch] == 0} {
-         setup_win_user_passwd $CHECK_USER
-      }
       sge_qconf_head report
       sge_man report
       sge_qhost report

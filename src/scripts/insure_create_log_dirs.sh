@@ -1,7 +1,7 @@
 #!/bin/sh
 
 PROGRAMS="qacct qalter qconf qdel qhold qhost qlogin qmake qmod qmon qping qresub qrls qrsh qselect qsh qstat qsub qtcsh"
-PROGRAMS="$PROGRAMS sge_coshepherd sge_execd sgepasswd sge_qmaster sge_schedd sge_shadowd sge_shepherd"
+PROGRAMS="$PROGRAMS sge_coshepherd sge_execd sge_qmaster sge_schedd sge_shadowd sge_shepherd"
 PROGRAMS="$PROGRAMS adminrun checkprog checkuser filestat fstype gethostbyaddr gethostbyname gethostname getservbyname infotext loadcheck now openssl qrsh_starter rlogin rsh rshd sge_share_mon spooldefaults spooledit spoolinit testsuidroot uidgid"
 
 CLEAN=$1
