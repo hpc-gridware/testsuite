@@ -1,0 +1,414 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3623: qmaster writes to the spool while it loads, before it has verified that it may start.
+#
+# A qmaster that hangs while it reads its spooled data may be taken over by sge_shadowd. If it continued
+# later and wrote the objects it repaired during the load, it would overwrite what the new master wrote in
+# the meantime. Now the startup is staged: while qmaster loads, every write to the spool is refused, and
+# repairs change only memory. Right before qmaster starts its threads it reads act_qmaster again; if
+# another host is named there, it exits without writing. Otherwise it writes the repairs, each object once,
+# and logs "N objects repaired at startup".
+#
+# The repair used here is the host group of a cluster queue (CS-2677): its spool entry is removed while
+# qmaster is down, and qmaster seeds the group again at its next start. SGE_TEST_STARTUP_COMMIT_DELAY holds
+# qmaster between the load and the check of act_qmaster, as a qmaster that hangs there.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3623"
+set check_category        "BUG QMASTER SPOOLING VERIFIED"
+set check_description(0)  "qmaster writes what it repaired at startup only after it has verified that it may start"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+# the check restarts qmaster, which runs as root
+set check_root_access_needs "yes"
+
+# setup and cleanup functions
+set check_setup_function cs3623_setup
+set check_cleanup_function cs3623_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3623_commit_after_load"
+lappend check_functions "cs3623_taken_over_during_startup"
+
+global cs3623_queue cs3623_group cs3623_restarted cs3623_act_qmaster_changed
+
+# -------- local test procedures: initialization------------------------------
+
+## @brief Add the cluster queue whose host group is the repair
+#
+# @return 0, or 99 if the check cannot run with this cluster
+proc cs3623_setup {} {
+   get_current_cluster_config_array ts_config
+   global cs3623_queue cs3623_group cs3623_restarted cs3623_act_qmaster_changed
+
+   if {$ts_config(source_dir) == "none"} {
+      ts_log_config "source directory is set to \"none\" - cannot translate the qmaster messages"
+      return 99
+   }
+   if {$ts_config(spooling_method) != "classic" && $ts_config(spooling_method) != "berkeleydb"} {
+      ts_log_config "the check removes a spool entry with classic and Berkeley DB spooling only"
+      return 99
+   }
+
+   set cs3623_queue "cs3623.q"
+   set cs3623_group "@@$cs3623_queue"
+   set cs3623_restarted 0
+   set cs3623_act_qmaster_changed 0
+
+   set queue_conf(slots) 1
+   if {[add_queue $cs3623_queue [lindex $ts_config(execd_nodes) 0] queue_conf] != 0} {
+      return 99
+   }
+   return 0
+}
+
+## @brief Restore the cluster: act_qmaster, a running qmaster, no test queue
+#
+# @return nothing
+proc cs3623_cleanup {} {
+   get_current_cluster_config_array ts_config
+   global cs3623_queue cs3623_group cs3623_restarted cs3623_act_qmaster_changed
+
+   if {$cs3623_act_qmaster_changed} {
+      cs3623_write_act_qmaster $ts_config(master_host)
+   }
+   if {$cs3623_restarted} {
+      cs3623_wait_for_qmaster_gone_or_up
+      if {[is_daemon_running $ts_config(master_host) "sge_qmaster"] > 0} {
+         shutdown_qmaster
+      }
+      startup_qmaster
+      wait_for_load_from_all_queues 60
+   }
+   del_queue $cs3623_queue "" 1 1
+
+   unset -nocomplain cs3623_queue cs3623_group cs3623_restarted cs3623_act_qmaster_changed
+}
+
+# -------- helpers ------------------------------------------------------------
+
+## @brief Run a shell command line on the qmaster host, as the user who owns the spool
+#
+# @param command_line the command line, written to a script file and run by sh
+# @return the output; prg_exit_state of the caller holds the exit status
+proc cs3623_on_master {command_line} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+   upvar prg_exit_state prg_exit_state
+
+   set script [get_tmp_file_name "" "cs3623" "sh"]
+   set f [open $script "w"]
+   puts $f $command_line
+   close $f
+   wait_for_remote_file $ts_config(master_host) $CHECK_USER $script
+
+   return [start_remote_prog $ts_config(master_host) $CHECK_USER "sh" $script]
+}
+
+## @brief The spooledit command line on the qmaster host
+#
+# @param arguments the arguments of spooledit
+# @return the command line
+proc cs3623_spooledit {arguments} {
+   get_current_cluster_config_array ts_config
+
+   set arch [resolve_arch $ts_config(master_host)]
+   return "$ts_config(product_root)/utilbin/$arch/spooledit $arguments"
+}
+
+## @brief Remove the spool entry of the queue's host group, while qmaster is down
+#
+# @return 1 on success, 0 after a failure that was reported
+proc cs3623_remove_group_from_spool {} {
+   get_current_cluster_config_array ts_config
+   global cs3623_group
+
+   if {$ts_config(spooling_method) == "classic"} {
+      set output [cs3623_on_master "rm [get_qmaster_spool_dir]/hostgroups/$cs3623_group"]
+   } else {
+      set output [cs3623_on_master [cs3623_spooledit "delete HOSTGROUP:$cs3623_group"]]
+   }
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot remove host group $cs3623_group from the spool, exit $prg_exit_state:\n$output"
+      return 0
+   }
+   return 1
+}
+
+## @brief Is the queue's host group in the classic spool
+#
+# @return 1 if the spool file exists, 0 if not
+proc cs3623_group_file_exists {} {
+   global cs3623_group
+
+   cs3623_on_master "test -f [get_qmaster_spool_dir]/hostgroups/$cs3623_group"
+   return [expr {$prg_exit_state == 0}]
+}
+
+## @brief Write a host name into act_qmaster
+#
+# @param host the host name
+# @return nothing
+proc cs3623_write_act_qmaster {host} {
+   get_current_cluster_config_array ts_config
+   global cs3623_act_qmaster_changed
+
+   set file "$ts_config(product_root)/$ts_config(cell)/common/act_qmaster"
+   set output [cs3623_on_master "echo $host > $file"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot write $host into $file:\n$output"
+   }
+   set cs3623_act_qmaster_changed [expr {$host ne $ts_config(master_host)}]
+}
+
+## @brief The number of lines in the qmaster messages file
+#
+# @return the line count
+proc cs3623_log_lines {} {
+   return [string trim [cs3623_on_master "wc -l < [get_qmaster_messages_file]"]]
+}
+
+## @brief The lines qmaster wrote to its messages file after a given line
+#
+# @param after the line count before
+# @return the new lines
+proc cs3623_new_log {after} {
+   return [cs3623_on_master "tail -n +[expr {$after + 1}] [get_qmaster_messages_file]"]
+}
+
+## @brief Wait until the qmaster log holds a line matching a glob pattern
+#
+# @param after the line count before qmaster was started
+# @param pattern the glob pattern a line has to match
+# @param timeout seconds to wait at most, scaled
+# @return the new log lines, also when no line matched in time
+proc cs3623_wait_for_log {after pattern timeout} {
+   set deadline [expr {[clock seconds] + [ts_scale_timeout $timeout]}]
+   while {1} {
+      set log [cs3623_new_log $after]
+      foreach line [split $log "\n"] {
+         if {[string match $pattern $line]} {
+            return $log
+         }
+      }
+      if {[clock seconds] > $deadline} {
+         return $log
+      }
+      after 1000
+   }
+}
+
+## @brief Shut qmaster down and start the binary directly, held before the check of act_qmaster
+#
+# @param delay seconds qmaster waits between its load and the check of act_qmaster
+# @return the line count of the messages file before the start, or -1 after a failure that was reported
+proc cs3623_start_held_qmaster {delay} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER CHECK_ADMIN_USER_SYSTEM cs3623_restarted
+
+   set user $CHECK_USER
+   if {$CHECK_ADMIN_USER_SYSTEM == 0} {
+      set user "root"
+   }
+   if {[shutdown_qmaster] != 0} {
+      ts_log_severe "cannot shut down qmaster"
+      return -1
+   }
+   set cs3623_restarted 1
+   if {![cs3623_remove_group_from_spool]} {
+      return -1
+   }
+
+   set after [cs3623_log_lines]
+   set envlist(SGE_TEST_STARTUP_COMMIT_DELAY) $delay
+   set arch [resolve_arch $ts_config(master_host)]
+   set output [start_remote_prog $ts_config(master_host) $user "$ts_config(product_root)/bin/$arch/sge_qmaster" \
+               ";sleep 2" prg_exit_state 60 0 "" envlist]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot start sge_qmaster with SGE_TEST_STARTUP_COMMIT_DELAY: $output"
+      return -1
+   }
+   return $after
+}
+
+## @brief Wait until qmaster either runs with its startup done or is gone
+#
+# @return nothing
+proc cs3623_wait_for_qmaster_gone_or_up {} {
+   get_current_cluster_config_array ts_config
+
+   set deadline [expr {[clock seconds] + [ts_scale_timeout 120]}]
+   while {[clock seconds] < $deadline} {
+      if {[is_daemon_running $ts_config(master_host) "sge_qmaster"] == 0} {
+         return
+      }
+      set output [start_sge_bin "qping" "-info $ts_config(master_host) $ts_config(commd_port) qmaster 1" \
+                  $ts_config(master_host) "" qping_exit 30]
+      if {$qping_exit == 0 && [regexp {(^|\n)status:\s+(\d+)} $output -> - status] && $status != 4} {
+         return
+      }
+      after 2000
+   }
+}
+
+# -------- test procedures ---------------------------------------------------
+
+## @brief Nothing is written during the load, the repair is written once after the check
+#
+# qmaster is held for 20 s after its load. During that time the host group must still be missing from the
+# spool and no write may have been refused. After the check of act_qmaster qmaster writes the group and
+# logs that it repaired at least one object. The next start finds the group in the spool and does not seed
+# it again.
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3623_commit_after_load {} {
+   get_current_cluster_config_array ts_config
+   global cs3623_group
+
+   set loaded_pattern "*[translate_macro MSG_QMASTER_UNSPOOLED_OBJECTS_FS "*" "*"]*"
+   set committed_pattern "*[translate_macro MSG_QMASTER_STARTUP_COMMITTED_U "*"]*"
+   set refused_pattern "*[translate_macro MSG_SPOOL_WRITEBLOCKED_SS "*" "*"]*"
+   set seeded_pattern "*$cs3623_group*"
+
+   set after [cs3623_start_held_qmaster 20]
+   if {$after < 0} {
+      return
+   }
+
+   # the load is over, qmaster is held before its commit
+   set log [cs3623_wait_for_log $after $loaded_pattern 60]
+   if {[lsearch -glob [split $log "\n"] $loaded_pattern] < 0} {
+      ts_log_severe "qmaster did not log the end of its load within 60 s:\n$log"
+      return
+   }
+   if {[lsearch -glob [split $log "\n"] $committed_pattern] >= 0} {
+      ts_log_severe "qmaster committed its startup repairs before the delay was over:\n$log"
+      return
+   }
+   if {$ts_config(spooling_method) == "classic" && [cs3623_group_file_exists]} {
+      ts_log_severe "host group $cs3623_group was written to the spool during the load, before the commit (CS-3623)"
+   }
+
+   # the commit follows the delay
+   set log [cs3623_wait_for_log $after $committed_pattern 60]
+   set committed_line [lsearch -inline -glob [split $log "\n"] $committed_pattern]
+   if {$committed_line eq ""} {
+      ts_log_severe "qmaster did not log its startup commit:\n$log"
+      return
+   }
+   if {![regexp {(\d+)\s*$} $committed_line -> count] || $count < 1} {
+      ts_log_severe "qmaster logged \"$committed_line\", expected at least one object repaired at startup (CS-3623)"
+   }
+   if {[lsearch -glob [split $log "\n"] $refused_pattern] >= 0} {
+      ts_log_severe "a write path refused during the startup is not converted to the startup write list\
+                     (CS-3623):\n$log"
+   }
+   if {$ts_config(spooling_method) == "classic" && ![cs3623_group_file_exists]} {
+      ts_log_severe "host group $cs3623_group is not in the spool after the startup commit (CS-3623)"
+   }
+   cs3623_wait_for_qmaster_gone_or_up
+
+   # the group is in the spool now: a regular restart does not seed it again
+   shutdown_qmaster
+   set after [cs3623_log_lines]
+   startup_qmaster
+   set log [cs3623_wait_for_log $after $committed_pattern 60]
+   if {[lsearch -glob [split $log "\n"] $committed_pattern] < 0} {
+      ts_log_severe "qmaster did not log its startup commit at the restart:\n$log"
+   } elseif {[lsearch -glob [split $log "\n"] $seeded_pattern] >= 0} {
+      ts_log_severe "qmaster seeded host group $cs3623_group again at the restart, it was not written at the commit\
+                     (CS-3623):\n$log"
+   }
+}
+
+## @brief A qmaster that was taken over during its load exits without writing
+#
+# While qmaster is held after its load, act_qmaster is changed to name another host, as a sge_shadowd that
+# took over would do. qmaster must exit without writing the repair. With act_qmaster restored, the next
+# start writes it.
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3623_taken_over_during_startup {} {
+   get_current_cluster_config_array ts_config
+   global cs3623_group
+
+   set loaded_pattern "*[translate_macro MSG_QMASTER_UNSPOOLED_OBJECTS_FS "*" "*"]*"
+   set committed_pattern "*[translate_macro MSG_QMASTER_STARTUP_COMMITTED_U "*"]*"
+   set taken_over_pattern "*[translate_macro MSG_QMASTER_STARTUP_TAKENOVER_SS "*" "*"]*"
+   set seeded_pattern "*$cs3623_group*"
+   set other_host "cs3623-other-master"
+
+   set after [cs3623_start_held_qmaster 30]
+   if {$after < 0} {
+      return
+   }
+   set log [cs3623_wait_for_log $after $loaded_pattern 60]
+   if {[lsearch -glob [split $log "\n"] $loaded_pattern] < 0} {
+      ts_log_severe "qmaster did not log the end of its load within 60 s:\n$log"
+      return
+   }
+   cs3623_write_act_qmaster $other_host
+
+   set log [cs3623_wait_for_log $after $taken_over_pattern 90]
+   if {[lsearch -glob [split $log "\n"] $taken_over_pattern] < 0} {
+      ts_log_severe "qmaster did not notice that act_qmaster names $other_host (CS-3623):\n$log"
+      return
+   }
+   set deadline [expr {[clock seconds] + [ts_scale_timeout 30]}]
+   while {[is_daemon_running $ts_config(master_host) "sge_qmaster"] > 0 && [clock seconds] < $deadline} {
+      after 1000
+   }
+   if {[is_daemon_running $ts_config(master_host) "sge_qmaster"] > 0} {
+      ts_log_severe "qmaster still runs after it found act_qmaster naming $other_host (CS-3623)"
+      return
+   }
+   set log [cs3623_new_log $after]
+   if {[lsearch -glob [split $log "\n"] $committed_pattern] >= 0} {
+      ts_log_severe "qmaster committed its startup repairs although another qmaster took over (CS-3623):\n$log"
+   }
+   if {$ts_config(spooling_method) == "classic" && [cs3623_group_file_exists]} {
+      ts_log_severe "qmaster wrote host group $cs3623_group although another qmaster took over (CS-3623)"
+   }
+
+   # with act_qmaster restored the repair is written by the next start
+   cs3623_write_act_qmaster $ts_config(master_host)
+   set after [cs3623_log_lines]
+   startup_qmaster
+   set log [cs3623_wait_for_log $after $committed_pattern 60]
+   if {[lsearch -glob [split $log "\n"] $seeded_pattern] < 0} {
+      ts_log_severe "qmaster did not seed host group $cs3623_group at the start after the takeover:\n$log"
+   } elseif {$ts_config(spooling_method) == "classic" && ![cs3623_group_file_exists]} {
+      ts_log_severe "host group $cs3623_group is not in the spool after the start that followed the takeover"
+   }
+}

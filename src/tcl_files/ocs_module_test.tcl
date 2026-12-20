@@ -44,7 +44,7 @@ set module_tests_with_report {test_comm_xml_parse test_comm_loopback test_sgeobj
                               test_mir_initial_events
                               test_sched_ticket_orders test_evm_event_payload
                               test_comm_compare_hosts test_common_procfs test_uti_output_buffer
-                              test_comm_host_list test_spool_duplicates
+                              test_comm_host_list test_spool_duplicates test_spool_startup
                               test_comm_string_list test_cl_parameter_list test_cl_util
                               test_cl_thread test_cl_thread_list test_uti_lock_fifo_batch
                               test_tom_core_stats}
