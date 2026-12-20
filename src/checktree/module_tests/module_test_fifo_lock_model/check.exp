@@ -1,0 +1,98 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+# The algorithm of the FIFO reader/writer lock (libs/uti/sge_lock_fifo.cc) is
+# checked by an explicit-state model checker: fifo_lock_model.py explores every
+# interleaving of a few threads that take and release the lock and checks mutual
+# exclusion, the absence of deadlocks, the safety of the queue positions, FIFO
+# order between writers, that no reader is stranded and that try_lock never
+# blocks (CS-3630). fifo_lock_model_suite.py runs a fixed set of configurations
+# and compares each with its expectation; two variants with known defects are
+# part of the set, so the check also proves that the checker finds them.
+#
+# The model describes the algorithm, not the C code. A change of the algorithm in
+# sge_lock_fifo.cc needs the same change in the variant 'final' of the model.
+#
+# The check needs neither a cluster nor a build, only python3 on the master host.
+# Python runs with -B, so no byte code is written into the testsuite tree.
+
+set check_root_access_needs "no"
+
+set check_name            "module_test_fifo_lock_model"
+set check_category        "MODULE VERIFIED UTI"
+set check_needs           ""
+set check_version_range   "9.2.0"
+
+set check_description(0)  "model check of the FIFO lock algorithm (CS-3630)"
+
+set check_setup_level_function "fifo_lock_model_setup_level"
+set check_cleanup_level_function "fifo_lock_model_cleanup_level"
+
+set check_functions {}
+lappend check_functions "fifo_lock_model_run"
+
+## @brief Find python3 on the master host, or report the level unsupported
+#
+# @return 99 with a configuration error if the master host has no python3, else nothing
+proc fifo_lock_model_setup_level {} {
+   get_current_cluster_config_array ts_config
+   global fifo_lock_model_python
+
+   set fifo_lock_model_python [get_binary_path $ts_config(master_host) "python3" 0]
+   if {$fifo_lock_model_python == "python3"} {
+      ts_log_config "no python3 on host $ts_config(master_host)"
+      return 99
+   }
+}
+
+## @brief Forget the python3 path found by the setup
+#
+# @return nothing
+proc fifo_lock_model_cleanup_level {} {
+   global fifo_lock_model_python
+   unset -nocomplain fifo_lock_model_python
+}
+
+## @brief Run the model checker suite and report every configuration that missed its expectation
+#
+# @return nothing; failures are reported with ts_log_severe
+proc fifo_lock_model_run {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER fifo_lock_model_python
+
+   set script_dir "$ts_config(testsuite_root_dir)/checktree/module_tests/module_test_fifo_lock_model"
+   set output [start_remote_prog $ts_config(master_host) $CHECK_USER $fifo_lock_model_python \
+                  "-I -B $script_dir/fifo_lock_model_suite.py" prg_exit_state 900 0 "" "" 1 0]
+   ts_log_fine $output
+   if {$prg_exit_state != 0} {
+      ts_log_severe "the model check of the FIFO lock failed (exit status $prg_exit_state):\n$output"
+   } elseif {![string match "*RESULT: * configurations as expected*" $output]} {
+      ts_log_severe "the model check of the FIFO lock printed no result:\n$output"
+   }
+}

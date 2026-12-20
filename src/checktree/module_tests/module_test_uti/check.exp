@@ -108,6 +108,8 @@ lappend uti_module_tests {test_uti_alloc "9.2.0" 0 ""}
 lappend uti_module_tests {test_uti_bits "9.2.0" 0 ""}
 # CS-3497: a mandatory entry of the bootstrap file that occurs more than once
 lappend uti_module_tests {test_uti_bootstrap_entries "9.2.0" 0 ""}
+# CS-3630: hand-over of the FIFO lock, batch wake-up of queued readers
+lappend uti_module_tests {test_uti_lock_fifo_batch "9.2.0" 0 ""}
 
 # the levels of binaries which the version of the cluster does not have are left out
 # when the check tree is read, see ocs_module_test_set_version_ranges
@@ -158,6 +160,7 @@ set check_description(38) "test_uti_openssl_contexts"
 set check_description(39) "test_uti_alloc"
 set check_description(40) "test_uti_bits"
 set check_description(41) "test_uti_bootstrap_entries"
+set check_description(42) "test_uti_lock_fifo_batch"
 
 set check_functions {}
 lappend check_functions "uti_module_tests_run"
