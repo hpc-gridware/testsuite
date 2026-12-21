@@ -32,8 +32,11 @@
 # qmaster between the load and the check of act_qmaster, as a qmaster that hangs there.
 #
 # While qmaster starts, qping -info reports status 4 with its startup progress, "STARTING: phase <n>/<total>
-# (<name>) <counter>". SGE_TEST_STARTUP_TICK_DELAY slows every unit of the startup down, so that a short startup
-# becomes a long one with a growing counter.
+# (<name>) [takeable] <counter>". sge_shadowd takes a starting qmaster over only when the counter has stood still
+# for SGE_STARTUP_STALL_TIME in a phase marked takeable; a qmaster whose counter grows, and one in phase 0 or in
+# VERIFY, is never taken over. The qmaster sge_shadowd starts takes over only at the counter the shadowd found and
+# gives up when in doubt. SGE_TEST_STARTUP_TICK_DELAY slows every unit of the startup down, SGE_TEST_STARTUP_GROW
+# and SGE_TEST_STARTUP_STALL keep it in its last load phase with a growing or a standing counter.
 
 # define global variable in this namespace
 global check_name
@@ -49,7 +52,7 @@ set check_version_range "9.2.0"
 # define test's name and run level descriptions
 set check_name            "cs3623"
 set check_category        "BUG QMASTER SPOOLING VERIFIED"
-set check_description(0)  "staged qmaster startup and the startup progress in the status of qmaster"
+set check_description(0)  "staged qmaster startup, startup progress in the status, shadowd evaluates the progress"
 
 # define test's dependencies
 set check_needs           "init_core_system"
@@ -65,8 +68,17 @@ set check_functions {}
 lappend check_functions "cs3623_commit_after_load"
 lappend check_functions "cs3623_taken_over_during_startup"
 lappend check_functions "cs3623_progress_in_status"
+lappend check_functions "cs3623_shadowd_growing_not_taken_over"
+lappend check_functions "cs3623_shadowd_phase0_not_taken_over"
+lappend check_functions "cs3623_shadowd_verify_not_taken_over"
+lappend check_functions "cs3623_takeover_counter_mismatch"
+lappend check_functions "cs3623_takeover_backs_off"
+lappend check_functions "cs3623_takeover_early_phase"
+# leaves the master on the shadow host, the cleanup moves it back; keep it last
+lappend check_functions "cs3623_shadowd_stalled_taken_over"
 
 global cs3623_queue cs3623_group cs3623_restarted cs3623_act_qmaster_changed
+global cs3623_shadowds_changed cs3623_taken_over_by
 
 # -------- local test procedures: initialization------------------------------
 
@@ -76,6 +88,7 @@ global cs3623_queue cs3623_group cs3623_restarted cs3623_act_qmaster_changed
 proc cs3623_setup {} {
    get_current_cluster_config_array ts_config
    global cs3623_queue cs3623_group cs3623_restarted cs3623_act_qmaster_changed
+   global cs3623_shadowds_changed cs3623_taken_over_by
 
    if {$ts_config(source_dir) == "none"} {
       ts_log_config "source directory is set to \"none\" - cannot translate the qmaster messages"
@@ -90,6 +103,8 @@ proc cs3623_setup {} {
    set cs3623_group "@@$cs3623_queue"
    set cs3623_restarted 0
    set cs3623_act_qmaster_changed 0
+   set cs3623_shadowds_changed 0
+   set cs3623_taken_over_by ""
 
    set queue_conf(slots) 1
    if {[add_queue $cs3623_queue [lindex $ts_config(execd_nodes) 0] queue_conf] != 0} {
@@ -98,13 +113,30 @@ proc cs3623_setup {} {
    return 0
 }
 
-## @brief Restore the cluster: act_qmaster, a running qmaster, no test queue
+## @brief Restore the cluster: the shadowds, act_qmaster, a running qmaster on the master host, no test queue
 #
 # @return nothing
 proc cs3623_cleanup {} {
    get_current_cluster_config_array ts_config
    global cs3623_queue cs3623_group cs3623_restarted cs3623_act_qmaster_changed
+   global cs3623_shadowds_changed cs3623_taken_over_by
 
+   if {$cs3623_shadowds_changed} {
+      foreach host $ts_config(shadowd_hosts) {
+         if {[is_daemon_running $host "sge_shadowd"] > 0} {
+            shutdown_shadowd $host
+         }
+      }
+   }
+   if {$cs3623_taken_over_by ne ""} {
+      # the qmaster the shadowd started on its host
+      if {[is_daemon_running $cs3623_taken_over_by "sge_qmaster"] > 0} {
+         shutdown_qmaster $cs3623_taken_over_by
+      }
+      cs3623_on_master "rm -f [get_qmaster_spool_dir]/lock"
+      set cs3623_act_qmaster_changed 1
+      set cs3623_restarted 1
+   }
    if {$cs3623_act_qmaster_changed} {
       cs3623_write_act_qmaster $ts_config(master_host)
    }
@@ -116,9 +148,17 @@ proc cs3623_cleanup {} {
       startup_qmaster
       wait_for_load_from_all_queues 60
    }
+   if {$cs3623_shadowds_changed} {
+      foreach host $ts_config(shadowd_hosts) {
+         if {[is_daemon_running $host "sge_shadowd"] == 0} {
+            startup_shadowd $host
+         }
+      }
+   }
    del_queue $cs3623_queue "" 1 1
 
    unset -nocomplain cs3623_queue cs3623_group cs3623_restarted cs3623_act_qmaster_changed
+   unset -nocomplain cs3623_shadowds_changed cs3623_taken_over_by
 }
 
 # -------- helpers ------------------------------------------------------------
@@ -287,19 +327,23 @@ proc cs3623_wait_for_qmaster_gone_or_up {} {
    }
 }
 
-## @brief Ask the qmaster for its status with qping -info
+## @brief Ask a qmaster for its status with qping -info
 #
 # @param status_var name of a variable in the caller's scope receiving the status number, or "" without answer
 # @param info_var name of a variable in the caller's scope receiving the info line
+# @param host the host of the qmaster, "" for the master host
 # @return the exit status of qping, 0 if the qmaster answered
-proc cs3623_qping {status_var info_var} {
+proc cs3623_qping {status_var info_var {host ""}} {
    get_current_cluster_config_array ts_config
    upvar $status_var status
    upvar $info_var info
 
+   if {$host eq ""} {
+      set host $ts_config(master_host)
+   }
    set status ""
    set info ""
-   set output [start_sge_bin "qping" "-info $ts_config(master_host) $ts_config(commd_port) qmaster 1" \
+   set output [start_sge_bin "qping" "-info $host $ts_config(commd_port) qmaster 1" \
                $ts_config(master_host) "" qping_exit 30]
    foreach line [split $output "\n"] {
       if {[regexp {^status:\s+(\d+)} $line -> value]} {
@@ -410,11 +454,54 @@ proc cs3623_commit_after_load {} {
    }
 }
 
+## @brief The id of the broken job the classic job reader is to remove, chosen far above the ids of the test jobs
+#
+# @return the job id
+proc cs3623_broken_job_id {} {
+   return 123456
+}
+
+## @brief Put an unreadable job into the classic spool, with a script file the job reader removes for it
+#
+# The job file jobs/00/0012/3456 of job 123456 holds no job; the classic job reader cannot read it and removes the
+# script job_scripts/123456. At the startup of qmaster that removal waits until qmaster has verified that it may
+# start (CS-3623).
+#
+# @return 1 on success, 0 after a failure that was reported
+proc cs3623_broken_job_create {} {
+   set spool [get_qmaster_spool_dir]
+   set output [cs3623_on_master "mkdir -p $spool/jobs/00/0012 $spool/job_scripts &&\
+                                 echo cs3623 > $spool/jobs/00/0012/3456 &&\
+                                 echo cs3623 > $spool/job_scripts/[cs3623_broken_job_id]"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot create the broken job [cs3623_broken_job_id] in the spool:\n$output"
+      return 0
+   }
+   return 1
+}
+
+## @brief Does the script of the broken job still exist?
+#
+# @return 1 if it exists, 0 if the job reader removed it
+proc cs3623_broken_job_script_exists {} {
+   cs3623_on_master "test -f [get_qmaster_spool_dir]/job_scripts/[cs3623_broken_job_id]"
+   return [expr {$prg_exit_state == 0}]
+}
+
+## @brief Remove what is left of the broken job, its job file and its script
+#
+# @return nothing
+proc cs3623_broken_job_remove {} {
+   set spool [get_qmaster_spool_dir]
+   cs3623_on_master "rm -f $spool/jobs/00/0012/3456 $spool/job_scripts/[cs3623_broken_job_id]"
+}
+
 ## @brief A qmaster that was taken over during its load exits without writing
 #
 # While qmaster is held after its load, act_qmaster is changed to name another host, as a sge_shadowd that
-# took over would do. qmaster must exit without writing the repair. With act_qmaster restored, the next
-# start writes it.
+# took over would do. qmaster must exit without writing the repair, and, with classic spooling, without the
+# removal of the script of an unreadable job its job reader found. With act_qmaster restored, the next start writes
+# the repair and removes the script.
 #
 # @return nothing; failures are reported through ts_log_severe
 proc cs3623_taken_over_during_startup {} {
@@ -426,7 +513,11 @@ proc cs3623_taken_over_during_startup {} {
    set taken_over_pattern "*[translate_macro MSG_QMASTER_STARTUP_TAKENOVER_SS "*" "*"]*"
    set seeded_pattern "*$cs3623_group*"
    set other_host "cs3623-other-master"
+   set classic [expr {$ts_config(spooling_method) == "classic"}]
 
+   if {$classic && ![cs3623_broken_job_create]} {
+      return
+   }
    set after [cs3623_start_held_qmaster 30]
    if {$after < 0} {
       return
@@ -455,8 +546,12 @@ proc cs3623_taken_over_during_startup {} {
    if {[lsearch -glob [split $log "\n"] $committed_pattern] >= 0} {
       ts_log_severe "qmaster committed its startup repairs although another qmaster took over (CS-3623):\n$log"
    }
-   if {$ts_config(spooling_method) == "classic" && [cs3623_group_file_exists]} {
+   if {$classic && [cs3623_group_file_exists]} {
       ts_log_severe "qmaster wrote host group $cs3623_group although another qmaster took over (CS-3623)"
+   }
+   if {$classic && ![cs3623_broken_job_script_exists]} {
+      ts_log_severe "qmaster removed the script of the broken job [cs3623_broken_job_id] although another qmaster\
+                     took over (CS-3623)"
    }
 
    # with act_qmaster restored the repair is written by the next start
@@ -466,8 +561,15 @@ proc cs3623_taken_over_during_startup {} {
    set log [cs3623_wait_for_log $after $committed_pattern 60]
    if {[lsearch -glob [split $log "\n"] $seeded_pattern] < 0} {
       ts_log_severe "qmaster did not seed host group $cs3623_group at the start after the takeover:\n$log"
-   } elseif {$ts_config(spooling_method) == "classic" && ![cs3623_group_file_exists]} {
+   } elseif {$classic && ![cs3623_group_file_exists]} {
       ts_log_severe "host group $cs3623_group is not in the spool after the start that followed the takeover"
+   }
+   if {$classic} {
+      if {[cs3623_broken_job_script_exists]} {
+         ts_log_severe "the start after the takeover did not remove the script of the broken job\
+                        [cs3623_broken_job_id] (CS-3623)"
+      }
+      cs3623_broken_job_remove
    }
 }
 
@@ -502,9 +604,10 @@ proc cs3623_progress_in_status {} {
       if {$status != 4} {
          break
       }
-      if {![regexp {^STARTING: phase (\d+)/(\d+) \((.*)\) (\d+)$} $info -> phase total name counter]} {
+      if {![regexp {^STARTING: phase (\d+)/(\d+) \((.*)\)( takeable)? (\d+)$} $info -> phase total name mark \
+                   counter]} {
          ts_log_severe "qping -info reports a starting qmaster with the info \"$info\", expected\
-                        \"STARTING: phase <n>/<total> (<name>) <counter>\" (CS-3623)"
+                        \"STARTING: phase <n>/<total> (<name>) \[takeable\] <counter>\" (CS-3623)"
          return
       }
       ts_log_fine "status 4: phase $phase/$total ($name) $counter"
@@ -518,6 +621,10 @@ proc cs3623_progress_in_status {} {
       }
       if {[string match "verify*" $name]} {
          set saw_commit 1
+         # the phase in which qmaster reads act_qmaster and decides to write must never be taken over
+         if {$mark ne ""} {
+            ts_log_severe "qping -info reports the verify phase as takeable: \"$info\" (CS-3623)"
+         }
       }
       if {$counter != $last_counter} {
          lappend counters $counter
@@ -538,4 +645,526 @@ proc cs3623_progress_in_status {} {
       ts_log_severe "qmaster did not log the times of its startup phases (CS-3623):\n$log"
    }
    cs3623_wait_for_qmaster_gone_or_up
+}
+
+## @brief The shadow host that would take over: the first shadowd host that is not the master host
+#
+# @return the host, or "" if there is none
+proc cs3623_shadow_host {} {
+   get_current_cluster_config_array ts_config
+
+   if {$ts_config(shadowd_hosts) eq "none"} {
+      return ""
+   }
+   foreach host $ts_config(shadowd_hosts) {
+      if {$host ne $ts_config(master_host)} {
+         return $host
+      }
+   }
+   return ""
+}
+
+## @brief Stop every shadowd, start one on the shadow host with short intervals
+#
+# @param shadow_host the host
+# @param extra_env name of an array in the caller's scope with more environment for the shadowd, e.g. test hooks
+#        for the qmaster it starts; "" for none
+# @return 1 on success, 0 after a failure that was reported
+proc cs3623_start_fast_shadowd {shadow_host {extra_env ""}} {
+   get_current_cluster_config_array ts_config
+   global cs3623_shadowds_changed
+
+   foreach host $ts_config(shadowd_hosts) {
+      if {[is_daemon_running $host "sge_shadowd"] > 0} {
+         shutdown_shadowd $host
+      }
+   }
+   set cs3623_shadowds_changed 1
+   if {$extra_env ne ""} {
+      upvar $extra_env extra
+      array set shadow_env [array get extra]
+   }
+   set shadow_env(SGE_CHECK_INTERVAL) 5
+   set shadow_env(SGE_GET_ACTIVE_INTERVAL) 15
+   set shadow_env(SGE_DELAY_TIME) 30
+   # the lower bound: twice the check interval, at least 60 s
+   set shadow_env(SGE_STARTUP_STALL_TIME) 60
+   if {[startup_shadowd $shadow_host shadow_env] != 0} {
+      ts_log_severe "cannot start sge_shadowd on host $shadow_host"
+      return 0
+   }
+   return 1
+}
+
+## @brief The lines of the shadowd messages file of a host after a given line
+#
+# @param host the shadowd host
+# @param after the line count before, or -1 to get the line count
+# @return the new lines, or the line count for after -1
+proc cs3623_shadowd_log {host after} {
+   set file "[get_qmaster_spool_dir]/messages_shadowd.[lindex [split $host "."] 0]"
+   if {$after < 0} {
+      set count [string trim [cs3623_on_master "test -f $file && wc -l < $file || echo 0"]]
+      return $count
+   }
+   return [cs3623_on_master "tail -n +[expr {$after + 1}] $file"]
+}
+
+## @brief The host act_qmaster names
+#
+# @return the host name
+proc cs3623_act_qmaster {} {
+   get_current_cluster_config_array ts_config
+   return [string trim [cs3623_on_master "cat $ts_config(product_root)/$ts_config(cell)/common/act_qmaster"]]
+}
+
+## @brief Stop every shadowd, so that none takes over while a test starts qmasters by hand
+#
+# @return nothing
+proc cs3623_stop_shadowds {} {
+   get_current_cluster_config_array ts_config
+   global cs3623_shadowds_changed
+
+   foreach host $ts_config(shadowd_hosts) {
+      if {[is_daemon_running $host "sge_shadowd"] > 0} {
+         shutdown_shadowd $host
+      }
+   }
+   set cs3623_shadowds_changed 1
+}
+
+## @brief Start qmaster with test hooks under a shadowd with short intervals, which must not take it over
+#
+# The shadowd checks every 5 s, asks qmaster after 15 s of an unchanged heartbeat and takes over after 60 s of a
+# standing counter in a takeable phase, the lower bound. The test hooks keep qmaster starting for longer than
+# that. After its startup, act_qmaster must still name the master host, no qmaster may run on the shadow host,
+# and the shadowd must neither have found the startup stalled nor have started a qmaster.
+#
+# @param what what the test hooks make of the startup, for the messages
+# @param env_array name of an array in the caller's scope with the environment of qmaster
+# @param min_duration seconds the startup must at least have taken, or the test proves nothing
+# @return nothing; failures are reported through ts_log_severe
+proc cs3623_shadowd_no_takeover {what env_array min_duration} {
+   get_current_cluster_config_array ts_config
+   upvar $env_array envlist
+
+   set shadow_host [cs3623_shadow_host]
+   if {$shadow_host eq ""} {
+      # ts_log_config would mark the whole level unsupported, also the functions that ran
+      ts_log_info "skipped: the cluster has no shadowd host other than the master host"
+      return
+   }
+   set stalled_pattern "*[translate_macro MSG_SHADOWD_STARTUPSTALLED_SLI "*" "*" "*"]*"
+   set phases_pattern "*[translate_macro MSG_QMASTER_STARTUP_PHASES_LS "*" "*"]*"
+   set starting_pattern "*[translate_macro MSG_STARTUP_STARTINGPROGRAMMX_S "*"]*"
+
+   set shadow_after [cs3623_shadowd_log $shadow_host -1]
+   if {[shutdown_qmaster] != 0} {
+      ts_log_severe "cannot shut down qmaster"
+      return
+   }
+   # the shutdown leaves the lock file, which keeps every shadowd from asking until the new qmaster removes it -
+   # after phase 0; without it the shadowd asks during the whole startup
+   cs3623_on_master "rm -f [get_qmaster_spool_dir]/lock"
+   if {![cs3623_start_fast_shadowd $shadow_host]} {
+      return
+   }
+   set start [clock seconds]
+   set after [cs3623_start_qmaster_with_env envlist]
+   if {$after < 0} {
+      return
+   }
+   set log [cs3623_wait_for_log $after $phases_pattern [expr {$min_duration + 300}]]
+   set duration [expr {[clock seconds] - $start}]
+   if {[lsearch -glob [split $log "\n"] $phases_pattern] < 0} {
+      ts_log_severe "qmaster did not finish its startup ($what):\n$log"
+      return
+   }
+   ts_log_fine "the startup ($what) took about $duration s"
+   if {$duration < $min_duration} {
+      ts_log_severe "the startup ($what) took only $duration s, not long enough to test the shadowd"
+   }
+   set act [cs3623_act_qmaster]
+   if {[resolve_host $act] ne [resolve_host $ts_config(master_host)]} {
+      ts_log_severe "the shadowd took over a qmaster ($what), act_qmaster names $act (CS-3623)"
+   }
+   if {[is_daemon_running $shadow_host "sge_qmaster"] > 0} {
+      ts_log_severe "a qmaster runs on the shadow host $shadow_host, the shadowd took over ($what) (CS-3623)"
+   }
+   set shadow_log [cs3623_shadowd_log $shadow_host $shadow_after]
+   if {[lsearch -glob [split $shadow_log "\n"] $stalled_pattern] >= 0} {
+      ts_log_severe "the shadowd found the startup stalled ($what) (CS-3623):\n$shadow_log"
+   }
+   # a qmaster the shadowd starts may terminate at once; only the shadowd log shows it
+   if {[lsearch -glob [split $shadow_log "\n"] $starting_pattern] >= 0} {
+      ts_log_severe "the shadowd started a qmaster ($what) (CS-3623):\n$shadow_log"
+   }
+}
+
+## @brief A qmaster whose startup progress grows is not taken over, however long it loads
+#
+# qmaster works in its last load phase for 150 s, one unit per second: far longer than the 60 s stall time of the
+# shadowd, while its counter grows.
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3623_shadowd_growing_not_taken_over {} {
+   set envlist(SGE_TEST_STARTUP_GROW) 150
+   cs3623_shadowd_no_takeover "a growing counter" envlist 145
+}
+
+## @brief A qmaster that hangs before it has written act_qmaster is not taken over
+#
+# qmaster waits 150 s after it created its commlib handle, in phase 0: it answers status requests, but it has not
+# opened its spool and act_qmaster does not name it yet. A new master taken over then would be overwritten.
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3623_shadowd_phase0_not_taken_over {} {
+   set envlist(SGE_TEST_SOCKET_BIND) 1
+   set envlist(SGE_TEST_SOCKET_BIND_TIME) 150
+   cs3623_shadowd_no_takeover "a standing counter in phase 0" envlist 145
+}
+
+## @brief A qmaster that hangs in its phase VERIFY is not taken over
+#
+# qmaster is held for 150 s in VERIFY, where it reads act_qmaster and decides to write: no phase to take over.
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3623_shadowd_verify_not_taken_over {} {
+   set envlist(SGE_TEST_STARTUP_COMMIT_DELAY) 150
+   cs3623_shadowd_no_takeover "a standing counter in VERIFY" envlist 145
+}
+
+## @brief The lines of /tmp/sge_messages on a host, where a qmaster logs before it knows its spool directory
+#
+# @param host the host
+# @param after the line count before, or -1 to get the line count
+# @return the new lines, or the line count for after -1
+proc cs3623_tmp_messages {host after} {
+   global CHECK_USER
+
+   set file "/tmp/sge_messages"
+   if {$after < 0} {
+      set count [start_remote_prog $host $CHECK_USER "sh" "-c 'test -f $file && wc -l < $file || echo 0'"]
+      return [string trim $count]
+   }
+   return [start_remote_prog $host $CHECK_USER "sh" "-c 'test -f $file && tail -n +[expr {$after + 1}] $file'"]
+}
+
+## @brief A qmaster started to take over at a counter the stalled qmaster does not report does not take over
+#
+# The master qmaster is held in its last load phase. A qmaster is started on the shadow host by hand, as
+# sge_shadowd would start it, but with a counter the held one does not report. It must exit in prepare_enroll()
+# without touching act_qmaster.
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3623_takeover_counter_mismatch {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER CHECK_ADMIN_USER_SYSTEM cs3623_taken_over_by
+
+   set shadow_host [cs3623_shadow_host]
+   if {$shadow_host eq ""} {
+      ts_log_info "skipped: the cluster has no shadowd host other than the master host"
+      return
+   }
+   set refused_pattern "*[translate_macro MSG_GDI_TAKEOVER_STALLED_REFUSED_SU "*" "*"]*"
+   set phases_pattern "*[translate_macro MSG_QMASTER_STARTUP_PHASES_LS "*" "*"]*"
+
+   cs3623_stop_shadowds
+   set envlist(SGE_TEST_STARTUP_STALL) 90
+   set after [cs3623_start_qmaster_with_env envlist]
+   if {$after < 0} {
+      return
+   }
+   # the held qmaster reports its standing counter; a counter of 1 is not it
+   after [expr {[ts_scale_timeout 10] * 1000}]
+   set user $CHECK_USER
+   if {$CHECK_ADMIN_USER_SYSTEM == 0} {
+      set user "root"
+   }
+   set tmp_after [cs3623_tmp_messages $shadow_host -1]
+   set cs3623_taken_over_by $shadow_host
+   set new_env(SGE_SHADOWD_STALLED_COUNTER) 1
+   set arch [resolve_arch $shadow_host]
+   start_remote_prog $shadow_host $user "$ts_config(product_root)/bin/$arch/sge_qmaster" ";sleep 15" \
+                     prg_exit_state 60 0 "" new_env
+   if {[is_daemon_running $shadow_host "sge_qmaster"] > 0} {
+      ts_log_severe "the qmaster started on $shadow_host with a wrong counter keeps running (CS-3623)"
+   }
+   set act [cs3623_act_qmaster]
+   if {[resolve_host $act] ne [resolve_host $ts_config(master_host)]} {
+      ts_log_severe "the qmaster started with a wrong counter wrote act_qmaster, it names $act (CS-3623)"
+   }
+   set tmp_log [cs3623_tmp_messages $shadow_host $tmp_after]
+   if {[lsearch -glob [split $tmp_log "\n"] $refused_pattern] < 0} {
+      ts_log_severe "the qmaster started with a wrong counter did not log that it refused the takeover\
+                     (CS-3623):\n$tmp_log"
+   }
+   set log [cs3623_wait_for_log $after $phases_pattern 300]
+   if {[lsearch -glob [split $log "\n"] $phases_pattern] < 0} {
+      ts_log_severe "the held qmaster did not finish its startup:\n$log"
+   }
+}
+
+## @brief A takeover gives up when the stalled qmaster went on into VERIFY before the new one could check
+#
+# The master qmaster is held 130 s in its last load phase, then 150 s in VERIFY. The shadowd takes over after
+# about 90 s; the qmaster it starts waits 80 s between writing act_qmaster and asking the held one again, which by
+# then is in VERIFY. It must write the old host back into act_qmaster and exit, and the held qmaster must start.
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3623_takeover_backs_off {} {
+   get_current_cluster_config_array ts_config
+   global cs3623_taken_over_by
+
+   set shadow_host [cs3623_shadow_host]
+   if {$shadow_host eq ""} {
+      ts_log_info "skipped: the cluster has no shadowd host other than the master host"
+      return
+   }
+   if {$ts_config(spooling_method) == "berkeleydb"} {
+      ts_log_info "skipped: with berkeleydb spooling no startup phase is taken over"
+      return
+   }
+   set lost_pattern "*[translate_macro MSG_QMASTER_TAKEOVER_LOST_S "*"]*"
+   set committed_pattern "*[translate_macro MSG_QMASTER_STARTUP_COMMITTED_U "*"]*"
+   set phases_pattern "*[translate_macro MSG_QMASTER_STARTUP_PHASES_LS "*" "*"]*"
+
+   if {[shutdown_qmaster] != 0} {
+      ts_log_severe "cannot shut down qmaster"
+      return
+   }
+   set cs3623_taken_over_by $shadow_host
+   set extra_env(SGE_TEST_TAKEOVER_VERIFY_DELAY) 80
+   if {![cs3623_start_fast_shadowd $shadow_host extra_env]} {
+      return
+   }
+   set envlist(SGE_TEST_STARTUP_STALL) 130
+   set envlist(SGE_TEST_STARTUP_COMMIT_DELAY) 150
+   set after [cs3623_start_qmaster_with_env envlist]
+   if {$after < 0} {
+      return
+   }
+   # the new qmaster writes its host into act_qmaster first; the held one may only start if it was written back
+   set deadline [expr {[clock seconds] + [ts_scale_timeout 200]}]
+   set act [cs3623_act_qmaster]
+   while {[resolve_host $act] ne [resolve_host $shadow_host] && [clock seconds] < $deadline} {
+      after 1000
+      set act [cs3623_act_qmaster]
+   }
+   if {[resolve_host $act] ne [resolve_host $shadow_host]} {
+      ts_log_severe "the shadowd on $shadow_host did not take over the stalled qmaster, the test proves nothing\
+                     (CS-3623)"
+      return
+   }
+   set log [cs3623_wait_for_log $after $phases_pattern 420]
+   set shadow_short "|[lindex [split $shadow_host "."] 0]|"
+   set master_short "|[lindex [split $ts_config(master_host) "."] 0]|"
+   set new_lines {}
+   set held_lines {}
+   foreach line [split $log "\n"] {
+      if {[string first $shadow_short $line] >= 0} {
+         lappend new_lines $line
+      } elseif {[string first $master_short $line] >= 0} {
+         lappend held_lines $line
+      }
+   }
+   # two qmasters on two hosts append to one messages file on NFS, lines of one get lost; so the message that
+   # the new qmaster gave up is only reported, the proof is act_qmaster and the start of the held qmaster
+   if {[lsearch -glob $new_lines $lost_pattern] >= 0} {
+      ts_log_fine "the qmaster started on $shadow_host logged that it gave up the takeover"
+   }
+   if {[lsearch -glob $held_lines $committed_pattern] < 0} {
+      ts_log_severe "the held qmaster did not start after the takeover was given up (CS-3623):\n$log"
+   }
+   set act [cs3623_act_qmaster]
+   if {[resolve_host $act] ne [resolve_host $ts_config(master_host)]} {
+      ts_log_severe "act_qmaster names $act instead of $ts_config(master_host) after the takeover was given up\
+                     (CS-3623)"
+   }
+   if {[is_daemon_running $shadow_host "sge_qmaster"] > 0} {
+      ts_log_severe "a qmaster runs on $shadow_host after the takeover was given up (CS-3623)"
+   }
+}
+
+## @brief A qmaster taken over in an early phase goes on through all later phases without writing or removing
+#
+# The F1 case of the review: the master qmaster is held 220 s right after it entered phase 2 (reading the
+# configuration), long before the job reader and the repairs. The shadowd takes over, and the new qmaster starts
+# on the shadow host. Then a broken job is put into the spool and the host group of the test queue is removed from
+# it. When the held qmaster goes on, its job reader finds the broken job and its load repairs the host group - but
+# both wait for the commit, and at VERIFY it finds the new master in act_qmaster and exits: the script of the
+# broken job must still exist and the host group must still be missing. Classic spooling only: with berkeleydb no
+# phase is takeable.
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3623_takeover_early_phase {} {
+   get_current_cluster_config_array ts_config
+   global cs3623_taken_over_by
+
+   set shadow_host [cs3623_shadow_host]
+   if {$shadow_host eq ""} {
+      ts_log_info "skipped: the cluster has no shadowd host other than the master host"
+      return
+   }
+   if {$ts_config(spooling_method) != "classic"} {
+      ts_log_info "skipped: the check puts a broken job into a classic spool"
+      return
+   }
+   if {[shutdown_qmaster] != 0} {
+      ts_log_severe "cannot shut down qmaster"
+      return
+   }
+   if {![cs3623_start_fast_shadowd $shadow_host]} {
+      return
+   }
+   set envlist(SGE_TEST_STARTUP_STALL) "220:2"
+   set after [cs3623_start_qmaster_with_env envlist]
+   if {$after < 0} {
+      return
+   }
+
+   # the shadowd takes over after about 90 s of a standing counter in the takeable phase 2
+   set deadline [expr {[clock seconds] + [ts_scale_timeout 180]}]
+   set act [cs3623_act_qmaster]
+   while {[resolve_host $act] ne [resolve_host $shadow_host] && [clock seconds] < $deadline} {
+      after 2000
+      set act [cs3623_act_qmaster]
+   }
+   if {[resolve_host $act] ne [resolve_host $shadow_host]} {
+      ts_log_severe "the shadowd on $shadow_host did not take over the qmaster held in phase 2 (CS-3623)"
+      return
+   }
+   set cs3623_taken_over_by $shadow_host
+
+   # the new qmaster finishes its startup; then the spool changes behind the back of the held one
+   set deadline [expr {[clock seconds] + [ts_scale_timeout 200]}]
+   cs3623_qping status info $shadow_host
+   while {$status ne "0" && [clock seconds] < $deadline} {
+      after 2000
+      cs3623_qping status info $shadow_host
+   }
+   if {$status ne "0"} {
+      ts_log_severe "the new qmaster on $shadow_host did not finish its startup, status \"$status\" $info"
+      return
+   }
+   if {![cs3623_broken_job_create] || ![cs3623_remove_group_from_spool]} {
+      return
+   }
+
+   # the held qmaster goes on after 220 s, loads, finds the new master at VERIFY and exits
+   set deadline [expr {[clock seconds] + [ts_scale_timeout 360]}]
+   while {[is_daemon_running $ts_config(master_host) "sge_qmaster"] > 0 && [clock seconds] < $deadline} {
+      after 2000
+   }
+   if {[is_daemon_running $ts_config(master_host) "sge_qmaster"] > 0} {
+      ts_log_severe "the qmaster held in phase 2 still runs after the takeover (CS-3623)"
+   }
+   if {![cs3623_broken_job_script_exists]} {
+      ts_log_severe "the qmaster taken over in phase 2 removed the script of the broken job\
+                     [cs3623_broken_job_id] (CS-3623)"
+   }
+   if {[cs3623_group_file_exists]} {
+      ts_log_severe "the qmaster taken over in phase 2 wrote the host group repair (CS-3623)"
+   }
+   set act [cs3623_act_qmaster]
+   if {[resolve_host $act] ne [resolve_host $shadow_host]} {
+      ts_log_severe "act_qmaster names $act instead of the new master $shadow_host (CS-3623)"
+   }
+   cs3623_broken_job_remove
+
+   # the master back on the master host for the following functions; no shadowd may take over meanwhile
+   cs3623_stop_shadowds
+   if {[is_daemon_running $shadow_host "sge_qmaster"] > 0} {
+      shutdown_qmaster $shadow_host
+   }
+   cs3623_on_master "rm -f [get_qmaster_spool_dir]/lock"
+   cs3623_write_act_qmaster $ts_config(master_host)
+   startup_qmaster
+   wait_for_load_from_all_queues 60
+   set cs3623_taken_over_by ""
+}
+
+## @brief A qmaster whose startup progress stands still is taken over, and exits without writing
+#
+# qmaster is held in its last load phase for 200 s, so its counter stands still. The shadowd with the short
+# intervals and a stall time of 60 s must take over, after about 90 s. The qmaster it starts finds the held one at
+# the counter the shadowd handed over and takes over: it runs on the shadow host and act_qmaster names it. The held
+# qmaster finds that when it goes on and exits without writing.
+#
+# @return nothing; failures are reported through ts_log_severe
+proc cs3623_shadowd_stalled_taken_over {} {
+   get_current_cluster_config_array ts_config
+   global cs3623_taken_over_by
+
+   set shadow_host [cs3623_shadow_host]
+   if {$shadow_host eq ""} {
+      # ts_log_config would mark the whole level unsupported, also the functions that ran
+      ts_log_info "skipped: the cluster has no shadowd host other than the master host"
+      return
+   }
+   if {$ts_config(spooling_method) == "berkeleydb"} {
+      # the new qmaster would recover the environment the stalled one still uses: no phase is takeable
+      set envlist(SGE_TEST_STARTUP_STALL) 150
+      cs3623_shadowd_no_takeover "a standing counter with berkeleydb spooling" envlist 145
+      return
+   }
+   set stalled_pattern "*[translate_macro MSG_SHADOWD_STARTUPSTALLED_SLI "*" "*" "*"]*"
+   set taken_over_pattern "*[translate_macro MSG_QMASTER_STARTUP_TAKENOVER_SS "*" "*"]*"
+   set committed_pattern "*[translate_macro MSG_QMASTER_STARTUP_COMMITTED_U "*"]*"
+
+   set shadow_after [cs3623_shadowd_log $shadow_host -1]
+   if {[shutdown_qmaster] != 0} {
+      ts_log_severe "cannot shut down qmaster"
+      return
+   }
+   if {![cs3623_start_fast_shadowd $shadow_host]} {
+      return
+   }
+   set envlist(SGE_TEST_STARTUP_STALL) 200
+   set after [cs3623_start_qmaster_with_env envlist]
+   if {$after < 0} {
+      return
+   }
+
+   # the shadowd asks after 15 s of a standing heartbeat and takes over once the counter stood still for 60 s
+   set deadline [expr {[clock seconds] + [ts_scale_timeout 180]}]
+   set act [cs3623_act_qmaster]
+   while {[resolve_host $act] eq [resolve_host $ts_config(master_host)] && [clock seconds] < $deadline} {
+      after 2000
+      set act [cs3623_act_qmaster]
+   }
+   if {[resolve_host $act] eq [resolve_host $ts_config(master_host)]} {
+      ts_log_severe "the shadowd on $shadow_host did not take over a qmaster whose startup progress stood still\
+                     (CS-3623):\n[cs3623_shadowd_log $shadow_host $shadow_after]"
+      return
+   }
+   set cs3623_taken_over_by $act
+   set shadow_log [cs3623_shadowd_log $shadow_host $shadow_after]
+   if {[lsearch -glob [split $shadow_log "\n"] $stalled_pattern] < 0} {
+      ts_log_severe "the shadowd took over without logging the stalled startup progress (CS-3623):\n$shadow_log"
+   }
+
+   # the held qmaster continues after its delay, finds the new master and exits without writing
+   set log [cs3623_wait_for_log $after $taken_over_pattern 300]
+   set held_lines {}
+   foreach line [split $log "\n"] {
+      if {[string first "|[lindex [split $ts_config(master_host) "."] 0]|" $line] >= 0} {
+         lappend held_lines $line
+      }
+   }
+   if {[lsearch -glob $held_lines $taken_over_pattern] < 0} {
+      ts_log_severe "the qmaster held on $ts_config(master_host) did not exit after the takeover (CS-3623):\n$log"
+   } elseif {[lsearch -glob $held_lines $committed_pattern] >= 0} {
+      ts_log_severe "the qmaster held on $ts_config(master_host) committed its startup after the takeover\
+                     (CS-3623):\n$log"
+   }
+
+   # the new master went on with its own startup and stays the master
+   if {[is_daemon_running $shadow_host "sge_qmaster"] == 0} {
+      ts_log_severe "the qmaster started on $shadow_host did not take over from the stalled qmaster (CS-3623)"
+   }
+   set act [cs3623_act_qmaster]
+   if {[resolve_host $act] ne [resolve_host $shadow_host]} {
+      ts_log_severe "act_qmaster names $act instead of the new master $shadow_host (CS-3623)"
+   }
 }
