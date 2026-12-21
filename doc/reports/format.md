@@ -9,12 +9,18 @@ The reporting chain has three separate steps:
    one result, taking the verdict of the last attempt per unit.
 3. **Render**: the merged result plus an optional test-case catalog become
    Markdown reports and a zip (section 4).
+4. **Combine** (optional): the merged results of several runs of one product
+   source state, the catalog and manual evidence files become one combined
+   result for the acceptance criteria, which render reads like a merged one
+   (section 5).
 
-This document fixes the three data formats that connect the steps: the
+This document fixes the data formats that connect the steps: the
 **record stream** (written by the Tcl framework and by C/C++ module tests),
-the **merged result** (written by merge, read by render) and the **catalog**
-(written by a project-specific parser, read by render). Examples are in
-`examples/`.
+the **merged result** (written by merge, read by render and combine), the
+**catalog** (written by a project-specific parser, read by render and
+combine), the **combined result** (written by combine, read by render) and
+the **manual evidence files** (written by hand, read by combine). Examples
+are in `examples/`.
 
 All files are UTF-8 JSON. Every top-level object carries
 `"format": "ts-report/<kind>/<major>"`; a reader rejects a kind or major version it
@@ -22,7 +28,7 @@ does not know. The record stream and the catalog are at version 1, the merged
 result at version 2, which added the verdict `not_implemented`; render reads
 merged results of version 1 and 2. The record stream stayed at 1: a merge that
 does not know `not_implemented` takes such a unit as `passed`, which is what
-the testsuite itself says about it. Times are ISO 8601 with milliseconds and an offset
+the testsuite itself says about it. The combined result is at version 1. Times are ISO 8601 with milliseconds and an offset
 (`2026-10-22T14:03:11.204+02:00`); durations are seconds as numbers.
 
 ## 1. Record stream
@@ -148,6 +154,7 @@ check's `cleanup` and `check_if_test_cleaned_up`. Those lines therefore carry
       "collected": "2026-12-21T19:00:02.113+01:00"},
      {"name": "ts", "roles": ["admin"], "error": "no answer (exit status -1)",
       "collected": "2026-12-21T19:00:03.020+01:00"}],
+   "declared": ["exclusive cluster"],
    "results_dir": "/home/ebablick/Clion/91x-features/ts-reports/results",
    "config": {"master_host": "host-0012", "commd_port": "8070", "...": "..."}}}
 ```
@@ -158,8 +165,9 @@ check's `cleanup` and `check_if_test_cleaned_up`. Those lines therefore carry
 - `producer` is `testsuite` or `module_test` (section 1.5).
 - `dirty` says whether the working tree had uncommitted changes.
 
-The fields `build`, `setup`, `hosts` and `config` (CS-3390) are optional; a
-reader must not rely on them, and streams written before them lack them.
+The fields `build`, `setup`, `hosts` and `config` (CS-3390) and `declared`
+(CS-3663) are optional; a reader must not rely on them, and streams written
+before them lack them.
 
 - `build` is the build information of the qmaster host's architecture, the
   file `$SGE_ROOT/util/build-info/<arch>.json` that the build writes and
@@ -206,6 +214,10 @@ reader must not rely on them, and streams written before them lack them.
   user and password in a URL).
   **Internal only**: a renderer shows it in the internal tree at most, never
   in a report for the customer.
+- `declared` lists the preconditions of the run that the provenance cannot
+  derive and whoever starts the run declares. The only one today is
+  `exclusive cluster` (nothing else ran on the cluster, as a measurement
+  needs), written when `TS_REPORT_EXCLUSIVE=1` is set. Absent otherwise.
 
 #### `setup`
 
@@ -491,6 +503,7 @@ testsuite's handler does not know it, a module test writes it. A file without
 | `TS_REPORT_RUN_ID` | unset | run id, also the directory name; turns recording on |
 | `TS_REPORT_ATTEMPT` | `0` | attempt order, higher wins |
 | `TS_REPORT_ATTEMPT_LABEL` | `interactive` | free-text label of the attempt |
+| `TS_REPORT_EXCLUSIVE` | unset | `1` declares the precondition `exclusive cluster` (`provenance.declared`) |
 
 ### 1.5 Module tests
 
@@ -700,12 +713,16 @@ ID list, or a criterion that maps an unknown ID.
 
 ## 4. Render
 
-Written by `src/scripts/ts_report_render.py`, from a merged result and an
-optional catalog:
+Written by `src/scripts/ts_report_render.py`, from a merged result, or a
+combined result (section 5), and an optional catalog:
 
 ```
-ts_report_render.py merged.json [--catalog catalog.json] --audience internal|external -o <dir> [--zip]
+ts_report_render.py merged.json|combined.json [--catalog catalog.json] --audience internal|external -o <dir> [--zip]
 ```
+
+Render tells the two inputs apart by their `format`. A merged result written
+before CS-3390 (without `build`, `setup`, `hosts`, `config`) renders as
+before; whatever its provenance lacks is left out of the pages.
 
 The output directory must not exist or must be empty, so that pages of an
 earlier render (an internal one in particular) cannot end up in a new report.
@@ -717,15 +734,38 @@ Pages:
 
 | page | content |
 |---|---|
-| `index.md` | run verdict, milestones with their criteria, the units grouped by verdict (failed, cleanup_failed, interrupted, not_run, then for the internal audience the units that passed only on retry, then not_implemented with what is missing, then skipped, unsupported, passed; a group of more than 10 units split by the first directory of the check path; failing groups with the first error, internally also the attempts), outside cases, provenance |
+| `index.md` | run verdict, milestones with their criteria, the units grouped by verdict (failed, cleanup_failed, interrupted, not_run, then for the internal audience the units that passed only on retry, then not_implemented with what is missing, then skipped, unsupported, passed; a group of more than 10 units split by the first directory of the check path; failing groups with the first error, internally also the attempts), outside cases, provenance: what all testsuite invocations share, then one row per *invocation group* (the invocations of one run with the same cluster state and sources) with its cluster, build, spooling and sources |
 | `guide.md` | how to read the report: unit, function, case and criterion verdicts, `covers` and `prepares`, the trace notation; every page links to it |
-| `units/<check>-L<level>.md` | one unit: verdict, errors, functions with their test cases, the checks of a module test, trace |
-| `cases/<id>.md` | one catalog case: verdict, the criteria that map it and their preconditions, the specification text, the functions that execute it with their trace |
-| `milestones/<id>.md` | the criteria of a milestone in a table, in the order of their IDs with numbers compared as numbers, with their preconditions where the catalog has them, a split criterion ahead of its parts with the verdict combined from theirs (failed if a part failed, passed if all passed, else open), then the cases grouped by criterion, then the unmapped cases of the milestone, then apart from them the additional test scenarios of the milestone (source `additional`) that no criterion maps, which enter no verdict; an additional scenario mapped by a criterion of a milestone of our own, such as the preparation M0, is listed with that criterion like any case |
+| `units/<check>-L<level>.md` | one unit: verdict, *ran on* (the cluster state of the deciding attempt and all its hosts with their roles, linked; a module test names its host), the setup of a check that recorded its own, errors, functions with their test cases, the checks of a module test, trace |
+| `cases/<id>.md` | one catalog case: verdict, the criteria that map it and their preconditions, the specification text, the functions that execute it with their cluster and their trace |
+| `milestones/<id>.md` | the criteria of a milestone in a table, in the order of their IDs with numbers compared as numbers, with their preconditions where the catalog has them, a split criterion ahead of its parts with the verdict combined from theirs (failed if a part failed, passed if all passed, else open), then the cases grouped by criterion, each criterion with its *evidence* (the runs and clusters of the units its verdict rests on), then the unmapped cases of the milestone, then apart from them the additional test scenarios of the milestone (source `additional`) that no criterion maps, which enter no verdict; an additional scenario mapped by a criterion of a milestone of our own, such as the preparation M0, is listed with that criterion like any case |
 
-Without a catalog only `index.md` (with a table of the recorded test IDs) and
-the unit pages are written. `<check>` is the check path below its
-`checktree` directory, with `/` replaced by `.`.
+| `environment/clusters/<cluster>[-<hash>].md` | one cluster state: qmaster and port, product, product root and variant, build (type, LTO in effect, statistics, compiler, build host and time, build sources), spooling, shadow, admin-only and submit-only hosts, declared preconditions, in a combined result the precondition profile, the runs, invocations and units of the state; its hosts with roles, cores, memory, architecture and OS; the spool directories with their file systems; all build options |
+| `environment/hosts/<host>[-<hash>].md` | one host state: cores, memory, architecture, product architecture, OS, or the error, with the collection times, and the clusters it served with its roles there |
+| `environment/config/<cluster>[-<hash>].md` | **internal only**: the testsuite configuration (`provenance.config`) of the cluster state |
+
+Without a catalog only `index.md` (with a table of the recorded test IDs),
+the unit pages and the environment pages are written. `<check>` is the check
+path below its `checktree` directory, with `/` replaced by `.`.
+
+**Environment.** The environment pages are copied from the provenance of the
+invocations (section 1.3), never linked to anything outside the report, so a
+report keeps describing the environment its tests ran in. A cluster state is
+the cluster configuration, product, product root, build, setup, declared
+preconditions and the facts of its hosts; the setup of an attempt that
+carries its own (a `setup` record) makes a state of its own. A host state is
+its facts (cores, memory, architectures, OS, or the error), not its roles and
+not the collection time. A name with one state is the page name; a name with
+several states gets one page per state, named with the first 8 hex digits of
+the SHA-256 of the state. Real host names appear in both audiences. A cluster
+written before CS-3390 has a page with the hosts of its configuration only.
+
+**Hardware minimums.** The catalog does not carry minimum hardware of a test
+case yet (the specification names it in its text, e.g. "at least three
+execution hosts"). `Report.hardware_lines()` is the hook: once a catalog case
+carries minimums (e.g. a field `hardware`), it compares them with the host
+facts of the unit's cluster state and the unit page shows whether they were
+met. Until then it shows nothing.
 
 **Audience.** `--audience` has no default.
 
@@ -738,6 +778,7 @@ the unit pages are written. `<check>` is the check path below its
 | command path | base name | full path |
 | output excerpts | for failed or timed-out commands | for every command |
 | check path, invocations, warnings | not shown | shown |
+| testsuite configuration (`environment/config/`) | not written | written, linked from the cluster page |
 
 The external report states that each verdict is the result of the final
 execution of the test in the run; it does not claim a first-attempt pass.
@@ -784,7 +825,221 @@ failed only through another function keeps its cases passed.
 and a `site` or `later` case named by a check, are reported as warnings
 (on stderr and in the internal report).
 
-## 5. Examples
+## 5. Combined result
+
+Written by combine (`src/scripts/ts_report_combine.py`, CS-3663) from the
+merged results of several runs, the catalog and an optional folder of manual
+evidence files:
+
+```
+ts_report_combine.py merged.json... --catalog catalog.json [--manual <dir>]
+                     [--source clusterscheduler=<commit> [--source gcs-extensions=<commit>]]
+                     [--full <run_id>]... [--name <name>] [-o combined.json]
+```
+
+Exit status: 0 no criterion failed (each criterion passed or is open, open
+ones included), 1 a criterion failed (a selected unit result or a manual
+evidence file says failed), 2 invalid input (a file that is not a merged
+result or catalog, a missing manual folder, a malformed `--source`, a
+`--full` naming a run not given). A
+rejected run does not change the exit status; it is listed in the result
+and on stderr.
+
+### 5.1 Rules
+
+- **Product source state.** A run's product sources are the commits of
+  `clusterscheduler` and `gcs-extensions` its binaries were built from
+  (`provenance.build.sources`) when the invocation has build information:
+  then only those, so a repository the build did not use (no
+  `gcs-extensions` in an OCS build) stays missing and a build without
+  `sources` has none, so its run is rejected ("no product sources
+  recorded"), never compared by its checkouts. Only an invocation without any
+  `build` takes the checkouts at test time (`provenance.sources`). Commits are compared by
+  prefix (at least 7 characters), since the provenance records abbreviated
+  ones. The state also includes the product variant (`build.product_variant`,
+  GCS or OCS). All testsuite invocations of a run must share one state. The
+  **reference** state is the one given with `--source`, else that of the
+  first run given whose state is clean and complete, with its variant. A
+  `--source` without `gcs-extensions` while the runs are GCS builds rejects
+  them; combine then prints a hint.
+- **Rejected runs.** A run is rejected, listed with the reason and never
+  counted, when its invocations ran different states, when it recorded no
+  `clusterscheduler` commit, when a product repository had uncommitted
+  changes or its clean state is unknown, when its product variant is not the
+  reference one, when its commits are not the reference ones, or when its
+  run id was given before. The test repositories
+  (`testsuite`, checktrees) may differ between combined runs and are shown.
+- **Profile.** Every invocation of a combined run gets the precondition
+  terms its build and setup provide, from the table below
+  (`PROFILE_RULES` in the code). A module test invocation takes the build
+  of the testsuite invocation that ran it (the last one before it whose
+  `product_root` contains the binary), but not its setup or declarations: a
+  module test runs without a cluster. So a Debug build without statistics
+  gives it `Debug build, regular test run` whatever that invocation's
+  spooling, and it never provides a spooling or an exclusive-cluster term.
+  A unit's profile is that of its
+  deciding attempt, with the attempt's own `setup` record winning over the
+  invocation's setup; a unit that never started takes the run's profile when
+  all its invocations share one.
+
+  | precondition (spec term) | provided by |
+  |---|---|
+  | `Debug build, regular test run` | `build.build_type` Debug, `build.options.ENABLE_TOM_STATS` false, spooling `classic` |
+  | `statistics build` | `build.options.ENABLE_TOM_STATS` true (see below) |
+  | `Berkeley DB or PostgreSQL spooling` | spooling method `berkeleydb` or `postgres` |
+  | `exclusive cluster, Release build with LTO` | `build.build_type` Release, `build.lto.effective` true, and `exclusive cluster` in `provenance.declared` |
+  | `every build host` | no run yet: needs build evidence from every build host of the line |
+  | `manual, verified by the customer` | a manual evidence file, never a run |
+
+  A fact the provenance lacks (no `build`, streams before CS-3390) provides
+  nothing; nothing is guessed. The specification's `statistics build` also
+  names a comparison with a build with the default options; the profile
+  covers the statistics build only, the comparison has to happen inside the
+  check that runs on it, or come from another criterion decided on a default
+  build.
+- **Selection.** A criterion (or criterion part) counts only units whose
+  profile contains its `preconditions` term; a criterion without one is
+  open, since no run can be matched to it. Per test case, of the matching units that name it, the latest
+  result per check and level counts: the unit whose deciding attempt ended
+  last (the time of its last event, else the start of its invocation), so an
+  older pass cannot hide a newer failure. Earlier attempts of a unit inside
+  one run are superseded by merge's rule already.
+- **Verdict.** The case and criterion verdicts follow section 4 on the
+  selected units. A criterion whose cases have no matching unit is `open`,
+  never `passed`, and the reason names the missing precondition. A criterion
+  mapped to the run is decided only by **complete runs of the line**, the
+  runs given with `--full` (e.g. the fleet run), whose profile matches. They
+  give the completeness: the units (check and level) such a run executed.
+  The result of each of those units is its latest result among all runs of
+  the profile, so a later partial run that failed a unit is not hidden behind
+  the complete run; units only partial runs executed do not enter. Without a
+  matching complete run the criterion is `open`.
+  A criterion verified by hand (`mapping` `manual` or the manual term) takes
+  the `result` of its accepted manual evidence file with the latest `date`,
+  and of files with the same date a `failed` one; without one it is `open`.
+
+### 5.2 Format
+
+```json
+{"format": "ts-report/combined/1", "run_id": "<name, default: the accepted run ids joined by +>",
+ "combined_at": "...",
+ "reference": {"sources": [{"repo": "clusterscheduler", "commit": "<full sha>"},
+                           {"repo": "gcs-extensions", "commit": "<full sha>"}],
+               "product_variant": "GCS", "from": "run 92x-20261222-010000"},
+ "catalog": {"title": "...", "version": "0.44", "...": "..."},
+ "profile_terms": [{"term": "statistics build", "rule": "a build with the list statistics ..."}],
+ "runs": [{"run_id": "92x-20261222-010000", "input": "/.../merged.json",
+           "accepted": true, "reason": "", "full": true, "product_variant": "GCS",
+           "product_sources": [{"repo": "clusterscheduler", "commit": "...", "dirty": false}],
+           "test_sources": [{"repo": "testsuite", "commit": "...", "dirty": false}],
+           "profiles": [{"terms": ["Debug build, regular test run"], "invocations": 491},
+                        {"terms": null, "invocations": 2}],
+           "units": 1122, "counts": {"passed": 1079, "...": 0}},
+          {"run_id": "wp6-prov-2", "accepted": false,
+           "reason": "clusterscheduler had uncommitted changes", "...": "..."}],
+ "manual": [{"file": "M3-AC-10.md", "criterion": "M3-AC-10", "result": "passed",
+             "verified_by": "...", "date": "2027-03-01", "test_cases": [],
+             "sources": {"clusterscheduler": "...", "gcs-extensions": "..."},
+             "summary": "...", "accepted": true, "reason": ""}],
+ "templates": ["M3-AC-10"],
+ "invocations": [{"invocation_id": "...", "run_id": "...", "profile": ["..."], "...": "as merged"}],
+ "warnings": ["92x-20261222-010000: ...", "run wp6-prov-2 rejected: ..."],
+ "units": [{"check": "...", "level": 0, "run_id": "...", "profile": ["..."], "...": "as merged"}],
+ "criteria": {
+   "M0-AC-09-2": {"precondition": "statistics build", "verdict": "passed",
+                  "cases": {"MSR-02": {"verdict": "passed",
+                                       "units": [["92x-stats-1", "/.../checktree/...", 0]]}}},
+   "M3-AC-08": {"precondition": "Debug build, regular test run", "verdict": "passed",
+                "units": [["...", "...", 0]]},
+   "M0-AC-09-4": {"precondition": "every build host", "verdict": "open",
+                  "reason": "no run can provide \"every build host\" yet: MSR-07",
+                  "cases": {"MSR-07": {"verdict": "not_covered", "units": []}}},
+   "M3-AC-10": {"precondition": "manual, verified by the customer", "verdict": "passed",
+                "manual": ["M3-AC-10.md"], "evidence": "M3-AC-10.md"}}}
+```
+
+- `runs` lists every input, combined or rejected, in the order given;
+  `invocations` and `units` are those of the combined runs only, each tagged
+  with its `run_id` and `profile` (null when unknown), otherwise as in the
+  merged result. The same unit appears once per run that executed it.
+- `criteria` has one entry per catalog criterion (split parts included, the
+  split criterion itself has none): `precondition`, `verdict` (`passed`,
+  `failed`, `open`), `reason` for an open one, `cases` (per mapped test ID
+  its verdict, a key of the case verdicts of section 4, and the selected
+  units as `[run_id, check, level]`), `units` for a criterion mapped to the
+  run, and for a manual one the evidence files (`manual`) and the one that
+  counts (`evidence`).
+- `templates` lists the criteria verified by hand, for which render writes a
+  template.
+- A `manual` entry always has `file`, `accepted` and `reason`; only an
+  accepted one has the checked fields (`criterion`, `result`,
+  `verified_by`, `date`, `test_cases`, `sources`, `summary`); a rejected one
+  keeps `criterion` only when it was a single text.
+
+Rendered, a combined result gives the pages of section 4, with these
+differences: the start page is a *combined test report* that names the
+reference state and lists every run with its status (combined, combined and
+full, or rejected with the reason), its product and test sources (those of
+all its invocations), its profiles and units, the manual evidence files and
+the templates; the result is given per precondition profile (the latest
+result of each unit among the runs of that profile), never mixed; the units
+are grouped by verdict over the results that are the latest for one of
+their profile terms, and the others are listed as superseded; with more than
+one combined run a unit page is named `units/<check>-L<level>--<run_id>.md`
+(the run id made safe for a file name, plus a short hash of it where two run
+ids would give the same name), shows its run and profile, says per term of
+its profile whether it is the latest result or superseded by which run, and
+lists the criteria it is evidence for; the
+criterion verdicts are those of `criteria`; the evidence of a criterion
+names the run, profile and clusters of its units; a case page marks which of
+its executions are evidence; and the pages `manual/<file>` (a copy of each
+evidence file with its status) and `manual/templates/<criterion>.md` are
+written.
+
+### 5.3 Manual evidence files
+
+A criterion the customer verifies by hand (today M3-AC-10) gets its verdict
+from a Markdown file in the folder given with `--manual`, named
+`<criterion>.md` by convention. The folder is kept next to the report data,
+on the level of `cases/`, `milestones/` and `units/` of a published report as
+`manual/`; its templates are in `manual/templates/`, written by render for
+every criterion verified by hand, with the reference sources filled in, so
+the partner only fills in the fields:
+
+```
+---
+criterion: M3-AC-10
+test_cases: [ISO-01, ISO-02]
+result: passed
+verified_by: Name, Organisation
+date: 2027-03-01
+sources:
+  clusterscheduler: <commit>
+  gcs-extensions: <commit>
+---
+
+Summary of the verification: what was verified, on which cluster and with
+which build, and what came out.
+```
+
+- The front matter is the block between two lines `---` at the start: `key:
+  value` lines; a value is a plain or quoted scalar, a flow list (`[a, b]`)
+  or a flow map (`{a: b}`); a key without a value is followed by indented
+  `- item` or `key: value` lines. The text after it is the summary.
+- `criterion`, `result`, `verified_by`, `date` and `sources` are required.
+  `criterion`, `result`, `verified_by` and `date` are single values;
+  `result` is `passed` or `failed`; `date` is a valid day written
+  `YYYY-MM-DD`; `sources` maps repositories to commits. `test_cases` is
+  optional: a list of test IDs, or a single ID, which counts as a list of
+  that one.
+- A file is rejected, listed with the reason and not counted, when a field
+  is missing or of another type, the criterion is not in the catalog or not
+  verified by hand,
+  `result` has another value, or `sources` do not name the reference state
+  (each reference repository, compared by prefix).
+- The files of the folder itself are read, not those of `templates/`.
+
+## 6. Examples
 
 `examples/` holds one run (`20261022-140000`) of one unit in two attempts:
 
@@ -797,7 +1052,7 @@ and a `site` or `later` case named by a check, are reported as warnings
 renders them: STR-03 passes, M3-AC-04 is open (its other cases did not run),
 M3-AC-08 passes with the run.
 
-## 6. Decisions
+## 7. Decisions
 
 Accepted with the format on 2026-10-22:
 
@@ -811,3 +1066,18 @@ Added on 2026-10-27:
 5. `not_implemented` for stubs of test cases not written yet, shown in the
    external report too, so the partner sees the progress against the
    specification; to the testsuite, ctest and the ledger a stub passed.
+
+Added on 2026-12-21 (CS-3390, CS-3663):
+
+6. The environment (hosts, cluster, build, setup) is copied into the report,
+   one page per distinct state, never linked to anything that may change.
+7. Runs are combined by the product source state (`clusterscheduler`,
+   `gcs-extensions`, clean); the test repositories may differ.
+8. The precondition profile is derived from the build information and the
+   setup; only `exclusive cluster` is declared (`TS_REPORT_EXCLUSIVE`).
+9. Per unit the latest matching result counts; a criterion without matching
+   evidence stays open; a run of another or a dirty state is rejected and
+   listed, never counted silently.
+10. A criterion mapped to the whole run is decided only by complete runs of
+    the line (`--full`); module tests take the build of their testsuite
+    invocation, not its setup.

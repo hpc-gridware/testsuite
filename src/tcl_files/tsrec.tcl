@@ -750,10 +750,10 @@ proc tsrec_setup {args} {
 
 ## @brief Start recording if the environment asks for it
 #
-# Reads TS_REPORT, TS_REPORT_RUN_ID, TS_REPORT_ATTEMPT and
-# TS_REPORT_ATTEMPT_LABEL, opens the stream file, writes the invocation line
-# and prints the run id and report directory. Must be called once the
-# configuration (ts_config) is loaded.
+# Reads TS_REPORT, TS_REPORT_RUN_ID, TS_REPORT_ATTEMPT,
+# TS_REPORT_ATTEMPT_LABEL and TS_REPORT_EXCLUSIVE, opens the stream file,
+# writes the invocation line and prints the run id and report directory.
+# Must be called once the configuration (ts_config) is loaded.
 # @return nothing
 proc tsrec_init {} {
    global tsrec ts_config env CHECK_USER
@@ -899,6 +899,12 @@ proc tsrec_init {} {
       if {$value != ""} {
          lappend provenance_pairs $key $value
       }
+   }
+   # CS-3663: a precondition the provenance cannot derive is declared by
+   # whoever starts the run: TS_REPORT_EXCLUSIVE=1 says that nothing else
+   # ran on the cluster (a measurement on an otherwise idle cluster)
+   if {[info exists env(TS_REPORT_EXCLUSIVE)] && $env(TS_REPORT_EXCLUSIVE) == "1"} {
+      lappend provenance_pairs declared [tsrec_str_list [list "exclusive cluster"]]
    }
    lappend provenance_pairs results_dir [tsrec_str $ts_config(results_dir)]
    # internal only, see doc/reports/format.md

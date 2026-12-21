@@ -518,6 +518,136 @@ class RenderTest(unittest.TestCase):
                 json.dump(dict(merged(), format="ts-report/merged/1"), fd)
             self.assertEqual(render.load(source, "merged")["format"], "ts-report/merged/1")
 
+    ## @brief A provenance with cluster, build, setup, hosts and configuration (CS-3390)
+    # @param cores the cores of host-0013
+    # @param spooling the spooling method
+    # @return the provenance
+    @staticmethod
+    def full_provenance(cores=8, spooling="classic"):
+        return {"ts_host": "ts", "product": "GCS", "product_version": "9.2.0",
+                "product_root": "/inst",
+                "build": {"arch": "lx-amd64", "build_type": "Debug",
+                          "lto": {"option": True, "effective": False},
+                          "options": {"ENABLE_TOM_STATS": False, "WITH_OPENSSL": True},
+                          "compiler": {"id": "GNU", "version": "15.2.0"},
+                          "build_host": "build-lx-amd64", "build_time": "2026-12-21T18:00:00Z"},
+                "sources": [{"repo": "clusterscheduler", "commit": "1a2b3c4d", "dirty": False}],
+                "cluster": {"name": "p8070", "qmaster_host": "host-0012", "qmaster_port": 8070,
+                            "execd_hosts": ["host-0013"], "submit_hosts": []},
+                "setup": {"spooling_method": spooling, "product_variant": "GCS", "openssl": True,
+                          "spool_dirs": {"qmaster": {"host": "host-0012", "path": "/spool/qmaster",
+                                                     "fs": "local", "fs_type": "xfs"}}},
+                "hosts": [{"name": "host-0012", "roles": ["qmaster"], "cores": 4, "memory_mb": 7000,
+                           "arch": "x86_64", "sge_arch": "lx-amd64", "os": "Rocky Linux 8.10",
+                           "collected": "2026-12-21T19:00:00.000+01:00"},
+                          {"name": "host-0013", "roles": ["execd"], "cores": cores, "memory_mb": 15000,
+                           "arch": "x86_64", "sge_arch": "lx-amd64", "os": "Rocky Linux 8.10",
+                           "collected": "2026-12-21T19:00:01.000+01:00"}],
+                "config": {"master_host": "host-0012", "report_mail_to": "someone@example.com"}}
+
+    ## @brief Environment pages, "ran on" lines, clusters on case pages, the internal config page
+    # @return nothing
+    def test_environment_pages(self):
+        data = merged(unit("passed", [("f1", "passed", [("A-01", "covers")])]))
+        data["invocations"][0]["provenance"] = self.full_provenance()
+        external = self.report(data).pages()
+        self.assertIn("environment/clusters/p8070.md", external)
+        self.assertIn("environment/hosts/host-0012.md", external)
+        self.assertNotIn("environment/config/p8070.md", external)
+        self.assertNotIn("someone@example.com", "\n".join(external.values()))
+        unit_page = external["units/functional.sharetree-L0.md"]
+        self.assertIn("| Ran on | cluster [p8070](../environment/clusters/p8070.md): "
+                      "[host-0012](../environment/hosts/host-0012.md) (qmaster), "
+                      "[host-0013](../environment/hosts/host-0013.md) (execd) |", unit_page)
+        cluster = external["environment/clusters/p8070.md"]
+        self.assertIn("[How to read this report](../../guide.md)", cluster)
+        self.assertIn("| Build | Debug, LTO off, statistics off (lx-amd64, GNU 15.2.0) |", cluster)
+        self.assertIn("| Spooling | classic |", cluster)
+        self.assertIn("| Product variant | GCS, OpenSSL on |", cluster)
+        self.assertIn("| [host-0013](../hosts/host-0013.md) | execd | 8 | 15000 MB | x86_64 / lx-amd64 | "
+                      "Rocky Linux 8.10 |", cluster)
+        self.assertIn("| qmaster | host-0012 | `/spool/qmaster` | local (xfs) |", cluster)
+        self.assertIn("| `ENABLE_TOM_STATS` | OFF |", cluster)
+        self.assertNotIn("Testsuite configuration", cluster)
+        host = external["environment/hosts/host-0013.md"]
+        self.assertIn("| Cores | 8 |", host)
+        self.assertIn("| [p8070](../../environment/clusters/p8070.md) | execd |", host)
+        self.assertIn("| [functional/sharetree](../units/functional.sharetree-L0.md) | 0 | `f1` | covers | "
+                      "passed | [p8070](../environment/clusters/p8070.md) |", external["cases/A-01.md"])
+        self.assertIn("| `run-1` | [p8070](../environment/clusters/p8070.md) | 1 |",
+                      external["milestones/M1.md"])
+        index = external["index.md"]
+        self.assertIn("| [p8070](environment/clusters/p8070.md) | 1 | interactive | Debug, LTO off, "
+                      "statistics off (lx-amd64, GNU 15.2.0) | classic | clusterscheduler `1a2b3c4d` |", index)
+        self.assertIn("`environment/`", external["guide.md"])
+        internal = self.report(data, internal=True).pages()
+        self.assertIn("someone@example.com", internal["environment/config/p8070.md"])
+        self.assertIn("[The testsuite configuration](../config/p8070.md)",
+                      internal["environment/clusters/p8070.md"])
+
+    ## @brief A host or cluster that changed between invocations gets one page per state
+    # @return nothing
+    def test_environment_versions(self):
+        data = merged(unit("passed", [("f1", "passed", [])]))
+        data["invocations"][0]["provenance"] = self.full_provenance()
+        data["invocations"].append({"invocation_id": "ts-2-2", "attempt": 1, "attempt_label": "phase2",
+                                    "provenance": self.full_provenance(cores=16)})
+        report = self.report(data, with_catalog=False)
+        pages = report.pages()
+        hosts = sorted(p for p in pages if p.startswith("environment/hosts/"))
+        self.assertEqual(len(hosts), 3)
+        self.assertIn("environment/hosts/host-0012.md", hosts)
+        versions = [p for p in hosts if p.startswith("environment/hosts/host-0013-")]
+        self.assertEqual(len(versions), 2)
+        clusters = sorted(p for p in pages if p.startswith("environment/clusters/"))
+        self.assertEqual(len(clusters), 2)
+        self.assertTrue(all(p.startswith("environment/clusters/p8070-") for p in clusters))
+        self.assertIn("The host appears in 2 states in this report", pages[versions[0]])
+        # the unit links the state of its deciding invocation, ts-1-1 with 8 cores
+        key = report.environment.cluster_of("ts-1-1")[1]
+        self.assertIn("p8070 (state %s)" % key, pages["units/functional.sharetree-L0.md"])
+        self.assertIn("| Cores | 8 |", pages["environment/hosts/host-0013-%s.md" %
+                                             render.short_hash(render.host_facts(
+                                                 self.full_provenance()["hosts"][1]))])
+        self.assertEqual(pages["index.md"].count("](environment/clusters/p8070-"), 2)
+
+    ## @brief The setup record of the deciding attempt wins over the invocation's setup
+    # @return nothing
+    def test_attempt_setup_overrides(self):
+        data = merged(unit("passed", [("f1", "passed", [])]))
+        data["invocations"][0]["provenance"] = self.full_provenance()
+        data["units"][0]["attempts"][0]["setup"] = {"spooling_method": "berkeleydb"}
+        pages = self.report(data, with_catalog=False).pages()
+        unit_page = pages["units/functional.sharetree-L0.md"]
+        self.assertIn("| Setup | set by the check: berkeleydb |", unit_page)
+        clusters = [p for p in pages if p.startswith("environment/clusters/")]
+        self.assertEqual(len(clusters), 2)
+        spooling = [p for p in clusters if "| Spooling | berkeleydb |" in pages[p]]
+        self.assertEqual(len(spooling), 1)
+        self.assertIn(spooling[0].split("/")[-1], unit_page)
+
+    ## @brief A merged result written before CS-3390 (cluster only) or without any cluster renders
+    # @return nothing
+    def test_old_provenance_renders(self):
+        data = merged(unit("passed", [("f1", "passed", [("A-01", "covers")])]))
+        pages = self.report(data).pages()
+        self.assertFalse(any(p.startswith("environment/") for p in pages))
+        self.assertNotIn("Ran on", pages["units/functional.sharetree-L0.md"])
+        data["invocations"][0]["provenance"]["cluster"] = {
+            "name": "p8352", "qmaster_host": "host-0026", "execd_hosts": ["host-0023", "host-0026"],
+            "submit_hosts": ["host-0004"]}
+        for internal in (False, True):
+            pages = self.report(data, internal=internal).pages()
+            self.assertEqual(sorted(p for p in pages if p.startswith("environment/")),
+                             ["environment/clusters/p8352.md"])
+            cluster = pages["environment/clusters/p8352.md"]
+            self.assertIn("No host facts recorded", cluster)
+            self.assertIn("- host-0026 (qmaster, execd)", cluster)
+            self.assertIn("| Ran on | cluster [p8352](../environment/clusters/p8352.md): host-0026 "
+                          "(qmaster, execd), host-0023 (execd), host-0004 (submit) |",
+                          pages["units/functional.sharetree-L0.md"])
+            self.assertNotIn("\n| Build | ", pages["index.md"])
+
     def test_main(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = os.path.join(tmp, "merged.json")
