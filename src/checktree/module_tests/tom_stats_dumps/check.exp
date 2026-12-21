@@ -208,7 +208,15 @@ proc tom_stats_dumps_run {} {
    set end [expr {[clock seconds] + 60}]
    while {[clock seconds] < $end} {
       set listing [start_remote_prog $host $CHECK_USER "ls" "-1 $tom_stats_dumps_dir"]
-      set files [lsort [split [string trim $listing] "\n"]]
+      # the remote output ends its lines with \r\n; trim every name, not only the listing
+      set files {}
+      foreach line [split $listing "\n"] {
+         set line [string trim $line]
+         if {$line ne ""} {
+            lappend files $line
+         }
+      }
+      set files [lsort $files]
       set qmaster_dumps [lsearch -all -inline -glob $files "sge_qmaster.$qmaster_pid.*"]
       if {[llength $qmaster_dumps] > 0} {
          break
