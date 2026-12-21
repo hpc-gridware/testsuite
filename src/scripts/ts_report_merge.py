@@ -52,8 +52,9 @@ ORIGIN_CLASS = {
 }
 CLASS_RANK = {"load": 0, "infrastructure": 1, "assertion": 2}
 
-# lines that describe the invocation, not what happened in a unit
-NOT_EVENTS = ("invocation", "selection", "invocation_end")
+# lines that describe the invocation, not what happened in a unit; a "setup"
+# line describes the cluster setup of the units after it (CS-3390)
+NOT_EVENTS = ("invocation", "selection", "invocation_end", "setup")
 
 
 ## @brief Error in the input that makes a merge impossible
@@ -241,6 +242,8 @@ class Attempt:
         self.events = []
         self.block = None
         self.synthetic_time = None
+        # the effective "setup" record (without "type"), None without one
+        self.setup = None
 
     ## @brief The unit key
     # @return (check, level)
@@ -356,6 +359,8 @@ class Block:
         self.attempts = []
         self.phases = {}
         self.cleanup_check = None
+        # the "setup" record in effect when the check started
+        self.setup = None
 
     ## @brief The result of a check-wide phase
     # @param phase setup or cleanup
@@ -378,6 +383,10 @@ class Block:
 # outer unit's start and end, so a check starting while a unit is open is
 # nested. The open unit and its check are put aside until the nested check
 # has finished with its cleanup checks, and then continue where they were.
+#
+# A "setup" line (written by a check that reconfigures the cluster, see
+# tsrec_setup) applies to every unit that starts after it, up to the next
+# "setup" line; each attempt keeps the one in effect at its start.
 # @param stream the stream
 # @return (attempts, selected): all attempts, and the selected unit keys
 def split_stream(stream):
@@ -386,6 +395,7 @@ def split_stream(stream):
     block = Block(None)
     unit = None
     outer = []
+    setup = None
 
     ## @brief Put the open unit and its check aside for a nested check
     # @return nothing
@@ -395,22 +405,32 @@ def split_stream(stream):
         block = Block(None)
         unit = None
 
+    ## @brief Close the current check and start the next block
+    #
+    # A check-wide setup that ran no level gets one attempt per listed level,
+    # with the cluster setup in effect when the check started.
+    # @param next_check the check path of the next block, None if unknown
+    # @return nothing
     def finish(next_check):
         nonlocal block, unit
         if unit is not None:
             unit = None
-        setup = block.phases.get("setup")
-        if setup is not None and not block.attempts:
-            for level in setup.get("levels", []):
+        setup_phase = block.phases.get("setup")
+        if setup_phase is not None and not block.attempts:
+            for level in setup_phase.get("levels", []):
                 attempt = Attempt(stream, block.check, level)
-                attempt.synthetic_time = setup.get("t")
+                attempt.synthetic_time = setup_phase.get("t")
                 attempt.block = block
+                attempt.setup = block.setup
                 block.attempts.append(attempt)
         attempts.extend(block.attempts)
         block = Block(next_check)
 
     for line in stream.lines:
         kind = line.get("type")
+        if kind == "setup":
+            setup = {key: value for key, value in line.items() if key != "type"}
+            continue
         if kind == "selection":
             for item in line.get("units", []):
                 selected.append((item.get("check"), item.get("level")))
@@ -434,12 +454,15 @@ def split_stream(stream):
             unit = Attempt(stream, check, line.get("level"))
             unit.start = line
             unit.block = block
+            unit.setup = setup
             block.attempts.append(unit)
         if kind == "phase" and "levels" in line:
             if line.get("phase") == "setup" and (block.attempts or "setup" in block.phases):
                 finish(check)
             block.check = check
             block.phases[line.get("phase")] = line
+            if line.get("phase") == "setup":
+                block.setup = setup
         if unit is not None:
             unit.events.append(line)
         elif block.attempts:
@@ -506,6 +529,8 @@ def merge_unit(check, level, attempts):
                    "message": line.get("message")} for line in attempt.errors()]
         if errors:
             entry["errors"] = errors
+        if attempt.setup is not None:
+            entry["setup"] = attempt.setup
         entries.append(entry)
     earlier = entries[:-1]
     retried = any(entry["verdict"] in FAILING for entry in earlier)

@@ -173,6 +173,581 @@ proc tsrec_git_source {dir} {
                                dirty [tsrec_bool $dirty]]]
 }
 
+## @brief Return a list of host names from a ts_config entry, without "none"
+# @param key the ts_config key, e.g. shadowd_hosts
+# @return the list, empty if the key is unset or "none"
+proc tsrec_config_hosts {key} {
+   global ts_config
+   set hosts {}
+   if {[info exists ts_config($key)]} {
+      foreach host $ts_config($key) {
+         if {$host != "none" && $host != "" && [lsearch -exact $hosts $host] < 0} {
+            lappend hosts $host
+         }
+      }
+   }
+   return $hosts
+}
+
+## @brief Return the hosts of the cluster with their roles
+#
+# Every distinct host of the configuration once, in the order qmaster, shadow,
+# execd, submit, admin.
+# @return flat list: host {role ...} host {role ...} ...
+proc tsrec_cluster_hosts {} {
+   global ts_config
+   set order {}
+   array set roles {}
+   foreach {role key} {qmaster master_host shadow shadowd_hosts execd execd_nodes
+                       submit submit_only_hosts admin admin_only_hosts} {
+      foreach host [tsrec_config_hosts $key] {
+         if {![info exists roles($host)]} {
+            lappend order $host
+            set roles($host) {}
+         }
+         if {[lsearch -exact $roles($host) $role] < 0} {
+            lappend roles($host) $role
+         }
+      }
+   }
+   set result {}
+   foreach host $order {
+      lappend result $host $roles($host)
+   }
+   return $result
+}
+
+## @brief Return the spool directories whose file system type is recorded
+#
+# The paths are computed from the configuration (get_spool_dir), without the
+# cluster: the qmaster spool directory on the master host and the execd spool
+# directory of every execution host.
+# @return flat list: kind host path ... with kind qmaster or execd
+proc tsrec_spool_dirs {} {
+   global ts_config
+   set result {}
+   if {[catch {
+      set master $ts_config(master_host)
+      lappend result qmaster $master [get_spool_dir $master "qmaster"]
+      foreach host [tsrec_config_hosts execd_nodes] {
+         lappend result execd $host [get_spool_dir $host "execd"]
+      }
+   } msg]} {
+      ts_log_fine "tsrec: cannot determine the spool directories: $msg"
+   }
+   return $result
+}
+
+## @brief Quote a string for a POSIX shell as one single-quoted word
+# @param value the string
+# @return the quoted word, e.g. 'a'\''b' for a'b
+proc tsrec_sh_quote {value} {
+   return "'[string map [list ' {'\''}] $value]'"
+}
+
+## @brief Collect the facts of one host with one remote command
+#
+# Runs one shell script on the host that prints the number of cores, the
+# memory, the machine architecture, the architecture string of the product
+# (util/arch of the installation, else of the source tree), the operating
+# system and the file system type of the given paths (of the nearest existing
+# directory: stat -f -c %T on Linux (GNU stat names the type; BSD stat reads -f differently), else the
+# product's fstype, which does on FreeBSD). An unreachable host or one that
+# does not answer yields an error entry; nothing is raised.
+# @param host the host
+# @param paths the paths whose file system type is wanted
+# @return a flat list of facts: cores memory_mb arch sge_arch os collected,
+#         fs,<path> <type> per path, or error <message> and collected
+proc tsrec_collect_host {host paths} {
+   global ts_config CHECK_USER
+
+   set source_arch "false"
+   if {[info exists ts_config(source_dir)] && $ts_config(source_dir) != "none"} {
+      set source_arch "$ts_config(source_dir)/dist/util/arch"
+   }
+   # The script is a single-quoted argument of /bin/sh -c (see cluster_snapshot
+   # in ocs_cluster.tcl): the generated wrapper must not expand anything, so it
+   # uses double quotes only. Product root, source arch script and the paths
+   # are its positional parameters, each single-quoted on its own.
+   set script {
+      pr="$1"; src="$2"; shift 2;
+      echo "TSREC cores=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null)";
+      if [ -r /proc/meminfo ]; then
+         echo "TSREC memory_kb=$(awk "/^MemTotal:/ {print \$2}" /proc/meminfo)";
+      elif [ "$(uname -s)" = "Darwin" ]; then
+         echo "TSREC memory_b=$(sysctl -n hw.memsize 2>/dev/null)";
+      else
+         echo "TSREC memory_b=$(sysctl -n hw.physmem 2>/dev/null)";
+      fi;
+      echo "TSREC arch=$(uname -m)";
+      a=$("$pr/util/arch" 2>/dev/null || "$src" 2>/dev/null);
+      echo "TSREC sge_arch=$a";
+      if [ -r /etc/os-release ]; then
+         (. /etc/os-release; echo "TSREC os=$PRETTY_NAME");
+      else
+         echo "TSREC os=$(uname -sr)";
+      fi;
+      for p in "$@"; do
+         q="$p";
+         while [ ! -e "$q" ] && [ "$q" != "/" ]; do q=$(dirname "$q"); done;
+         t="";
+         if [ "$(uname -s)" = Linux ]; then t=$(stat -f -c %T "$q" 2>/dev/null) || t=""; fi;
+         if [ -z "$t" ] && [ -x "$pr/utilbin/$a/fstype" ]; then t=$("$pr/utilbin/$a/fstype" "$q" 2>/dev/null); fi;
+         case "$t" in Error*|error*|unknown*) t="";; esac;
+         echo "TSREC fs $p=$t";
+      done;
+      echo TSREC_END
+   }
+   set lines {}
+   foreach line [split $script "\n"] {
+      lappend lines [string trim $line]
+   }
+   set arguments "-c '[join $lines " "]' tsrec"
+   foreach word [concat [list $ts_config(product_root) $source_arch] $paths] {
+      append arguments " [tsrec_sh_quote $word]"
+   }
+
+   set collected [tsrec_time]
+   set output [start_remote_prog $host $CHECK_USER "/bin/sh" $arguments \
+                                 prg_exit_state 60 0 "" "" 1 0 0 0]
+   # a line of its own: an echoed command line holds "echo TSREC_END"
+   if {![regexp -line {^\s*TSREC_END\s*$} $output]} {
+      set message [string trim [lindex [split [string trim $output] "\n"] 0]]
+      if {$message == ""} {
+         set message "no answer (exit status $prg_exit_state)"
+      }
+      return [list error $message collected $collected]
+   }
+   set facts [list collected $collected]
+   foreach line [split $output "\n"] {
+      set line [string trim $line]
+      if {[regexp {^TSREC fs (.+)=(.*)$} $line -> path type]} {
+         lappend facts "fs,$path" $type
+      } elseif {[regexp {^TSREC ([a-z_]+)=(.*)$} $line -> key value]} {
+         switch -exact $key {
+            memory_kb {
+               if {[string is integer -strict $value]} {
+                  lappend facts memory_mb [expr {$value / 1024}]
+               }
+            }
+            memory_b {
+               if {[string is wideinteger -strict $value]} {
+                  lappend facts memory_mb [expr {$value / 1048576}]
+               }
+            }
+            default {
+               lappend facts $key $value
+            }
+         }
+      }
+   }
+   return $facts
+}
+
+## @brief Tell whether host facts may be kept for the rest of the run
+#
+# Facts with an error (a host that did not answer) or without the product
+# architecture are taken again by the next invocation instead.
+# @param facts the facts of one host, see tsrec_collect_host
+# @return 1 if they are complete, else 0
+proc tsrec_host_facts_complete {facts} {
+   if {[catch {dict size $facts}]} {
+      return 0
+   }
+   if {[dict exists $facts error]} {
+      return 0
+   }
+   if {![dict exists $facts sge_arch] || [dict get $facts sge_arch] == ""} {
+      return 0
+   }
+   return 1
+}
+
+## @brief Read the host facts cache of the run, if it is valid
+# @param cache the cache file
+# @param key the key the cache must have been written for
+# @return the flat list host facts ..., or "" if the cache is absent,
+#         unreadable, malformed, for another key or holds incomplete facts
+proc tsrec_read_host_cache {cache key} {
+   if {![file isfile $cache]} {
+      return ""
+   }
+   set all ""
+   if {[catch {
+      set fd [open $cache r]
+      set content [read $fd]
+      close $fd
+      if {[string is list $content] && [llength $content] == 2
+          && [lindex $content 0] == $key && [string is list [lindex $content 1]]
+          && [llength [lindex $content 1]] % 2 == 0} {
+         set all [lindex $content 1]
+         foreach {host facts} $all {
+            if {![tsrec_host_facts_complete $facts]} {
+               set all ""
+               break
+            }
+         }
+      }
+   } msg]} {
+      ts_log_fine "tsrec: host facts cache $cache unreadable, collecting again: $msg"
+      set all ""
+   }
+   return $all
+}
+
+## @brief Collect the facts of every host of the cluster, once per run
+#
+# The facts do not change while a run lasts, and a fleet run starts many
+# invocations per cluster, so they are kept in the run directory
+# (.hosts-<cluster>.tcl) and taken from there by the next invocation of the
+# same run, as long as product root, hosts, roles and spool paths are the
+# same. A cache that is malformed or holds incomplete facts counts as absent
+# and is written again; facts with an error or without the product
+# architecture are not written, so a host that did not answer is asked again.
+# Fills tsrec(host_facts,<host>), tsrec(host_roles) and tsrec(spool_dirs).
+# @param dir the run directory
+# @return nothing
+proc tsrec_collect_hosts {dir} {
+   global tsrec ts_config
+
+   set host_roles [tsrec_cluster_hosts]
+   set spool_dirs [tsrec_spool_dirs]
+   set tsrec(host_roles) $host_roles
+   set tsrec(spool_dirs) $spool_dirs
+   set key [list $ts_config(product_root) $host_roles $spool_dirs]
+   set cache "$dir/.hosts-$ts_config(cluster_name).tcl"
+
+   set cached [tsrec_read_host_cache $cache $key]
+   if {$cached != ""} {
+      foreach {host facts} $cached {
+         set tsrec(host_facts,$host) $facts
+      }
+      return
+   }
+
+   set all {}
+   set complete 1
+   foreach {host roles} $host_roles {
+      set paths {}
+      foreach {kind spool_host path} $spool_dirs {
+         if {$spool_host == $host} {
+            lappend paths $path
+         }
+      }
+      # one host that throws must not cost the facts of the others
+      if {[catch {tsrec_collect_host $host $paths} facts]} {
+         set facts [list error "collection failed: $facts" collected [tsrec_time]]
+      }
+      set tsrec(host_facts,$host) $facts
+      lappend all $host $facts
+      if {![tsrec_host_facts_complete $facts]} {
+         set complete 0
+      }
+   }
+   if {!$complete} {
+      catch {file delete $cache}
+      return
+   }
+   set tmp "$cache.[info hostname].[pid]"
+   if {[catch {
+      set fd [open $tmp w]
+      puts $fd [list $key $all]
+      close $fd
+      file rename -force $tmp $cache
+   } msg]} {
+      ts_log_fine "tsrec: cannot write host facts cache $cache: $msg"
+      catch {file delete $tmp}
+   }
+}
+
+## @brief Return one fact of a host collected by tsrec_collect_hosts
+# @param host the host
+# @param name the fact, e.g. sge_arch or fs,<path>
+# @return the value, "" if unknown
+proc tsrec_host_fact {host name} {
+   global tsrec
+   if {![info exists tsrec(host_facts,$host)]} {
+      return ""
+   }
+   set facts $tsrec(host_facts,$host)
+   if {![dict exists $facts $name]} {
+      return ""
+   }
+   return [dict get $facts $name]
+}
+
+## @brief Return the hosts array of the provenance
+# @return the JSON array, one object per host
+proc tsrec_hosts_json {} {
+   global tsrec
+   set items {}
+   foreach {host roles} $tsrec(host_roles) {
+      set pairs [list name [tsrec_str $host] roles [tsrec_str_list $roles]]
+      set error [tsrec_host_fact $host error]
+      if {$error != ""} {
+         lappend pairs error [tsrec_str $error]
+      } else {
+         foreach {name json} {cores num memory_mb num arch str sge_arch str os str} {
+            set value [tsrec_host_fact $host $name]
+            if {$value == ""} {
+               continue
+            }
+            if {$json == "num" && [string is integer -strict $value]} {
+               lappend pairs $name $value
+            } else {
+               lappend pairs $name [tsrec_str $value]
+            }
+         }
+      }
+      lappend pairs collected [tsrec_str [tsrec_host_fact $host collected]]
+      lappend items [tsrec_obj $pairs]
+   }
+   return "\[[join $items ","]\]"
+}
+
+## @brief Tell whether a text is one complete JSON object
+#
+# Not a parser: checks that the text starts with "{", that strings are closed
+# and braces and brackets balance, and that nothing follows the closing brace.
+# Enough to keep a cut-off or garbled file out of the record stream, where it
+# would make the invocation line invalid.
+# @param text the text
+# @return 1 if it looks complete, else 0
+proc tsrec_json_complete {text} {
+   if {[string index $text 0] != "\{"} {
+      return 0
+   }
+   set depth 0
+   set in_string 0
+   set escaped 0
+   set length [string length $text]
+   for {set i 0} {$i < $length} {incr i} {
+      set char [string index $text $i]
+      if {$in_string} {
+         if {$escaped} {
+            set escaped 0
+         } elseif {$char == "\\"} {
+            set escaped 1
+         } elseif {$char == "\""} {
+            set in_string 0
+         } elseif {$char == "\n" || $char == "\r"} {
+            return 0
+         }
+         continue
+      }
+      switch -exact -- $char {
+         "\"" { set in_string 1 }
+         "\{" - "\[" { incr depth }
+         "\}" - "\]" {
+            incr depth -1
+            if {$depth < 0} {
+               return 0
+            }
+            if {$depth == 0 && [string trim [string range $text [expr {$i + 1}] end]] != ""} {
+               return 0
+            }
+         }
+      }
+   }
+   return [expr {$depth == 0 && !$in_string}]
+}
+
+## @brief Read the build information of the qmaster's architecture
+#
+# The build writes $SGE_ROOT/util/build-info/<arch>.json (CS-3664). An older
+# installation has no such file; then there is no build information, and none
+# is guessed. The file is a single JSON object; it is embedded as it is, on one
+# line, with "file" added in front. A file that is not one complete JSON
+# object is left out, and tsrec(build_note) says why.
+# @return the JSON object, or "" if there is none
+proc tsrec_build_json {} {
+   global ts_config tsrec
+   set arch [tsrec_host_fact $ts_config(master_host) sge_arch]
+   if {$arch == ""} {
+      return ""
+   }
+   set file "$ts_config(product_root)/util/build-info/$arch.json"
+   if {![file isfile $file]} {
+      return ""
+   }
+   if {[catch {
+      set fd [open $file r]
+      fconfigure $fd -encoding utf-8
+      set content [string trim [read $fd]]
+      close $fd
+   } msg]} {
+      set tsrec(build_note) "$file: cannot be read: $msg"
+      return ""
+   }
+   if {![tsrec_json_complete $content]} {
+      set tsrec(build_note) "$file: no complete JSON object, left out"
+      return ""
+   }
+   # a line break in a JSON document is white space outside strings, and
+   # tsrec_json_complete made sure no string holds a raw one
+   set content [string map {"\r" " " "\n" " "} $content]
+   set tsrec(build_info) $content
+   return "\{[tsrec_str file]:[tsrec_str $file],[string range $content 1 end]"
+}
+
+## @brief Return the file system class of a spool path collected on a host
+#
+# local: a known local file system (ext2/3/4, xfs, btrfs, zfs, tmpfs, ufs, ...);
+# nfs: NFS, or autofs (an automounter mount point, NFS in the lab);
+# network: another network or cluster file system (CIFS/SMB, Lustre, GPFS,
+# CephFS, BeeGFS, FUSE); unknown: anything else, including no answer and the
+# hex magic numbers the product's fstype prints on Linux.
+# @param host the host
+# @param path the path
+# @return list: class (local, nfs, network or unknown) and the raw type
+proc tsrec_fs_class {host path} {
+   set type [tsrec_host_fact $host "fs,$path"]
+   set name [string tolower $type]
+   if {$name == ""} {
+      return [list unknown ""]
+   }
+   if {[string match "nfs*" $name] || [string match "autofs*" $name]} {
+      return [list nfs $type]
+   }
+   foreach pattern {cifs smb* lustre gpfs ceph* beegfs fuse fuse.*} {
+      if {[string match $pattern $name]} {
+         return [list network $type]
+      }
+   }
+   if {[lsearch -exact {ext2 ext3 ext4 ext2/ext3 xfs btrfs zfs tmpfs ramfs reiserfs
+                         jfs f2fs ufs ffs apfs hfs overlay overlayfs} $name] >= 0} {
+      return [list local $type]
+   }
+   return [list unknown $type]
+}
+
+## @brief Return the setup fields of the cluster as key/JSON pairs
+#
+# The cluster setup a unit runs with: spooling method and, for postgres, the
+# database (host, port and name, never the password), shadow, admin and submit
+# hosts, product variant and OpenSSL (from the build information when there is
+# one) and the location of the spool directories (local or NFS). Read from the
+# current configuration, so a check that changed it and calls tsrec_setup
+# records the new state.
+# @return flat list of key json-value pairs
+proc tsrec_setup_pairs {} {
+   global ts_config tsrec
+
+   set pairs [list spooling_method [tsrec_str $ts_config(spooling_method)]]
+   if {$ts_config(spooling_method) == "postgres" && [info commands spool_database_get_base_entry] != ""
+       && [spool_database_get_base_entry] != ""} {
+      set db [list entry [tsrec_str [spool_database_get_base_entry]] \
+                   host [tsrec_str [spool_database_get_base_field dbhost]]]
+      set port [spool_database_get_base_field dbport]
+      if {$port != ""} {
+         lappend db port [tsrec_num_or_str $port]
+      }
+      lappend db name [tsrec_str [spool_database_get_name]]
+      lappend pairs spool_database [tsrec_obj $db]
+   }
+   lappend pairs shadow_hosts [tsrec_str_list [tsrec_config_hosts shadowd_hosts]]
+   lappend pairs admin_hosts [tsrec_str_list [tsrec_config_hosts admin_only_hosts]]
+   lappend pairs submit_hosts [tsrec_str_list [tsrec_config_hosts submit_only_hosts]]
+
+   set variant ""
+   set openssl ""
+   if {[info exists tsrec(build_info)]} {
+      regexp {"product_variant"\s*:\s*"([A-Za-z]+)"} $tsrec(build_info) -> variant
+      regexp {"WITH_OPENSSL"\s*:\s*(true|false)} $tsrec(build_info) -> openssl
+   }
+   if {$variant == ""} {
+      # the build adds the extensions when the testsuite hands them over
+      set variant "OCS"
+      if {[info exists ts_config(ext_source_dir)] && $ts_config(ext_source_dir) != "none"} {
+         set variant "GCS"
+      }
+   }
+   lappend pairs product_variant [tsrec_str $variant]
+   if {$openssl != ""} {
+      lappend pairs openssl $openssl
+   }
+
+   set spool {}
+   set execd {}
+   if {[info exists tsrec(spool_dirs)]} {
+      foreach {kind host path} $tsrec(spool_dirs) {
+         lassign [tsrec_fs_class $host $path] class type
+         set entry [list host [tsrec_str $host] path [tsrec_str $path] fs [tsrec_str $class]]
+         if {$type != ""} {
+            lappend entry fs_type [tsrec_str $type]
+         }
+         if {$kind == "qmaster"} {
+            lappend spool qmaster [tsrec_obj $entry]
+         } else {
+            lappend execd [tsrec_obj $entry]
+         }
+      }
+   }
+   lappend spool execd "\[[join $execd ","]\]"
+   lappend pairs spool_dirs [tsrec_obj $spool]
+   return $pairs
+}
+
+## @brief Return the testsuite configuration without secrets, as JSON object
+#
+# Every value entry of ts_config (the entries without a comma; those with one
+# are descriptions, defaults and the like). An entry whose name or value looks
+# like a secret (password, pw, token, key material, wallet, credentials in a
+# URL) is left out. The
+# object is internal: it is meant for the internal report only.
+# @return the JSON object
+proc tsrec_config_json {} {
+   global ts_config
+   set secret {(?i)pass(wd|word)?|pwd|token|secret|private|wallet|credential|api_?key|-----BEGIN}
+   set pw_key {(?i)(^|_)pw(_|$)}
+   set url_credentials {://[^/@[:space:]]+:[^/@[:space:]]+@}
+   set pairs {}
+   foreach key [lsort [array names ts_config]] {
+      if {[string first "," $key] >= 0} {
+         continue
+      }
+      set value $ts_config($key)
+      if {[regexp $secret $key] || [regexp $pw_key $key] ||
+          [regexp $secret $value] || [regexp $url_credentials $value]} {
+         continue
+      }
+      lappend pairs $key [tsrec_str $ts_config($key)]
+   }
+   return [tsrec_obj $pairs]
+}
+
+## @brief Record the effective cluster setup for the units that follow
+#
+# A check that reconfigures the cluster (e.g. switches the spooling method and
+# reinstalls) calls this after the change and before its units: it writes a
+# "setup" line with the same fields as provenance.setup, read from the current
+# ts_config. Every unit that starts after it, up to the next "setup" line, ran
+# with that setup (see doc/reports/format.md). Nothing runs on the hosts: the
+# spool directories (paths and file system types) and the host facts are those
+# taken at the start of the invocation, so a check that moves the spool
+# directories passes the new spool_dirs itself.
+# @param args optional key json-value pairs that are added or replace a field,
+#             e.g. note "\"after switch to berkeleydb\""
+# @return nothing
+proc tsrec_setup {args} {
+   global tsrec
+   if {!$tsrec(enabled)} {
+      return
+   }
+   set fields [dict create]
+   if {[catch {
+      foreach {key value} [tsrec_setup_pairs] {
+         dict set fields $key $value
+      }
+   } msg]} {
+      ts_log_fine "tsrec: cannot determine the setup: $msg"
+   }
+   foreach {key value} $args {
+      dict set fields $key $value
+   }
+   tsrec_line "setup" $fields
+}
+
 ## @brief Start recording if the environment asks for it
 #
 # Reads TS_REPORT, TS_REPORT_RUN_ID, TS_REPORT_ATTEMPT and
@@ -242,6 +817,29 @@ proc tsrec_init {} {
    set tsrec(stub) ""
    set tsrec(level_functions) 0
    set tsrec(level_stubs) 0
+
+   # CS-3390: hosts, build and setup of the cluster, collected before recording
+   # is switched on, so that the commands it runs on the hosts are no part of
+   # the stream. The fields are optional: a failure here costs them, not the
+   # recording.
+   unset -nocomplain tsrec(build_info) tsrec(build_note)
+   if {[catch {tsrec_collect_hosts $dir} msg]} {
+      puts "tsrec: cannot collect the host facts: $msg"
+   }
+   # a Tcl error inside start_remote_prog skips its own decrement
+   set tsrec(in_start_remote_prog) 0
+   foreach {var script} {
+      build  {tsrec_build_json}
+      setup  {tsrec_obj [tsrec_setup_pairs]}
+      hosts  {tsrec_hosts_json}
+      config {tsrec_config_json}
+   } {
+      if {[catch $script $var]} {
+         puts "tsrec: cannot determine the $var field of the provenance: [set $var]"
+         set $var ""
+      }
+   }
+
    set tsrec(enabled) 1
 
    # provenance
@@ -283,15 +881,31 @@ proc tsrec_init {} {
       qmaster_port $ts_config(commd_port) \
       execd_hosts [tsrec_str_list $ts_config(execd_nodes)] \
       submit_hosts [tsrec_str_list $ts_config(submit_only_hosts)]]]
-   set provenance [tsrec_obj [list \
+   set provenance_pairs [list \
       ts_host [tsrec_str $host] \
       ts_user [tsrec_str $user] \
       product [tsrec_str $product] \
       product_version [tsrec_str $version] \
-      product_root [tsrec_str $ts_config(product_root)] \
+      product_root [tsrec_str $ts_config(product_root)]]
+   if {$build != ""} {
+      lappend provenance_pairs build $build
+   } elseif {[info exists tsrec(build_note)]} {
+      lappend provenance_pairs build_note [tsrec_str $tsrec(build_note)]
+   }
+   lappend provenance_pairs \
       sources "\[[join $sources ","]\]" \
-      cluster $cluster \
-      results_dir [tsrec_str $ts_config(results_dir)]]]
+      cluster $cluster
+   foreach {key value} [list setup $setup hosts $hosts] {
+      if {$value != ""} {
+         lappend provenance_pairs $key $value
+      }
+   }
+   lappend provenance_pairs results_dir [tsrec_str $ts_config(results_dir)]
+   # internal only, see doc/reports/format.md
+   if {$config != ""} {
+      lappend provenance_pairs config $config
+   }
+   set provenance [tsrec_obj $provenance_pairs]
 
    puts $fd [tsrec_obj [list \
       format [tsrec_str "ts-report/record/1"] \

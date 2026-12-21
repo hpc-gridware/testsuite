@@ -442,6 +442,56 @@ class MergeTest(unittest.TestCase):
         self.assertEqual(written["units"][0]["functions"][0]["test_cases"],
                          [{"id": "STR-03", "relation": "covers"}])
 
+    ## @brief The optional provenance fields of CS-3390 pass through unchanged
+    def test_provenance_passes_through(self):
+        provenance = {
+            "ts_host": "ts",
+            "build": {"format": "gcs-build-info/1", "arch": "lx-amd64", "build_type": "Debug",
+                      "lto": {"option": True, "effective": False},
+                      "file": "/inst/util/build-info/lx-amd64.json"},
+            "setup": {"spooling_method": "postgres",
+                      "spool_database": {"host": "db-00", "name": "spool_8064"},
+                      "shadow_hosts": ["h1"], "admin_hosts": [], "submit_hosts": ["h2"],
+                      "product_variant": "GCS", "openssl": True,
+                      "spool_dirs": {"qmaster": {"host": "h1", "path": "/s/qmaster", "fs": "local"},
+                                     "execd": [{"host": "h1", "path": "/s/execd/h1", "fs": "nfs"}]}},
+            "hosts": [{"name": "h1", "roles": ["qmaster", "execd"], "cores": 8, "memory_mb": 15000,
+                       "arch": "x86_64", "sge_arch": "lx-amd64", "os": "Rocky Linux 9.4",
+                       "collected": "2026-12-21T19:00:00.000+01:00"},
+                      {"name": "h2", "roles": ["submit"], "error": "host unreachable"}],
+            "config": {"master_host": "h1", "commd_port": "8064"}}
+        builder = StreamBuilder("r1")
+        builder.lines[0]["provenance"] = provenance
+        builder.check(CHECK, {0: [("f1", "passed", [])]}).end().write(self.run)
+        result, units = self.merged()
+        self.assertEqual(result["invocations"][0]["provenance"], provenance)
+        self.assertEqual(units[(CHECK, 0)]["verdict"], "passed")
+
+    ## @brief A setup line is no event and applies to the units after it
+    def test_setup_record(self):
+        builder = StreamBuilder("r1")
+        builder.check(CHECK, {0: [("f1", "passed", [])]})
+        builder.add("setup", spooling_method="berkeleydb", shadow_hosts=[])
+        builder.check(OTHER, {0: [("f1", "passed", [])], 1: [("f2", "failed", ["assertion"])]})
+        builder.add("setup", spooling_method="postgres",
+                    spool_database={"host": "db-00", "name": "spool_8064"})
+        builder.check(CHECK, {1: [("f1", "passed", [])]}, setup="error")
+        builder.end().write(self.run)
+        result, units = self.merged()
+        self.assertEqual(result["warnings"], [])
+        self.assertNotIn("setup", units[(CHECK, 0)]["attempts"][0])
+        for level in (0, 1):
+            unit = units[(OTHER, level)]
+            self.assertNotIn("setup", [e["type"] for e in unit["events"]])
+            self.assertEqual(unit["attempts"][-1]["setup"]["spooling_method"], "berkeleydb")
+            self.assertIn("t", unit["attempts"][-1]["setup"])
+            self.assertNotIn("type", unit["attempts"][-1]["setup"])
+        self.assertEqual(units[(OTHER, 1)]["verdict"], "failed")
+        # a failed check setup makes synthetic attempts, which take the setup in effect too
+        unit = units[(CHECK, 1)]
+        self.assertEqual(unit["verdict"], "failed")
+        self.assertEqual(unit["attempts"][-1]["setup"]["spool_database"]["name"], "spool_8064")
+
 
 if __name__ == "__main__":
     unittest.main()

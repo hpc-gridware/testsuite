@@ -874,7 +874,9 @@ class Report:
         build = prov.get("build") or {}
         cluster = prov.get("cluster") or {}
         rows = [["Product", cell("%s %s" % (prov.get("product", ""), prov.get("product_version", "")))],
-                ["Build", cell("%s %s" % (build.get("arch", ""), build.get("type", "")))],
+                # build_type: the build information of CS-3664; type: the older field
+                ["Build", cell("%s %s" % (build.get("arch", ""),
+                                          build.get("build_type", build.get("type", ""))))],
                 ["Product root", cell(prov.get("product_root"))],
                 ["Testsuite host", cell(prov.get("ts_host"))],
                 ["Qmaster host", cell(cluster.get("qmaster_host"))],

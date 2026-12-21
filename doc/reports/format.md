@@ -91,6 +91,7 @@ check's `cleanup` and `check_if_test_cleaned_up`. Those lines therefore carry
 | type | when | content |
 |---|---|---|
 | `invocation` | first line | provenance, attempt (the manifest head) |
+| `setup` | optional, before the units of a check that reconfigured the cluster | the effective cluster setup |
 | `selection` | after `invocation`, or when a check is entered | units the invocation intends to run |
 | `phase` | setup, setup_level, cleanup_level, cleanup | phase name, result |
 | `unit_start` | before the level setup | check, level, metadata |
@@ -116,14 +117,39 @@ check's `cleanup` and `check_if_test_cleaned_up`. Those lines therefore carry
    "ts_host": "ts", "ts_user": "ebablick",
    "product": "GCS", "product_version": "9.1.7",
    "product_root": "/usr/local/testsuite/8070/inst",
-   "build": {"arch": "lx-amd64", "type": "Debug"},
+   "build": {"file": "/usr/local/testsuite/8070/inst/util/build-info/lx-amd64.json",
+             "format": "gcs-build-info/1", "arch": "lx-amd64", "product_variant": "GCS",
+             "build_type": "Debug", "lto": {"option": true, "effective": false},
+             "options": {"ENABLE_TOM_STATS": false, "WITH_OPENSSL": true, "...": true},
+             "compiler": {"id": "GNU", "version": "15.2.0"},
+             "build_host": "build-lx-amd64", "build_time": "2026-12-21T18:02:11Z",
+             "sources": [{"repo": "clusterscheduler", "commit": "<full sha>", "dirty": false},
+                         {"repo": "gcs-extensions", "commit": "<full sha>", "dirty": false}]},
    "sources": [
      {"repo": "clusterscheduler", "commit": "1a2b3c4d", "dirty": false},
      {"repo": "testsuite", "commit": "5e6f7a8b", "dirty": true}],
    "cluster": {"name": "p8070", "qmaster_host": "host-0012",
                "execd_hosts": ["host-0013", "host-0014"],
                "submit_hosts": ["host-0012"]},
-   "results_dir": "/home/ebablick/Clion/91x-features/ts-reports/results"}}
+   "setup": {"spooling_method": "postgres",
+             "spool_database": {"entry": "db-00", "host": "db-00", "port": 5432,
+                                "name": "spool_8070"},
+             "shadow_hosts": ["host-0013"], "admin_hosts": ["ts"],
+             "submit_hosts": ["host-0015"],
+             "product_variant": "GCS", "openssl": true,
+             "spool_dirs": {
+               "qmaster": {"host": "host-0012", "path": "/var/spool/ts/8070/qmaster",
+                           "fs": "local", "fs_type": "xfs"},
+               "execd": [{"host": "host-0013", "path": "/var/spool/ts/8070/execd/host-0013",
+                          "fs": "local", "fs_type": "xfs"}]}},
+   "hosts": [
+     {"name": "host-0012", "roles": ["qmaster"], "cores": 8, "memory_mb": 15731,
+      "arch": "x86_64", "sge_arch": "lx-amd64", "os": "Rocky Linux 8.10 (Green Obsidian)",
+      "collected": "2026-12-21T19:00:02.113+01:00"},
+     {"name": "ts", "roles": ["admin"], "error": "no answer (exit status -1)",
+      "collected": "2026-12-21T19:00:03.020+01:00"}],
+   "results_dir": "/home/ebablick/Clion/91x-features/ts-reports/results",
+   "config": {"master_host": "host-0012", "commd_port": "8070", "...": "..."}}}
 ```
 
 - `attempt` is an integer order (`TS_REPORT_ATTEMPT`, default `0`); merge takes
@@ -131,6 +157,76 @@ check's `cleanup` and `check_if_test_cleaned_up`. Those lines therefore carry
   default `interactive`), e.g. the gcs-testrun phase.
 - `producer` is `testsuite` or `module_test` (section 1.5).
 - `dirty` says whether the working tree had uncommitted changes.
+
+The fields `build`, `setup`, `hosts` and `config` (CS-3390) are optional; a
+reader must not rely on them, and streams written before them lack them.
+
+- `build` is the build information of the qmaster host's architecture, the
+  file `$SGE_ROOT/util/build-info/<arch>.json` that the build writes and
+  installs (CS-3664, format `gcs-build-info/1`, described in
+  `clusterscheduler/cmake/BuildInfo.cmake`), embedded as it is, plus `file`,
+  its path. Absent when the installation has no such file (built before the
+  file existed); it is never guessed. A file that is not one complete JSON
+  object is left out too, and `build_note` says why. `lto.effective` says whether link time
+  optimization was really applied, `options` holds every `WITH_*` and
+  `ENABLE_*` option of the build, `sources` the commits the binaries were
+  built from (absent when the build had no git), which may differ from the
+  provenance's own `sources`, the checkouts at test time.
+- `setup` is the cluster setup the units run with, from the testsuite
+  configuration: `spooling_method`; for `postgres` the `spool_database` (the
+  `ts_db_config` entry, its host and port and the per-cluster database name,
+  never user or password); `shadow_hosts`, `admin_hosts` (admin-only hosts)
+  and `submit_hosts` (submit-only hosts); `product_variant` (`GCS` with
+  extensions, else `OCS`; from `build` when there is one) and `openssl`
+  (`WITH_OPENSSL` of `build`, absent without it); `spool_dirs`, the qmaster
+  spool directory and the execd spool directory of every execution host, each
+  with its `host`, `path`, `fs` and `fs_type`, the type reported on that
+  host for the nearest existing directory of the path (`stat -f -c %T` on Linux, else
+  the product's `fstype`). `fs` is `local` for a known local file system
+  (ext2/3/4, xfs, btrfs, zfs, tmpfs, ufs, ...), `nfs` for NFS and autofs,
+  `network` for another network or cluster file system (CIFS/SMB, Lustre,
+  GPFS, CephFS, BeeGFS, FUSE) and `unknown` for anything else, including no
+  answer and numeric file system magics. A check that changes the setup records the new one in a `setup`
+  line.
+- `hosts` lists every distinct host of the cluster configuration once, in the
+  order qmaster, shadow, execd, submit, admin, with its `roles` (`qmaster`,
+  `shadow`, `execd`, `submit`, `admin`), `cores` (`nproc`), `memory_mb`
+  (`MemTotal`), `arch` (`uname -m`), `sge_arch` (the product's architecture
+  string), `os` (`PRETTY_NAME` of `/etc/os-release`) and `collected`, the
+  time the facts were taken. One remote command per host; a host that does
+  not answer has `error` instead of the facts. The facts are taken once per
+  run and cluster and kept in the run directory (`.hosts-<cluster>.tcl`), so
+  the later invocations of a run (a fleet runner starts many) carry the same
+  facts and `collected` time. Facts with an `error` or without `sge_arch` are
+  not kept, so the next invocation asks again; a malformed cache file counts
+  as absent and is written again.
+- `config` is the complete testsuite configuration (`ts_config`, the value
+  entries only), with every entry left out whose name or value looks like a
+  secret (password, `pw`, token, private key material, wallet, credentials,
+  user and password in a URL).
+  **Internal only**: a renderer shows it in the internal tree at most, never
+  in a report for the customer.
+
+#### `setup`
+
+```json
+{"type": "setup", "t": "...", "spooling_method": "berkeleydb",
+ "shadow_hosts": [], "admin_hosts": ["ts"], "submit_hosts": [],
+ "product_variant": "GCS", "openssl": true,
+ "spool_dirs": {"qmaster": {"...": "..."}, "execd": [{"...": "..."}]}}
+```
+
+Optional. A check that reconfigures the cluster before its units (switches the
+spooling method, reinstalls with other hosts) writes one with `tsrec_setup`
+after the change: the fields of `provenance.setup`, read from the
+configuration at that moment, plus any fields the check passes. The spool
+directories with their file system types and the host facts are those of the
+invocation start; a check that moves the spool directories passes
+`spool_dirs` itself. It applies to
+every unit that starts after it in the same stream, up to the next `setup`
+line; units before the first one run with `provenance.setup`. It stands
+outside units and is no event of a unit; `tsrec_setup` runs nothing on the
+hosts.
 
 #### `selection`
 
@@ -483,6 +579,11 @@ error. Exit status: 0 when every unit `passed`, was `skipped`,
 ```
 
 - A unit is keyed by its check path, as recorded, and its level.
+- `invocations[].provenance` is the provenance of the invocation line,
+  unchanged, with its optional fields (`build`, `setup`, `hosts`, `config`).
+- An attempt that started after a `setup` line carries that line, without
+  `type`, as `setup`; without one the setup of its invocation's provenance
+  applies.
 - A function entry carries the `reason` of its `function_end` when it is
   `not_implemented`.
 - The unit verdict is the verdict of the attempt with the highest `attempt`;
