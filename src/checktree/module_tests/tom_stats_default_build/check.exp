@@ -1,0 +1,266 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-2993: the statistics counters of the list library (CMake option ENABLE_TOM_STATS, compile
+# definition OCS_TOM_STATS) are for measuring only. In the default build no counting code may be
+# compiled and nothing may be written, even if OCS_TOM_STATS_DIR is set.
+#
+# -------- what is checked ----------------------------------------------------
+#
+# 1. sge_qmaster, the shared libraries that link the list library and the CULL module test binaries
+#    run below contain no symbol of the namespace ocs::tom::stats and not the string
+#    OCS_TOM_STATS_DIR (the getenv() of the exit handler, which exists only in detail/ocs_Stats.cc).
+#    Each binary must show symbols of ocs::tom at all: a stripped binary or one without the
+#    library would pass the first test without proving anything, so the check is unsupported then.
+#    A count that cannot be read fails the check.
+# 2. The CULL module tests run with OCS_TOM_STATS_DIR set to a fresh empty directory; they must
+#    pass, and the directory must stay empty.
+#
+# -------- the statistics build ----------------------------------------------
+#
+# A build with ENABLE_TOM_STATS=ON is recognised from $SGE_ROOT/util/build-info/<arch>.json
+# (option ENABLE_TOM_STATS), or, if that file is missing, from the statistics symbols themselves.
+# There the check is unsupported: it needs the default build. The statistics build is covered by
+# test_tom_core_stats in module_test_tom (MSR-03). A build-info file that says the option is off
+# while the binaries carry the symbols is the defect this check is there for, and fails.
+
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_version_range
+
+# the list library with its statistics option exists from 9.2.0 on
+set check_version_range "9.2.0"
+
+set check_name           "tom_stats_default_build"
+set check_category       "MODULE TESTBIN TOM VERIFIED"
+set check_description(0) "the default build has no list library statistics and writes no dumps (MSR-02)"
+
+# the binaries are taken from the installed $SGE_ROOT
+set check_needs          "init_core_system"
+
+set check_setup_function   tom_stats_db_setup
+set check_cleanup_function tom_stats_db_cleanup
+
+set check_functions {}
+lappend check_functions "tom_stats_db_no_symbols"
+lappend check_functions "tom_stats_db_module_tests_write_nothing"
+
+# the test cases of the RBAC specification each function performs (covers)
+# or verifies a precondition of (prepares), see doc/reports/format.md
+global check_test_cases
+set check_test_cases(tom_stats_db_no_symbols)                 {{MSR-02 covers}}
+set check_test_cases(tom_stats_db_module_tests_write_nothing) {{MSR-02 covers}}
+
+# the CULL module tests that run with OCS_TOM_STATS_DIR set: lists, hash tables, lookups,
+# descriptors and packing, the code paths that count in a statistics build; each runs in about
+# a second (test_tom_core_hash and test_tom_core_perf are long-running and left out)
+global tom_stats_db_module_tests
+set tom_stats_db_module_tests {test_tom_core_list test_tom_core_hash_keys test_tom_core_lookup
+                               test_tom_core_descr test_tom_core_pack_format test_tom_core_select_pack
+                               test_tom_core_lazy}
+
+global tom_stats_db_host tom_stats_db_arch tom_stats_db_stats_build tom_stats_db_dir
+set tom_stats_db_host        ""
+set tom_stats_db_arch        ""
+set tom_stats_db_stats_build ""
+set tom_stats_db_dir         ""
+
+## @brief Find the host and architecture of the binaries and read the build option
+#
+# The binaries are checked and run on the master host. tom_stats_db_stats_build is set to the
+# reason the check cannot run when the build information says ENABLE_TOM_STATS=ON, and stays empty
+# otherwise; a missing build information file is decided by the symbols in tom_stats_db_no_symbols.
+#
+# @return nothing
+proc tom_stats_db_setup {} {
+   get_current_cluster_config_array ts_config
+   global tom_stats_db_host tom_stats_db_arch tom_stats_db_stats_build
+
+   set tom_stats_db_host $ts_config(master_host)
+   set tom_stats_db_arch [resolve_arch $tom_stats_db_host]
+   set tom_stats_db_stats_build ""
+
+   set enabled [ocs_build_option $tom_stats_db_host "ENABLE_TOM_STATS" file]
+   if {$enabled eq "1"} {
+      set tom_stats_db_stats_build "needs the default build: $file says ENABLE_TOM_STATS=ON"
+   } elseif {$enabled eq ""} {
+      ts_log_fine "no build information with ENABLE_TOM_STATS in $file, the symbols decide"
+   }
+}
+
+## @brief Delete the dump directory if a function left it behind
+#
+# @return nothing
+proc tom_stats_db_cleanup {} {
+   global tom_stats_db_host tom_stats_db_dir
+
+   if {$tom_stats_db_dir ne "" && [remote_file_isdirectory $tom_stats_db_host $tom_stats_db_dir]} {
+      remote_delete_directory $tom_stats_db_host $tom_stats_db_dir
+   }
+   set tom_stats_db_dir ""
+}
+
+## @brief Count the list library symbols and the statistics traces in one binary
+#
+# @param host the host to run nm and grep on
+# @param binary the full path of the binary or shared library
+# @return list {tom stats env}: the number of nm lines naming ocs::tom, those naming
+#         ocs::tom::stats, and the occurrences of the string OCS_TOM_STATS_DIR; -1 for a count
+#         that could not be read
+proc tom_stats_db_count {host binary} {
+   global CHECK_USER
+
+   set counts {}
+   foreach pattern {" ocs::tom::" " ocs::tom::stats::"} {
+      # grep -c prints 0 and exits 1 if nothing matches, which is no error here
+      set output [start_remote_prog $host $CHECK_USER "nm" "-C $binary | grep -c '$pattern'"]
+      if {[regexp {(\d+)\s*$} [string trim $output] -> count]} {
+         lappend counts $count
+      } else {
+         ts_log_fine "nm -C $binary printed no count:\n$output"
+         lappend counts -1
+      }
+   }
+   set output [start_remote_prog $host $CHECK_USER "grep" "-c -a OCS_TOM_STATS_DIR $binary"]
+   if {[regexp {(\d+)\s*$} [string trim $output] -> count]} {
+      lappend counts $count
+   } else {
+      lappend counts -1
+   }
+   return $counts
+}
+
+## @brief Check that the binaries contain no statistics code of the list library
+#
+# Checks sge_qmaster, the shared libraries libdrmaa.so and libspoolc.so if they are installed,
+# and the CULL module test binaries; each of them links the list library statically.
+#
+# @return nothing; failures are reported with ts_log_severe, a statistics build with ts_log_config
+proc tom_stats_db_no_symbols {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER tom_stats_db_host tom_stats_db_arch tom_stats_db_stats_build
+   global tom_stats_db_module_tests
+
+   if {$tom_stats_db_stats_build ne ""} {
+      ts_log_config $tom_stats_db_stats_build
+      return
+   }
+   if {[get_binary_path $tom_stats_db_host "nm" 0] eq "nm"} {
+      ts_log_config "nm is not installed on host $tom_stats_db_host, the symbols cannot be read"
+      return
+   }
+
+   set root $ts_config(product_root)
+   set binaries [list "$root/bin/$tom_stats_db_arch/sge_qmaster"]
+   foreach lib {libdrmaa.so libspoolc.so} {
+      set path "$root/lib/$tom_stats_db_arch/$lib"
+      if {[is_remote_file $tom_stats_db_host $CHECK_USER $path]} {
+         lappend binaries $path
+      }
+   }
+   foreach test_bin $tom_stats_db_module_tests {
+      lappend binaries [get_test_path $test_bin $tom_stats_db_host]
+   }
+
+   set errors ""
+   set stripped ""
+   set with_stats ""
+   foreach binary $binaries {
+      if {![is_remote_file $tom_stats_db_host $CHECK_USER $binary]} {
+         append errors "$binary is not installed\n"
+         continue
+      }
+      lassign [tom_stats_db_count $tom_stats_db_host $binary] tom stats env
+      ts_log_fine "$binary: $tom ocs::tom symbols, $stats ocs::tom::stats symbols, $env times OCS_TOM_STATS_DIR"
+      if {$tom < 0 || $stats < 0 || $env < 0} {
+         append errors "$binary: the counts could not be read (nm or grep printed no number)\n"
+      } elseif {$tom == 0} {
+         append stripped "$binary shows no symbol of the list library (stripped?)\n"
+      } elseif {$stats != 0 || $env != 0} {
+         append with_stats "$binary contains statistics code: $stats ocs::tom::stats symbols, OCS_TOM_STATS_DIR $env times\n"
+      }
+   }
+
+   set info_file "$root/util/build-info/$tom_stats_db_arch.json"
+   if {$errors eq "" && $with_stats ne "" && ![is_remote_file $tom_stats_db_host $CHECK_USER $info_file]} {
+      # without build information the symbols are all there is to recognise a statistics build
+      ts_log_config "needs the default build: the binaries contain the statistics code of a build with ENABLE_TOM_STATS=ON"
+      set tom_stats_db_stats_build "needs the default build: statistics symbols found"
+      return
+   }
+   # with build information saying the option is off, statistics code is the defect this check is for
+   append errors $with_stats
+   if {$errors ne ""} {
+      ts_log_severe "the default build must contain no list library statistics:\n$errors"
+   } elseif {$stripped ne ""} {
+      ts_log_config "nothing can be concluded from binaries without a symbol table:\n$stripped"
+   }
+}
+
+## @brief Run the CULL module tests with OCS_TOM_STATS_DIR set and check that nothing is written
+#
+# Creates a fresh empty directory, runs each binary of tom_stats_db_module_tests with
+# OCS_TOM_STATS_DIR pointing to it, and checks that all of them pass and the directory is still
+# empty afterwards.
+#
+# @return nothing; failures are reported with ts_log_severe, a statistics build with ts_log_config
+proc tom_stats_db_module_tests_write_nothing {} {
+   global CHECK_USER tom_stats_db_host tom_stats_db_stats_build tom_stats_db_dir
+   global tom_stats_db_module_tests
+
+   if {$tom_stats_db_stats_build ne ""} {
+      ts_log_config $tom_stats_db_stats_build
+      return
+   }
+
+   set tom_stats_db_dir [get_tmp_directory_name $tom_stats_db_host "tom_stats" "dir"]
+   remote_file_mkdir $tom_stats_db_host $tom_stats_db_dir
+   set output [start_remote_prog $tom_stats_db_host $CHECK_USER "ls" "-A $tom_stats_db_dir"]
+   if {$prg_exit_state != 0 || [string trim $output] ne ""} {
+      ts_log_severe "the dump directory $tom_stats_db_dir is not a fresh empty directory:\n$output"
+      return
+   }
+
+   set errors ""
+   foreach test_bin $tom_stats_db_module_tests {
+      unset -nocomplain test_env
+      set test_env(OCS_TOM_STATS_DIR) $tom_stats_db_dir
+      set output [start_test_bin $test_bin "" $tom_stats_db_host $CHECK_USER prg_exit_state 300 test_env]
+      if {$prg_exit_state == 0} {
+         ts_log_fine "$test_bin ok"
+      } else {
+         append errors "module test $test_bin failed with OCS_TOM_STATS_DIR set (exit status $prg_exit_state):\n$output\n\n"
+      }
+   }
+
+   set output [start_remote_prog $tom_stats_db_host $CHECK_USER "ls" "-A $tom_stats_db_dir"]
+   if {$prg_exit_state != 0} {
+      append errors "cannot list the dump directory $tom_stats_db_dir:\n$output\n"
+   } elseif {[string trim $output] ne ""} {
+      append errors "the default build wrote into OCS_TOM_STATS_DIR $tom_stats_db_dir:\n$output\n"
+   }
+
+   if {$errors ne ""} {
+      ts_log_severe $errors
+   }
+}

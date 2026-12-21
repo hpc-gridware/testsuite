@@ -1,0 +1,322 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-2993: in a build with ENABLE_TOM_STATS=ON every process that counted something writes the
+# counters of the list library at exit to $OCS_TOM_STATS_DIR/<program>.<pid>.json, merged per
+# thread class (source/libs/tom/detail/ocs_Stats.cc).
+#
+# -------- what is done --------------------------------------------------------
+#
+# The qmaster is restarted with OCS_TOM_STATS_DIR pointing to a fresh directory, a few jobs are
+# submitted and queried by clients that have the variable set too, and the qmaster is shut down.
+# Then the dumps are read:
+# - every process wrote one dump: the file sge_qmaster.<pid>.json of the qmaster (pid read before
+#   the shutdown), at least one of a client, and no
+#   second file of one process (<program>.<pid>.<n>.json);
+# - the qmaster's dump attributes its counters to its thread classes: more than one class, among
+#   them the worker or the listener threads;
+# - hash tables freed (used and unused) never exceed the tables created, per field over all thread
+#   classes; the dump has no counter of the tables still alive at exit, so the balance is checked
+#   as an inequality, and the qmaster must have created tables at all.
+# Afterwards the qmaster is started again as usual.
+#
+# The exact counts of known list operations are checked by the module test test_tom_core_stats
+# (module_test_tom), which prepares this test case.
+#
+# In a default build (build information ENABLE_TOM_STATS false, or no statistics code in
+# sge_qmaster without build information) the check is unsupported: it needs the statistics build.
+
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_version_range
+
+set check_version_range "9.2.0"
+
+set check_name           "tom_stats_dumps"
+set check_category       "MODULE TOM VERIFIED"
+set check_description(0) "a statistics build writes one dump per process, by thread class (MSR-03)"
+
+set check_needs          "init_core_system"
+
+set check_setup_function   tom_stats_dumps_setup
+set check_cleanup_function tom_stats_dumps_cleanup
+
+set check_functions {}
+lappend check_functions "tom_stats_dumps_run"
+
+# the test cases of the RBAC specification each function performs (covers)
+# or verifies a precondition of (prepares), see doc/reports/format.md
+global check_test_cases
+set check_test_cases(tom_stats_dumps_run) {{MSR-03 covers}}
+
+global tom_stats_dumps_unsupported tom_stats_dumps_dir tom_stats_dumps_restart
+set tom_stats_dumps_unsupported ""
+set tom_stats_dumps_dir         ""
+set tom_stats_dumps_restart     0
+
+## @brief Decide from the build information whether this is a statistics build
+#
+# Sets tom_stats_dumps_unsupported to the reason the check cannot run, empty in a statistics build.
+# Without build information the string OCS_TOM_STATS_DIR in sge_qmaster decides, which only the
+# statistics code contains.
+#
+# @return nothing
+proc tom_stats_dumps_setup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER tom_stats_dumps_unsupported
+
+   set host $ts_config(master_host)
+   set tom_stats_dumps_unsupported ""
+   set enabled [ocs_build_option $host "ENABLE_TOM_STATS" file]
+   if {$enabled eq "0"} {
+      set tom_stats_dumps_unsupported "needs the statistics build: $file says ENABLE_TOM_STATS=OFF"
+   } elseif {$enabled eq ""} {
+      set qmaster "$ts_config(product_root)/bin/[resolve_arch $host]/sge_qmaster"
+      set output [start_remote_prog $host $CHECK_USER "grep" "-c -a OCS_TOM_STATS_DIR $qmaster"]
+      if {![regexp {^\s*([1-9]\d*)\s*$} $output]} {
+         set tom_stats_dumps_unsupported "needs the statistics build: no build information, and $qmaster has no statistics code"
+      }
+   }
+}
+
+## @brief Start the qmaster as usual again, remove the jobs and the dump directory
+#
+# @return nothing
+proc tom_stats_dumps_cleanup {} {
+   get_current_cluster_config_array ts_config
+   global tom_stats_dumps_dir tom_stats_dumps_restart
+
+   if {$tom_stats_dumps_restart} {
+      if {[is_qmaster_alive $ts_config(master_host) [get_qmaster_spool_dir]]} {
+         shutdown_qmaster
+      }
+      sleep_for_seconds 2
+      if {[startup_qmaster] != 0} {
+         ts_log_severe "the qmaster could not be started again without OCS_TOM_STATS_DIR"
+      } else {
+         set tom_stats_dumps_restart 0
+      }
+   }
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   if {$tom_stats_dumps_dir ne "" && [remote_file_isdirectory $ts_config(master_host) $tom_stats_dumps_dir]} {
+      remote_delete_directory $ts_config(master_host) $tom_stats_dumps_dir
+   }
+   set tom_stats_dumps_dir ""
+}
+
+## @brief Read a dump file and parse it
+#
+# @param host the host to read the file on
+# @param path the full path of the dump
+# @return the dump as a dict, "" if it cannot be read or parsed (reported with ts_log_severe)
+proc tom_stats_dumps_read {host path} {
+   global CHECK_USER
+
+   set text [start_remote_prog $host $CHECK_USER "cat" $path]
+   if {$prg_exit_state != 0 || [catch {set dump [::json::json2dict $text]} err]} {
+      ts_log_severe "the dump $path cannot be read as JSON:\n$text"
+      return ""
+   }
+   return $dump
+}
+
+## @brief Run the cluster with OCS_TOM_STATS_DIR set and check the dumps it writes
+#
+# @return nothing; failures are reported with ts_log_severe, a default build with ts_log_config
+proc tom_stats_dumps_run {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER tom_stats_dumps_unsupported tom_stats_dumps_dir tom_stats_dumps_restart
+
+   if {$tom_stats_dumps_unsupported ne ""} {
+      ts_log_config $tom_stats_dumps_unsupported
+      return
+   }
+
+   set host $ts_config(master_host)
+   set tom_stats_dumps_dir [get_tmp_directory_name $host "tom_stats" "dir"]
+   # the qmaster writes as the admin user, which need not be the user running the check
+   remote_file_mkdir $host $tom_stats_dumps_dir "" "1777"
+
+   # the qmaster with the statistics directory
+   set tom_stats_dumps_restart 1
+   if {[shutdown_qmaster] != 0} {
+      ts_log_severe "the qmaster could not be shut down for the restart with OCS_TOM_STATS_DIR"
+      return
+   }
+   sleep_for_seconds 2
+   set qmaster_env(OCS_TOM_STATS_DIR) $tom_stats_dumps_dir
+   if {[startup_qmaster 1 qmaster_env] != 0} {
+      ts_log_severe "the qmaster did not start with OCS_TOM_STATS_DIR set"
+      return
+   }
+
+   # clients with the statistics directory: submit and query a few jobs
+   set client_env(OCS_TOM_STATS_DIR) $tom_stats_dumps_dir
+   set clients 0
+   for {set i 0} {$i < 3} {incr i} {
+      set output [start_sge_bin "qsub" "-b y -o /dev/null -j y sleep 2" $host $CHECK_USER prg_exit_state 60 "" "bin" output_lines client_env]
+      incr clients
+      if {$prg_exit_state != 0} {
+         ts_log_severe "qsub with OCS_TOM_STATS_DIR set failed:\n$output"
+         return
+      }
+   }
+   foreach {bin args} {qstat "-f" qstat "-u '*'" qconf "-sql"} {
+      set output [start_sge_bin $bin $args $host $CHECK_USER prg_exit_state 60 "" "bin" output_lines client_env]
+      incr clients
+      if {$prg_exit_state != 0} {
+         ts_log_severe "$bin $args with OCS_TOM_STATS_DIR set failed:\n$output"
+         return
+      }
+   }
+   wait_for_end_of_all_jobs 120
+
+   # the qmaster writes its dump at exit, named after its pid; a dump of another sge_qmaster
+   # process (e.g. the parent before daemonizing) is no second dump of the qmaster
+   set qmaster_pid [string trim [get_qmaster_pid]]
+   if {![string is integer -strict $qmaster_pid] || $qmaster_pid <= 0} {
+      ts_log_severe "the pid of the qmaster cannot be read: $qmaster_pid"
+      return
+   }
+   set qmaster_dump "sge_qmaster.$qmaster_pid.json"
+   if {[shutdown_qmaster] != 0} {
+      ts_log_severe "the qmaster with OCS_TOM_STATS_DIR set could not be shut down"
+      return
+   }
+   set qmaster_dumps {}
+   set end [expr {[clock seconds] + 60}]
+   while {[clock seconds] < $end} {
+      set listing [start_remote_prog $host $CHECK_USER "ls" "-1 $tom_stats_dumps_dir"]
+      set files [lsort [split [string trim $listing] "\n"]]
+      set qmaster_dumps [lsearch -all -inline -glob $files "sge_qmaster.$qmaster_pid.*"]
+      if {[llength $qmaster_dumps] > 0} {
+         break
+      }
+      after 1000
+   }
+   ts_log_fine "dumps: $files"
+   if {[startup_qmaster] != 0} {
+      ts_log_severe "the qmaster could not be started again without OCS_TOM_STATS_DIR"
+      return
+   }
+   set tom_stats_dumps_restart 0
+
+   # one dump per process
+   set errors ""
+   set client_dumps {}
+   foreach file $files {
+      if {[regexp {^(.+)\.(\d+)\.(\d+)\.json$} $file -> program pid n]} {
+         append errors "$file: a second dump of process $pid ($program)\n"
+      } elseif {[regexp {^(.+)\.(\d+)\.json$} $file -> program pid]} {
+         if {[lsearch -exact {qsub qstat qconf} $program] >= 0} {
+            lappend client_dumps $file
+         }
+      } else {
+         append errors "$file: not a dump name <program>.<pid>.json\n"
+      }
+   }
+   if {$qmaster_dumps ne [list $qmaster_dump]} {
+      append errors "expected the one dump $qmaster_dump of the qmaster, found: $qmaster_dumps\n"
+   }
+   if {[llength $client_dumps] == 0} {
+      append errors "none of the $clients client processes wrote a dump\n"
+   }
+   if {$errors ne ""} {
+      ts_log_severe "the dumps in $tom_stats_dumps_dir are not one per process:\n$errors"
+      return
+   }
+
+   # the client dumps are well formed and name their program
+   foreach file $client_dumps {
+      set dump [tom_stats_dumps_read $host "$tom_stats_dumps_dir/$file"]
+      if {$dump eq ""} {
+         return
+      }
+      set program [lindex [split $file "."] 0]
+      if {![dict exists $dump program] || [dict get $dump program] ne $program || ![dict exists $dump threads]} {
+         append errors "$file: no program $program or no threads in the dump\n"
+      }
+   }
+
+   # the qmaster's dump: thread classes and the balance of the hash tables
+   set file $qmaster_dump
+   set dump [tom_stats_dumps_read $host "$tom_stats_dumps_dir/$file"]
+   if {$dump eq ""} {
+      return
+   }
+   if {![dict exists $dump threads]} {
+      ts_log_severe "$file has no threads:\n$dump"
+      return
+   }
+   set threads [dict get $dump threads]
+   set classes [dict keys $threads]
+   ts_log_fine "thread classes of sge_qmaster: $classes"
+   if {[llength $classes] < 2 ||
+       ([lsearch -exact $classes "worker"] < 0 && [lsearch -exact $classes "listener"] < 0)} {
+      append errors "$file does not attribute its counters to the thread classes of the qmaster: $classes\n"
+   }
+
+   # per field over all classes: created, freed after a lookup, freed unused
+   set created_total 0
+   foreach class $classes {
+      if {![dict exists $threads $class fields]} {
+         continue
+      }
+      dict for {type fields} [dict get $threads $class fields] {
+         dict for {field counters} $fields {
+            foreach counter {hash_create hash_free_used hash_free_unused} {
+               if {[dict exists $counters $counter]} {
+                  set value [dict get $counters $counter]
+                  if {[info exists sum($field,$counter)]} {
+                     incr sum($field,$counter) $value
+                  } else {
+                     set sum($field,$counter) $value
+                  }
+               }
+            }
+         }
+      }
+   }
+   foreach key [array names sum "*,hash_create"] {
+      incr created_total $sum($key)
+   }
+   foreach key [array names sum] {
+      set field [lindex [split $key ","] 0]
+      set created [expr {[info exists sum($field,hash_create)] ? $sum($field,hash_create) : 0}]
+      set used [expr {[info exists sum($field,hash_free_used)] ? $sum($field,hash_free_used) : 0}]
+      set unused [expr {[info exists sum($field,hash_free_unused)] ? $sum($field,hash_free_unused) : 0}]
+      if {$used + $unused > $created && ![info exists reported($field)]} {
+         set reported($field) 1
+         append errors "$file: field $field has $created tables created but [expr {$used + $unused}] freed ($used used, $unused unused)\n"
+      }
+   }
+   ts_log_fine "sge_qmaster created $created_total hash tables"
+   if {$created_total == 0} {
+      append errors "$file counts no hash table created\n"
+   }
+
+   if {$errors ne ""} {
+      ts_log_severe "the dumps of the statistics build are not as expected:\n$errors"
+   }
+}

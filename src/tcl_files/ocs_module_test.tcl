@@ -46,7 +46,14 @@ set module_tests_with_report {test_comm_xml_parse test_comm_loopback test_sgeobj
                               test_comm_compare_hosts test_common_procfs test_uti_output_buffer
                               test_comm_host_list test_spool_duplicates
                               test_comm_string_list test_cl_parameter_list test_cl_util
-                              test_cl_thread test_cl_thread_list test_uti_lock_fifo_batch}
+                              test_cl_thread test_cl_thread_list test_uti_lock_fifo_batch
+                              test_tom_core_stats}
+
+global module_tests_build_option
+# The binaries that only a build with a CMake option that is off by default builds and installs,
+# as {binary option ...}. A level running one of them on a build without the option is reported
+# unsupported by ocs_module_test_setup_level, not failed.
+set module_tests_build_option {test_tom_core_stats ENABLE_TOM_STATS}
 
 ## @brief Leave out the levels whose binary the version of the cluster does not have
 #
@@ -73,6 +80,77 @@ proc ocs_module_test_set_version_ranges {module_tests} {
       }
       incr level
    }
+}
+
+## @brief Read a boolean CMake option from the build information of a host's architecture
+#
+# The build writes $SGE_ROOT/util/build-info/<arch>.json (CS-3664) with the effective options, e.g.
+# "ENABLE_TOM_STATS": false. An older installation has no such file.
+#
+# @param host the host whose architecture's build is asked for
+# @param option the CMake option, e.g. ENABLE_TOM_STATS
+# @param file_var optional: name of a variable in the caller that receives the path of the file
+# @return 1 if the option is on, 0 if it is off, "" if there is no build information or it does
+#         not name the option
+proc ocs_build_option {host option {file_var ""}} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   if {$file_var ne ""} {
+      upvar $file_var file
+   }
+   set file "$ts_config(product_root)/util/build-info/[resolve_arch $host].json"
+   if {![is_remote_file $host $CHECK_USER $file]} {
+      return ""
+   }
+   set output [start_remote_prog $host $CHECK_USER "cat" $file]
+   if {[regexp "\"$option\":\\s*(true|false)" $output -> value]} {
+      return [expr {$value eq "true" ? 1 : 0}]
+   }
+   return ""
+}
+
+## @brief Report the current level unsupported if its binary needs a build option that is off
+#
+# For a binary listed in module_tests_build_option, decided per suited host (the binary runs on
+# every one of them, and each architecture has a build of its own):
+# - the build information says the option is off: the level is unsupported (ts_log_config);
+# - the option is on, but the binary is not installed: an installation problem, the level fails
+#   (ts_log_severe);
+# - there is no build information: a binary that is not installed means the option was off,
+#   unsupported.
+# This is the setup level function of a module test check (check_setup_level_function), the one
+# place where ts_log_config is allowed, see the comment in ocs_module_test_run_level. Any other
+# binary costs no remote call here.
+#
+# @param module_tests list of {binary min_version needs_gcs max_version args}, indexed by level
+# @return 99 if the binary of the level is not built in this build, otherwise 0
+proc ocs_module_test_setup_level {module_tests} {
+   global CHECK_ACT_LEVEL CHECK_USER
+   global module_tests_build_option
+
+   set module_test [lindex [lindex $module_tests $CHECK_ACT_LEVEL] 0]
+   if {$module_test eq "" || ![dict exists $module_tests_build_option $module_test]} {
+      return 0
+   }
+   set option [dict get $module_tests_build_option $module_test]
+   foreach host [host_conf_get_suited_hosts] {
+      set test_bin [get_test_path $module_test $host]
+      set enabled [ocs_build_option $host $option info_file]
+      if {$enabled eq "0"} {
+         ts_log_config "$module_test is built only with $option=ON, the build for host $host has it off ($info_file)"
+         return 99
+      }
+      if {![is_remote_file $host $CHECK_USER $test_bin]} {
+         if {$enabled eq "1"} {
+            ts_log_severe "the build for host $host has $option=ON ($info_file), but $test_bin is not installed"
+            return 0
+         }
+         ts_log_config "$module_test is built only with $option=ON, this build has no build information and no $test_bin"
+         return 99
+      }
+   }
+   return 0
 }
 
 ## @brief Run the one module test binary the current level selects from a list
@@ -117,7 +195,8 @@ proc ocs_module_test_run_level {module_tests} {
    # returns 99 (check.exp: "setup_ret == 99 ... this means there was no
    # ts_log_config"). If a level should report "unsupported" rather than simply
    # be logged as skipped, add a check_setup_level_function that does both --
-   # do not call ts_log_config from here.
+   # do not call ts_log_config from here. ocs_module_test_setup_level is such a
+   # function for the binaries of module_tests_build_option.
    # ------------------------------------------------------------------------
    if {$min_version ne "" && ![is_version_in_range $min_version]} {
       ts_log_info "$module_test needs version $min_version or newer - skipped"
