@@ -63,6 +63,7 @@ lappend check_functions "qmake_sequential"
 lappend check_functions "qmake_parallel"
 lappend check_functions "qmake_flags"
 lappend check_functions "qmake_recursive"
+lappend check_functions "qmake_fragments"
 lappend check_functions "qmake_rreq"         ;# only for dynamic allocation mode
 
 # -------- local test procedures -----------------------------------------------
@@ -288,6 +289,7 @@ proc qmake_monitor {scenario id check_vars_name {parallel 0}} {
                      "MFLAGS=*" -
                      "MAKEOVERRIDES=*" -
                      "QMAKE_TEST=*" - 
+                     "FRAGMENT_*=*" -
                      "QMAKE_MAKEFILE_VARIABLE=*" {
                         set pos [string first "=" $line]
                         set variable [string range $line 0 [expr $pos - 1]]
@@ -386,6 +388,35 @@ proc qmake_recursive {} {
 
    set id [qmake_submit 4 recursive]
    qmake_monitor qmake_recursive $id check_vars 1
+   qmake_close_channel $id
+}
+
+##
+# @brief Shell fragments in the recipes of a Makefile
+#
+# Makefiles commonly use command lists, conditional execution, variables, command
+# substitution, quoting, redirection, subshells and continued lines in their recipes.
+# The make tasks have to run them as the shell does, also when qmake starts them
+# remotely. Every target of the fragments target prints the result of its fragment,
+# the targets run in parallel.
+proc qmake_fragments {} {
+   set check_vars(FRAGMENT_SEMICOLON)      "semicolon"
+   set check_vars(FRAGMENT_AND)            "and"
+   set check_vars(FRAGMENT_OR)             "or"
+   set check_vars(FRAGMENT_VARIABLE)       "variable variables"
+   set check_vars(FRAGMENT_SUBST)          "SUBST"
+   set check_vars(FRAGMENT_BACKTICK)       "backtick"
+   set check_vars(FRAGMENT_SINGLE_QUOTE)   "\$HOME;a  b"
+   set check_vars(FRAGMENT_DOUBLE_QUOTE)   "double 'q' double"
+   set check_vars(FRAGMENT_REDIRECT)       "redirect"
+   set check_vars(FRAGMENT_STDERR)         "merged"
+   set check_vars(FRAGMENT_SUBSHELL_INNER) "inner"
+   set check_vars(FRAGMENT_SUBSHELL_OUTER) "outer"
+   set check_vars(FRAGMENT_CONTINUATION)   "continued line"
+   set check_vars(FRAGMENT_CD)             "cd"
+
+   set id [qmake_submit 4 fragments]
+   qmake_monitor qmake_fragments $id check_vars
    qmake_close_channel $id
 }
 
