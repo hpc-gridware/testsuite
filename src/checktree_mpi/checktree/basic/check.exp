@@ -71,8 +71,15 @@ proc mpi_basic_setup {} {
    get_ckpt_list mpi_basic_backup(ckpt_list)
 
    # create a test queue
-   # @todo CS-1157 can be reproduced by setting slots to 4
-   set q(slots) 8
+   # With 4 slots per queue instance, the 8-slot job cannot run on one host alone, so
+   # mpi_basic_restart has to restart it on its former slave hosts after the migration.
+   # Before 9.1.10 such a job stayed pending (CS-1157), so older versions get 8 slots,
+   # which lets the scheduler place the restarted job on its master host alone.
+   if {[is_version_in_range "9.1.10"]} {
+      set q(slots) 4
+   } else {
+      set q(slots) 8
+   }
    add_queue "mpi.q" [get_all_hosts_hostgroup] q
 
    # create the example's checkpointing environment and add it to the queue
