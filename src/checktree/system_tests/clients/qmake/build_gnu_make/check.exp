@@ -1,0 +1,424 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_need_running_system
+global check_version_range
+
+set check_root_access_needs "no"
+# an automake generated Makefile cannot be built before 9.1.10, qmake put a
+# MAKE_VERSION with newlines into the recipes
+set check_version_range "9.1.10"
+
+# define test's name and run level descriptions
+set check_name            "build_gnu_make"
+set check_category        "QMAKE PARALLEL VERIFIED"
+set check_description(0)  "Build GNU make with qmake as non gridified GNU make"
+set check_description(1)  "Build GNU make with qmake in static allocation mode"
+set check_description(2)  "Build GNU make with qmake in dynamic allocation mode"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function build_gnu_make_setup
+set check_setup_level_function build_gnu_make_setup_level
+set check_cleanup_level_function build_gnu_make_cleanup_level
+set check_cleanup_function build_gnu_make_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "build_gnu_make_build"
+
+# -------- local test procedures: initialization------------------------------
+
+##
+# @brief Select the build hosts, download and configure the latest GNU make
+#
+# The build hosts are the largest group of exec hosts with the same OS which have a
+# working C compiler and make. The latest GNU make release is downloaded into a
+# directory in the results directory, which all build hosts can access, and configured
+# there with cc_trace.sh as C compiler. The build may use 2 tasks per core of the build
+# hosts, but not more than 8 in total, so clusters of virtual machines on a single
+# machine are not overloaded.
+#
+# @return 99 if no host can build GNU make or if GNU make cannot be downloaded
+proc build_gnu_make_setup {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER CHECK_ACTUAL_TEST_PATH
+   global build_gnu_make_hosts build_gnu_make_qmake_host build_gnu_make_cores
+   global build_gnu_make_dir build_gnu_make_src build_gnu_make_version
+   global build_gnu_make_tasks build_gnu_make_local_tasks build_gnu_make_slots_backup
+
+   set url "https://ftp.gnu.org/gnu/make"
+   set helper "$CHECK_ACTUAL_TEST_PATH/gnu_make_helper.sh"
+   set max_tasks 8
+   set tasks_per_core 2
+
+   # find the hosts which can build GNU make, grouped by their OS
+   unset -nocomplain build_gnu_make_cores groups fetch_tool
+   foreach host $ts_config(execd_nodes) {
+      set output [start_remote_prog $host $CHECK_USER $helper "probe"]
+      unset -nocomplain probe
+      foreach line [split $output "\n"] {
+         if {[regexp {^PROBE_([A-Z]+)=(.*)$} [string trim $line] all key value]} {
+            set probe($key) $value
+         }
+      }
+      if {$prg_exit_state != 0 || ![info exists probe(FETCH)]} {
+         ts_log_fine "$host: probe failed: $output"
+         continue
+      }
+      if {$probe(CC) ne "ok" || $probe(MAKE) ne "ok"} {
+         ts_log_fine "$host: C compiler $probe(CC), make $probe(MAKE), cannot build GNU make"
+         continue
+      }
+      ts_log_fine "$host: $probe(OS), $probe(CORES) cores, download with $probe(FETCH)"
+      lappend groups($probe(OS)) $host
+      set build_gnu_make_cores($host) $probe(CORES)
+      set fetch_tool($host) $probe(FETCH)
+   }
+   if {![info exists groups]} {
+      ts_log_config "no exec host has a working C compiler and make"
+      return 99
+   }
+
+   # the largest group of hosts with the same OS builds, with equal size the one with more cores
+   set best_os ""
+   foreach os [lsort [array names groups]] {
+      set cores 0
+      foreach host $groups($os) {
+         incr cores $build_gnu_make_cores($host)
+      }
+      set size [llength $groups($os)]
+      if {$best_os eq "" || $size > $best_size || ($size == $best_size && $cores > $best_cores)} {
+         set best_os $os
+         set best_size $size
+         set best_cores $cores
+      }
+   }
+   set build_gnu_make_hosts [lsort $groups($best_os)]
+   ts_log_fine "build hosts ($best_os): $build_gnu_make_hosts"
+
+   # qmake runs on a build host which can download
+   set build_gnu_make_qmake_host ""
+   foreach host $build_gnu_make_hosts {
+      if {$fetch_tool($host) ne "none"} {
+         set build_gnu_make_qmake_host $host
+         break
+      }
+   }
+   if {$build_gnu_make_qmake_host eq ""} {
+      ts_log_config "none of the build hosts $build_gnu_make_hosts has curl or wget"
+      return 99
+   }
+   set qmake_host $build_gnu_make_qmake_host
+
+   # the latest release, the versions are compared numerically
+   set output [start_remote_prog $qmake_host $CHECK_USER $helper "list $url/" prg_exit_state \
+                  120 0 "" "" 1 1 0 0]
+   set build_gnu_make_version ""
+   foreach line [split $output "\n"] {
+      if {[regexp {GNU_MAKE_TAR_FILE=make-([0-9.]+)\.tar\.gz} $line all version]} {
+         if {$build_gnu_make_version eq "" ||
+             [package vcompare $version $build_gnu_make_version] > 0} {
+            set build_gnu_make_version $version
+         }
+      }
+   }
+   if {$prg_exit_state != 0 || $build_gnu_make_version eq ""} {
+      ts_log_config "$qmake_host cannot get the GNU make releases from $url:\n$output"
+      return 99
+   }
+   set tar_file "make-$build_gnu_make_version.tar.gz"
+   ts_log_fine "latest GNU make release is $build_gnu_make_version"
+
+   # download and extract it into a directory which all build hosts can access
+   set build_gnu_make_dir [get_tmp_directory_name $qmake_host "build_gnu_make" "src"]
+   remote_file_mkdir $qmake_host $build_gnu_make_dir
+   set output [start_remote_prog $qmake_host $CHECK_USER $helper \
+                  "fetch $url $tar_file $build_gnu_make_dir" prg_exit_state 600 0 "" "" 1 1 0 0]
+   if {$prg_exit_state != 0} {
+      ts_log_config "$qmake_host cannot download $url/$tar_file:\n$output"
+      return 99
+   }
+   set build_gnu_make_src "$build_gnu_make_dir/make-$build_gnu_make_version"
+
+   # configure once, every run level builds from the configured sources
+   set output [start_remote_prog $qmake_host $CHECK_USER "$build_gnu_make_src/configure" \
+                  "--disable-nls CC=$CHECK_ACTUAL_TEST_PATH/cc_trace.sh" prg_exit_state 900 0 \
+                  $build_gnu_make_src]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "configure of GNU make $build_gnu_make_version failed:\n$output"
+   }
+
+   # 2 tasks per core, at most 8 in total
+   set build_gnu_make_tasks 0
+   set slots "1"
+   foreach host $build_gnu_make_hosts {
+      set host_tasks [expr {$tasks_per_core * $build_gnu_make_cores($host)}]
+      incr build_gnu_make_tasks $host_tasks
+      append slots ",\[$host=$host_tasks\]"
+   }
+   if {$build_gnu_make_tasks > $max_tasks} {
+      set build_gnu_make_tasks $max_tasks
+   }
+   set build_gnu_make_local_tasks [expr {$tasks_per_core * $build_gnu_make_cores($qmake_host)}]
+   if {$build_gnu_make_local_tasks > $max_tasks} {
+      set build_gnu_make_local_tasks $max_tasks
+   }
+   ts_log_fine "$build_gnu_make_tasks tasks in the cluster, $build_gnu_make_local_tasks locally"
+
+   # the build hosts get more slots than cores
+   setup_host_slots_for_binding $build_gnu_make_hosts build_gnu_make_slots_backup
+
+   set pe(slots)              $build_gnu_make_tasks
+   set pe(user_lists)         "NONE"
+   set pe(xuser_lists)        "NONE"
+   set pe(start_proc_args)    "NONE"
+   set pe(stop_proc_args)     "NONE"
+   set pe(allocation_rule)    "\$round_robin"
+   set pe(control_slaves)     "TRUE"
+   set pe(job_is_first_task)  "FALSE"
+   add_pe "gnu_make.pe" pe
+
+   set queue(slots)           $slots
+   set queue(load_thresholds) "NONE"
+   set queue(pe_list)         "gnu_make.pe"
+   add_queue "gnu_make.q" $build_gnu_make_hosts queue
+}
+
+##
+# @brief Set the qmake options of the run level and remove the results of the last build
+proc build_gnu_make_setup_level {} {
+   global CHECK_ACT_LEVEL CHECK_USER
+   global build_gnu_make_qmake_host build_gnu_make_src
+   global build_gnu_make_tasks build_gnu_make_local_tasks build_gnu_make_options
+
+   set sge_options "-q gnu_make.q -cwd -v PATH -v QMAKE_BUILD_TRACE=1"
+   switch -- $CHECK_ACT_LEVEL {
+      0 {
+         set build_gnu_make_options "-j $build_gnu_make_local_tasks all"
+      }
+      1 {
+         set build_gnu_make_options "-pe gnu_make.pe $build_gnu_make_tasks $sge_options -- all"
+      }
+      2 {
+         set build_gnu_make_options "$sge_options -- -j $build_gnu_make_tasks all"
+      }
+   }
+
+   set output [start_remote_prog $build_gnu_make_qmake_host $CHECK_USER "make" "clean" \
+                  prg_exit_state 300 0 $build_gnu_make_src]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "make clean failed:\n$output"
+   }
+}
+
+proc build_gnu_make_cleanup_level {} {
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+}
+
+proc build_gnu_make_cleanup {} {
+   global build_gnu_make_hosts build_gnu_make_qmake_host build_gnu_make_cores
+   global build_gnu_make_dir build_gnu_make_src build_gnu_make_version
+   global build_gnu_make_tasks build_gnu_make_local_tasks build_gnu_make_slots_backup
+   global build_gnu_make_options
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+
+   if {[info exists build_gnu_make_tasks]} {
+      del_queue "gnu_make.q" "" 0 1
+      del_pe "gnu_make.pe"
+      cleanup_host_slots_for_binding build_gnu_make_slots_backup
+   }
+   if {[info exists build_gnu_make_dir] &&
+       [remote_file_isdirectory $build_gnu_make_qmake_host $build_gnu_make_dir] == 1} {
+      remote_delete_directory $build_gnu_make_qmake_host $build_gnu_make_dir
+   }
+
+   unset -nocomplain build_gnu_make_hosts build_gnu_make_qmake_host build_gnu_make_cores
+   unset -nocomplain build_gnu_make_dir build_gnu_make_src build_gnu_make_version
+   unset -nocomplain build_gnu_make_tasks build_gnu_make_local_tasks build_gnu_make_options
+}
+
+# -------- local test procedures: helpers ------------------------------------
+
+##
+# @brief Short form of a host name
+#
+# @param host the host name, possibly fully qualified
+# @return the host name up to the first dot
+proc build_gnu_make_short_host {host} {
+   return [lindex [split $host "."] 0]
+}
+
+##
+# @brief Check where the compiler tasks of the build ran
+#
+# Without the cluster all compiler calls run on the qmake host outside of a job.
+# In static allocation mode they run as tasks of one parallel job, on more than one
+# host when there is more than one build host. In dynamic allocation mode every
+# compiler call is a job of its own.
+#
+# @param tasks list of {host job} pairs, one per compiler call
+proc build_gnu_make_verify_tasks {tasks} {
+   global CHECK_ACT_LEVEL
+   global build_gnu_make_hosts build_gnu_make_qmake_host
+
+   if {[llength $tasks] == 0} {
+      ts_log_severe "level $CHECK_ACT_LEVEL: the build called the C compiler cc_trace.sh not once"
+      return
+   }
+
+   set hosts {}
+   set jobs {}
+   foreach task $tasks {
+      lappend hosts [build_gnu_make_short_host [lindex $task 0]]
+      lappend jobs [lindex $task 1]
+   }
+   set hosts [lsort -unique $hosts]
+   set jobs [lsort -unique $jobs]
+   ts_log_fine "level $CHECK_ACT_LEVEL: [llength $tasks] compiler tasks on hosts $hosts\
+                in jobs $jobs"
+
+   switch -- $CHECK_ACT_LEVEL {
+      0 {
+         set qmake_host [build_gnu_make_short_host $build_gnu_make_qmake_host]
+         if {$jobs ne "none" || $hosts ne $qmake_host} {
+            ts_log_severe "without the cluster all compiler tasks should run on $qmake_host\
+                           outside of a job, but they ran on hosts $hosts in jobs $jobs"
+         }
+      }
+      1 {
+         if {[llength $jobs] != 1 || $jobs eq "none"} {
+            ts_log_severe "in static allocation mode all compiler tasks should run in one\
+                           parallel job, but they ran in jobs $jobs"
+         }
+         if {[llength $build_gnu_make_hosts] > 1 && [llength $hosts] < 2} {
+            ts_log_severe "in static allocation mode the compiler tasks should run on several of\
+                           the build hosts $build_gnu_make_hosts, but they ran on $hosts only"
+         }
+      }
+      2 {
+         if {[lsearch -exact $jobs "none"] >= 0 || [llength $jobs] < 2} {
+            ts_log_severe "in dynamic allocation mode every compiler task should be a job of its\
+                           own, but they ran in jobs $jobs"
+         }
+      }
+   }
+}
+
+# -------- local test procedures: tests --------------------------------------
+
+##
+# @brief Build GNU make with qmake
+#
+# Runs qmake in the configured GNU make sources with the options of the run level and
+# checks that the build succeeds, that the built make reports the downloaded version and
+# that the compiler tasks ran where the run level expects them.
+proc build_gnu_make_build {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_ACT_LEVEL CHECK_USER
+   global build_gnu_make_qmake_host build_gnu_make_src build_gnu_make_version
+   global build_gnu_make_options
+
+   set qmake_host $build_gnu_make_qmake_host
+   set qmake "$ts_config(product_root)/bin/[resolve_arch $qmake_host]/qmake"
+   set build_env(QMAKE_BUILD_TRACE) 1
+
+   ts_log_fine "$qmake_host: qmake $build_gnu_make_options"
+   set id [open_remote_spawn_process $qmake_host $CHECK_USER $qmake $build_gnu_make_options 0 \
+              $build_gnu_make_src build_env]
+   if {$id eq ""} {
+      ts_log_severe "cannot start qmake on $qmake_host"
+      return
+   }
+   set sp_id [lindex $id 1]
+
+   set exit_status -1
+   set tasks {}
+   set last_lines {}
+   set done 0
+   set timeout 600
+   expect {
+      -i $sp_id full_buffer {
+         ts_log_severe "expect full_buffer error"
+      }
+      -i $sp_id timeout {
+         ts_log_severe "no output from qmake within $timeout seconds"
+      }
+      -i $sp_id eof {
+         ts_log_severe "got eof from qmake"
+      }
+      -i $sp_id "?*\n" {
+         foreach line [split $expect_out(0,string) "\n"] {
+            set line [string trim $line]
+            if {$line eq ""} {
+               continue
+            }
+            if {[regexp {_exit_status_:\((-?[0-9]+)\)} $line all exit_status]} {
+               set done 1
+               break
+            }
+            if {[regexp {QMAKE_BUILD_TASK host=(\S+) job=(\S+)} $line all host job]} {
+               lappend tasks [list $host $job]
+               continue
+            }
+            ts_log_finer $line
+            lappend last_lines $line
+            if {[llength $last_lines] > 30} {
+               set last_lines [lrange $last_lines 1 end]
+            }
+         }
+         if {!$done} {
+            exp_continue
+         }
+      }
+   }
+   close_spawn_process $id
+
+   if {$exit_status != 0} {
+      ts_log_severe "qmake $build_gnu_make_options failed with exit status $exit_status:\n\
+                     [join $last_lines "\n"]"
+      return
+   }
+
+   # the last task may have linked make on another host, wait until the qmake host sees it
+   if {[wait_for_remote_file $qmake_host $CHECK_USER "$build_gnu_make_src/make" 60] != 0} {
+      return
+   }
+   set output [start_remote_prog $qmake_host $CHECK_USER "$build_gnu_make_src/make" "--version" \
+                  prg_exit_state 60 0 $build_gnu_make_src]
+   if {$prg_exit_state != 0 || [string first "GNU Make $build_gnu_make_version" $output] < 0} {
+      ts_log_severe "the built make should report version $build_gnu_make_version, but\
+                     make --version exited with $prg_exit_state:\n$output"
+   }
+
+   build_gnu_make_verify_tasks $tasks
+}
