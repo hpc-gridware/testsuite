@@ -26,7 +26,7 @@ global check_needs
 global check_functions
 global check_version_range
 
-set check_version_range {"9.0.6" "9.2.0"}
+set check_version_range "9.0.6"
 
 # define test's name and run level descriptions
 set check_name            "issue_1059"
@@ -46,10 +46,20 @@ lappend check_functions "issue_1059_test"
 
 # -------- local test procedures: initialization------------------------------
 
+## @brief Create the PE, 3 queues on 3 hosts, raise the slots of the hosts, enable schedd_job_info
+#
+# @return 99 if the tcllib json package needed from 9.2 on is missing, else nothing (success)
 proc issue_1059_setup {} {
    get_current_cluster_config_array ts_config
    global issue_1059_hosts issue_1059_backup
    global host_config_backup
+   global CHECK_HAVE_JSON
+
+   # from 9.2 on the check parses the JSON output of qstat
+   if {[is_version_in_range "9.2.0"] && (![info exists CHECK_HAVE_JSON] || !$CHECK_HAVE_JSON)} {
+      ts_log_config "the tcllib json package is missing, it is needed to parse qstat -fmt json"
+      return 99
+   }
 
    # we use 3 hosts and 3 queue instances per host
    set issue_1059_hosts [host_conf_get_suited_hosts 3]
@@ -137,6 +147,145 @@ proc issue_1059_check_queue_order {} {
    return $ret
 }
 
+## @brief Read the granted destination identifier list of a job from qstat -fmt json -j
+#
+# The JSON output lists the queue instances of an array task in granted_queue_list in the order of
+# the job's granted destination identifier list (gdil). The host is the part of the queue instance
+# name after the "@".
+#
+# @param job_id the job id
+# @param hosts_var name of a variable that gets the host of every gdil entry, in gdil order
+# @param slots_var name of a variable that gets the sum of the slots of all gdil entries
+# @return 1 on success, 0 if the output cannot be read (an error was raised)
+proc issue_1059_read_gdil_hosts {job_id hosts_var slots_var} {
+   upvar $hosts_var hosts
+   upvar $slots_var slots
+
+   set hosts {}
+   set slots 0
+   set output [start_sge_bin "qstat" "-fmt json -j $job_id"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qstat -fmt json -j $job_id failed:\n$output"
+      return 0
+   }
+   if {[catch {set object [::json::json2dict $output]} err]} {
+      ts_log_severe "cannot parse the qstat -fmt json -j $job_id output: $err\n$output"
+      return 0
+   }
+
+   set tasks 0
+   if {[dict exists $object jobs]} {
+      foreach job [dict get $object jobs] {
+         if {![dict exists $job job_number] || [dict get $job job_number] != $job_id} {
+            continue
+         }
+         if {![dict exists $job array_tasks]} {
+            continue
+         }
+         foreach task [dict get $job array_tasks] {
+            if {![dict exists $task granted_queue_list]} {
+               continue
+            }
+            incr tasks
+            foreach gdil_ep [dict get $task granted_queue_list] {
+               if {![dict exists $gdil_ep queue_name] || ![dict exists $gdil_ep slots]} {
+                  ts_log_severe "incomplete granted_queue_list entry \"$gdil_ep\" in the\
+                                 qstat -fmt json -j $job_id output:\n$output"
+                  return 0
+               }
+               set qname [dict get $gdil_ep queue_name]
+               set at [string first "@" $qname]
+               if {$at < 0} {
+                  ts_log_severe "queue instance name \"$qname\" without host in the\
+                                 qstat -fmt json -j $job_id output:\n$output"
+                  return 0
+               }
+               lappend hosts [string range $qname [expr {$at + 1}] end]
+               incr slots [dict get $gdil_ep slots]
+            }
+         }
+      }
+   }
+
+   # the test job is a single parallel task
+   if {$tasks != 1} {
+      ts_log_severe "expected one running task with a granted_queue_list for job $job_id, found\
+                     $tasks in the qstat -fmt json -j $job_id output:\n$output"
+      return 0
+   }
+   return 1
+}
+
+## @brief Verify that the queue instances of one host are consecutive in a gdil host list
+#
+# Every host has to form one contiguous block of at least min_run entries, which is the order
+# CS-1059 established. The last block of the list is checked as well.
+#
+# @param hosts the host of every gdil entry, in gdil order
+# @param min_run the minimum number of consecutive entries per host
+# @return "" if the order is correct, else a description of the violation
+proc issue_1059_gdil_order_error {hosts min_run} {
+   if {[llength $hosts] == 0} {
+      return "the granted destination identifier list is empty"
+   }
+
+   set seen {}
+   set last_host ""
+   set run 0
+   foreach host [concat $hosts [list ""]] {
+      if {$host eq $last_host} {
+         incr run
+         continue
+      }
+      if {$last_host ne ""} {
+         if {$run < $min_run} {
+            return "host $last_host has only $run consecutive entries, expected at least $min_run"
+         }
+         lappend seen $last_host
+      }
+      if {$host ne "" && [lsearch -exact $seen $host] >= 0} {
+         return "the entries of host $host are not consecutive"
+      }
+      set last_host $host
+      set run 1
+   }
+   return ""
+}
+
+## @brief Verify the gdil order of a running job through the official qstat -fmt json -j output
+#
+# Used from 9.2 on, where qstat runs as stored procedure in sge_qmaster and the hidden qstat -dj
+# switch used by issue_1059_check_queue_order no longer exists.
+#
+# @param job_id the job id
+# @param expected_slots the number of slots granted to the job
+# @return 1 if the order is correct, else 0 (an error was raised)
+proc issue_1059_check_queue_order_json {job_id expected_slots} {
+   if {![issue_1059_read_gdil_hosts $job_id hosts slots]} {
+      return 0
+   }
+   ts_log_fine "gdil hosts of job $job_id: $hosts"
+
+   if {$slots != $expected_slots} {
+      ts_log_severe "job $job_id got $slots slots in its granted_queue_list, expected\
+                     $expected_slots, host list is $hosts"
+      return 0
+   }
+   set error [issue_1059_gdil_order_error $hosts 3]
+   if {$error ne ""} {
+      ts_log_severe "wrong order of the granted destination identifier list of job $job_id:\
+                     $error, host list is $hosts"
+      return 0
+   }
+   return 1
+}
+
+## @brief Submit a parallel job over 3 hosts with 3 queue instances each and verify its gdil order
+#
+# From 9.2 on the order is read from qstat -fmt json -j, older versions keep the hidden
+# qstat -dj switch.
+#
+# @return none, errors are raised with ts_log_severe
 proc issue_1059_test {} {
    get_current_cluster_config_array ts_config
    global issue_1059_hosts
@@ -149,6 +298,12 @@ proc issue_1059_test {} {
    }
 
    if {[wait_for_jobstart $job_id "" 10] != 0} {
+      return
+   }
+
+   if {[is_version_in_range "9.2.0"]} {
+      ts_log_fine "9.2.0 or later: reading the gdil from qstat -fmt json -j"
+      issue_1059_check_queue_order_json $job_id 9
       return
    }
 

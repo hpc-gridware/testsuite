@@ -51,7 +51,7 @@ global check_root_access_needs
 global check_need_running_system
 global check_version_range
 
-set check_version_range {"9.0.0" "9.2.0"}
+set check_version_range "9.0.0"
 
 # define test's name and run level descriptions
 set check_name            "cs_574"
@@ -71,8 +71,18 @@ lappend check_functions "cs_574_test"
 
 # -------- local test procedures: initialization------------------------------
 
+## @brief Verify the prerequisites of the check
+#
+# @return 99 if the tcllib json package needed from 9.2 on is missing, else nothing (success)
 proc cs_574_setup {} {
    get_current_cluster_config_array ts_config
+   global CHECK_HAVE_JSON
+
+   # from 9.2 on the check parses the JSON output of qstat
+   if {[is_version_in_range "9.2.0"] && (![info exists CHECK_HAVE_JSON] || !$CHECK_HAVE_JSON)} {
+      ts_log_config "the tcllib json package is missing, it is needed to parse qstat -fmt json"
+      return 99
+   }
 }
 
 proc cs_574_cleanup {} {
@@ -131,6 +141,101 @@ proc cs_574_compare_arrays {array1 array2} {
    }
 }
 
+## @brief Read the resource requests of a job from qstat -fmt json -j
+#
+# From 9.2 on the JSON output writes the value of a numeric or boolean resource request from its
+# parsed numeric value (CE_doubleval), the value CS-574 lost after a restart of sge_qmaster.
+# Every list of the job whose name ends with "resource_list" (hard and soft, global, master and
+# slave scope) is read.
+#
+# @param job_id the job id
+# @param output_var name of an array that gets the value of every request, indexed by
+#                   "<list name>,<resource name>"
+# @return 1 on success, 0 if the output cannot be read (an error was raised)
+proc cs_574_read_requests_json {job_id output_var} {
+   upvar $output_var data
+
+   unset -nocomplain data
+   set output [start_sge_bin "qstat" "-fmt json -j $job_id"]
+   ts_log_fine $output
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qstat -fmt json -j $job_id failed:\n$output"
+      return 0
+   }
+   if {[catch {set object [::json::json2dict $output]} err]} {
+      ts_log_severe "cannot parse the qstat -fmt json -j $job_id output: $err\n$output"
+      return 0
+   }
+
+   set found 0
+   if {[dict exists $object jobs]} {
+      foreach job [dict get $object jobs] {
+         if {![dict exists $job job_number] || [dict get $job job_number] != $job_id} {
+            continue
+         }
+         set found 1
+         dict for {list_name requests} $job {
+            if {![string match "*resource_list" $list_name]} {
+               continue
+            }
+            foreach request $requests {
+               if {![dict exists $request name] || ![dict exists $request value]} {
+                  ts_log_severe "incomplete $list_name entry \"$request\" in the\
+                                 qstat -fmt json -j $job_id output:\n$output"
+                  return 0
+               }
+               set data($list_name,[dict get $request name]) [dict get $request value]
+            }
+         }
+      }
+   }
+   if {!$found} {
+      ts_log_severe "qstat -fmt json -j $job_id does not list job $job_id:\n$output"
+      return 0
+   }
+   parray data
+   return 1
+}
+
+## @brief Verify that every expected request of a job has its parsed value
+#
+# @param data_var name of an array as filled by cs_574_read_requests_json
+# @param expected_var name of an array with the expected value per resource name
+# @param ctx text for the error message, e.g. "after the qmaster restart"
+# @return none, errors are raised with ts_log_severe
+proc cs_574_verify_values {data_var expected_var ctx} {
+   upvar $data_var data
+   upvar $expected_var expected
+
+   set errors ""
+   foreach name [lsort [array names expected]] {
+      set keys {}
+      foreach key [array names data] {
+         if {[lindex [split $key ","] end] eq $name} {
+            lappend keys $key
+         }
+      }
+      if {[llength $keys] != 1} {
+         append errors "request $name: found [llength $keys] times, expected once\n"
+         continue
+      }
+      set value $data([lindex $keys 0])
+      if {$value ne $expected($name)} {
+         append errors "request $name: value $value, expected $expected($name)\n"
+      }
+   }
+   if {$errors ne ""} {
+      ts_log_severe "wrong parsed request values $ctx, this might be CS-574:\n$errors"
+   }
+}
+
+## @brief Submit a held parallel job with requests of different types in all scopes and verify
+#         its requests survive a restart of sge_qmaster
+#
+# From 9.2 on the requests are read from qstat -fmt json -j and are also compared against the
+# values they have to parse to, older versions keep the hidden qstat -dj switch.
+#
+# @return none, errors are raised with ts_log_severe
 proc cs_574_test {} {
    get_current_cluster_config_array ts_config
 
@@ -143,6 +248,26 @@ proc cs_574_test {} {
    set job_args "sleep 60"
    set job_id [submit_job "$job_opts $job_args"]
    if {$job_id > 0} {
+      if {[is_version_in_range "9.2.0"]} {
+         ts_log_fine "9.2.0 or later: reading the job requests from qstat -fmt json -j"
+         # TIME, MEMORY, BOOL and INT requests as the parsed value CE_doubleval gives them
+         set expected(h_rt) 60
+         set expected(h_vmem) 1073741824
+         set expected(display_win_gui) true
+         set expected(m_core) 2
+         if {[cs_574_read_requests_json $job_id before_restart]} {
+            cs_574_verify_values before_restart expected "after the submission"
+            # with CS-574, CE_doubleval got lost when sge_qmaster was restarted
+            shutdown_and_restart_qmaster
+            if {[cs_574_read_requests_json $job_id after_restart]} {
+               cs_574_verify_values after_restart expected "after the qmaster restart"
+               cs_574_compare_arrays before_restart after_restart
+            }
+         }
+         delete_job $job_id
+         return
+      }
+
       # read the values after job submission
       cs_574_read_requests $job_id before_restart
       # with the issue data (CE_doubleval) got lost when re-starting sge_qmaster
