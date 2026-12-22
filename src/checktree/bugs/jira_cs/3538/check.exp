@@ -22,14 +22,15 @@
 # has no deleted_by.
 # With OOMPolicy=kill the OOM killer kills the whole job scope, and systemd is expected to leave
 # the scope in the failed state with Result=oom-kill, which sge_execd reads after the job has
-# ended. Sometimes systemd handles "cgroup empty" of the scope before the OOM event: the scope
-# ends with Result=success and is unloaded, and the OOM kill is lost. In the lab this happens with
-# systemd 259 and 261 for most of the jobs, with systemd 255 it was never seen.
+# ended. When the job had been killed by SIGKILL, the shepherd stopped the scope with StopUnit
+# right away. With systemd 259 and 261 this StopUnit races with the processing of the OOM event:
+# the scope ends with Result=success and is unloaded, and the OOM kill is lost. In the lab this
+# happened for most of the jobs, with systemd 255 never. Since the fix the shepherd waits for the
+# scope to stop on its own, and stops it only if it is still active.
 # The check runs a number of OOM jobs on every execution host where OOMPolicy can be set on the
 # job scope (cgroup v2, systemd 252 or newer), and reports every OOM-killed job without deleted_by.
-# The jobs are the ones of the check systemd_deleted_by.
-#
-# The check is not VERIFIED: it does not run in a full testsuite run, only when started by name.
+# The jobs are the ones of the check systemd_deleted_by. The same is done for pe tasks of
+# tightly integrated jobs, whose shepherd takes the qrsh path when the task ends.
 
 # define global variable in this namespace
 global check_name
@@ -41,12 +42,12 @@ global check_root_access_needs
 global check_version_range
 
 set check_root_access_needs "yes"
-set check_version_range "9.1.8"
+set check_version_range "9.1.10"
 
 set check_name           "issue_3538"
-set check_category       "BUG ACCOUNTING EXECD SYSTEMD"
-set check_description(0) "every job ended by the systemd OOM killer has deleted_by\
-                          oom-killer@<hostname> in its accounting record (CS-3538)"
+set check_category       "BUG ACCOUNTING EXECD SYSTEMD VERIFIED"
+set check_description(0) "every job and pe task ended by the systemd OOM killer has\
+                          deleted_by oom-killer@<hostname> in its accounting record (CS-3538)"
 
 set check_needs          "init_core_system"
 
@@ -55,6 +56,7 @@ set check_cleanup_function issue_3538_cleanup
 
 set check_functions {}
 lappend check_functions "issue_3538_oom_kills_detected"
+lappend check_functions "issue_3538_pe_task_oom_kills_detected"
 
 # ---------------------------------------------------------------------------
 
@@ -89,6 +91,20 @@ proc issue_3538_setup {} {
       return 99
    }
 
+   # a tightly integrated PE whose master task needs no slot, the pe task needs one slot only,
+   # so a host with one processor can run it too
+   set pe(slots)               100
+   set pe(allocation_rule)     "\$pe_slots"
+   set pe(control_slaves)      "TRUE"
+   set pe(job_is_first_task)   "FALSE"
+   set pe(master_forks_slaves) "FALSE"
+   set pe(daemon_forks_slaves) "FALSE"
+   add_pe "issue_3538.pe" pe
+
+   set queue_conf(slots)   1
+   set queue_conf(pe_list) "issue_3538.pe"
+   add_queue "issue_3538.q" $issue_3538_hosts queue_conf
+
    return 0
 }
 
@@ -99,6 +115,9 @@ proc issue_3538_cleanup {} {
 
    delete_all_jobs
    wait_for_end_of_all_jobs 60
+
+   del_queue "issue_3538.q" "" 1 1
+   del_pe "issue_3538.pe"
 
    unset -nocomplain issue_3538_hosts issue_3538_systemd_version issue_3538_kernel_version
    unset -nocomplain issue_3538_jobs_per_host
@@ -184,24 +203,103 @@ proc issue_3538_oom_kills_detected {} {
       }
    }
 
+   issue_3538_report "jobs" oom_killed missed
+}
+
+## @brief Logs the OOM kills per host as a table and fails for every kill without deleted_by
+#
+# @param what            what was killed, e.g. "jobs" or "pe tasks"
+# @param oom_killed_var  name of the array in the caller: host -> number of killed jobs
+# @param missed_var      name of the array in the caller: host -> list of the jobs whose
+#                        accounting record has no deleted_by
+proc issue_3538_report {what oom_killed_var missed_var} {
+   global issue_3538_hosts issue_3538_systemd_version issue_3538_kernel_version
+   global issue_3538_jobs_per_host
+   upvar $oom_killed_var oom_killed
+   upvar $missed_var missed
+
    # one row per host
-   set columns {"kernel" "systemd" "jobs killed" "without deleted_by"}
+   set killed_column "$what killed"
+   set columns [list "kernel" "systemd" $killed_column "without deleted_by"]
    set errors ""
    foreach host $issue_3538_hosts {
       set table(kernel,$host) $issue_3538_kernel_version($host)
       set table(systemd,$host) $issue_3538_systemd_version($host)
-      set table(jobs\ killed,$host) "$oom_killed($host) of $issue_3538_jobs_per_host"
+      set table($killed_column,$host) "$oom_killed($host) of $issue_3538_jobs_per_host"
       set table(without\ deleted_by,$host) [llength $missed($host)]
       if {[llength $missed($host)] > 0} {
-         append errors "host $host: jobs [join $missed($host) ,] have no deleted_by\n"
+         append errors "host $host: $what of the jobs [join $missed($host) ,] have no deleted_by\n"
       }
       if {$oom_killed($host) == 0} {
-         append errors "host $host: no job was killed, the host cannot show the bug\n"
+         append errors "host $host: none of the $what was killed, the host cannot show the bug\n"
       }
    }
-   ts_log_info "OOM-killed jobs per host:\n[print_xy_array $columns $issue_3538_hosts table]"
+   ts_log_info "OOM-killed $what per host:\n[print_xy_array $columns $issue_3538_hosts table]"
 
    if {$errors != ""} {
-      ts_log_severe "OOM kills without deleted_by in the accounting record:\n$errors"
+      ts_log_severe "OOM kills of $what without deleted_by in the accounting record:\n$errors"
    }
+}
+
+## @brief Every OOM-killed pe task of a tightly integrated job has deleted_by oom-killer@<host>
+#
+# The job script starts its child with qrsh -inherit on its own host, the child runs as pe task
+# in its own pe task scope and writes more memory than the scope may use. The shepherd of a pe
+# task takes the qrsh path when the task ends, so it is checked separately from the jobs of
+# issue_3538_oom_kills_detected. The jobs of a host run one after the other, the queue has one
+# slot per host. Only the record of the pe task is looked at: the master task is killed by
+# sge_qmaster when the pe task has failed, or ends on its own before.
+proc issue_3538_pe_task_oom_kills_detected {} {
+   get_current_cluster_config_array ts_config
+   global issue_3538_hosts issue_3538_jobs_per_host
+
+   set oom_job "$ts_config(testsuite_root_dir)/checktree/functional/systemd/deleted_by/oom_job.sh"
+
+   set job_ids {}
+   foreach host $issue_3538_hosts {
+      set arch [resolve_arch $host]
+      set work "$ts_config(product_root)/examples/jobsbin/$arch/work"
+      set qrsh "$ts_config(product_root)/bin/$arch/qrsh"
+      # the child of the job writes 300 MB, MemoryMax of the pe task scope is 100 MB
+      set job_args "-l h=$host,h_rss=100M -v SGE_DEBUG_MEMORY_SWAP_MAX=0 -o /dev/null -j y"
+      append job_args " -pe issue_3538.pe 1 -q issue_3538.q $oom_job 5 $work 300 5 $qrsh"
+      for {set i 0} {$i < $issue_3538_jobs_per_host} {incr i} {
+         set job_id [submit_job $job_args 1 60 "" "" "" 0]
+         if {$job_id <= 0} {
+            return
+         }
+         set job_host($job_id) $host
+         lappend job_ids $job_id
+      }
+   }
+   ts_log_fine "submitted jobs [lindex $job_ids 0] to [lindex $job_ids end]"
+
+   # the jobs of a host run one after the other
+   if {[wait_for_end_of_all_jobs [expr 60 + 30 * $issue_3538_jobs_per_host]] != 0} {
+      return
+   }
+
+   foreach host $issue_3538_hosts {
+      set oom_killed($host) 0
+      set missed($host) {}
+   }
+   foreach job_id $job_ids {
+      set host $job_host($job_id)
+      # the pe task is the first one started on the host
+      set pe_task_id "1.[resolve_host $host 0]"
+      if {[get_qacct "$job_id $pe_task_id" qacct_info "" "" 1] != 0} {
+         return
+      }
+      set exit_status $qacct_info(exit_status)
+      if {$exit_status != 137 && $exit_status != 143} {
+         continue
+      }
+      incr oom_killed($host)
+      if {![info exists qacct_info(deleted_by)] || $qacct_info(deleted_by) == "" ||
+          $qacct_info(deleted_by) == "NONE"} {
+         lappend missed($host) $job_id
+      }
+   }
+
+   issue_3538_report "pe tasks" oom_killed missed
 }
