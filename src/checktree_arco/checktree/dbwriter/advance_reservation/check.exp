@@ -1,0 +1,637 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+
+#****** dbwriter/advance_reservation ******************************************
+#  NAME
+#     advance_reservation -- check the import of advance reservations
+#
+#  FUNCTION
+#     The setup function creates an advance reservation (AR) with a name, an
+#     account, a parallel environment and a hostname request, runs a job in
+#     the AR, waits until the AR has ended and until the dbwriter has
+#     imported its records. Each check function then checks one table or one
+#     relation:
+#
+#     - arco_dbwriter_ar_ar: sge_ar has the AR with its owner.
+#     - arco_dbwriter_ar_attribute: sge_ar_attribute has name, account,
+#       granted PE, start and end time of the AR.
+#     - arco_dbwriter_ar_resource_usage: sge_ar_resource_usage has the
+#       hostname request of the AR.
+#     - arco_dbwriter_ar_log: sge_ar_log has the state changes of the AR: its
+#       start and its termination at the end time.
+#     - arco_dbwriter_ar_usage: sge_ar_usage has the queue, host and slots
+#       of the AR.
+#     - arco_dbwriter_ar_job: the accounting record of the job refers to the
+#       AR (sge_job_usage.ju_ar_parent, view_accounting.ar_parent), and
+#       view_ar_time_usage has the duration of the job. Up to 9.1.9 the
+#       dbwriter did not read the AR number from the JSONL accounting record,
+#       and ju_ar_parent was always 0.
+#     - arco_dbwriter_ar_job_log: sge_job_log.jl_state of the job holds the
+#       state string, e.g. "r". Up to 9.1.9 the JSONL job_log record had the
+#       numeric job state.
+#*******************************************************************************
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+# the AR number and the job state are imported correctly since 9.1.10
+set check_version_range   "9.1.10"
+
+# define test's name and run level descriptions
+set check_name            "arco_dbwriter_advance_reservation"
+set check_category        "BUG DBWRITER VERIFIED"
+set check_description(0)  "check the import of advance reservations and of jobs running in them"
+
+# define test's dependencies
+set check_needs           "init_core_system arco_database_install arco_dbwriter_install"
+
+# setup and cleanup functions
+set check_setup_function arco_dbwriter_ar_setup
+set check_cleanup_function arco_dbwriter_ar_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "arco_dbwriter_ar_ar"
+lappend check_functions "arco_dbwriter_ar_attribute"
+lappend check_functions "arco_dbwriter_ar_resource_usage"
+lappend check_functions "arco_dbwriter_ar_log"
+lappend check_functions "arco_dbwriter_ar_usage"
+lappend check_functions "arco_dbwriter_ar_job"
+lappend check_functions "arco_dbwriter_ar_job_log"
+
+# -------- local test procedures: initialization------------------------------
+
+proc arco_dbwriter_ar_setup {} {
+   get_current_cluster_config_array ts_config
+   global arco_dbwriter_ar_backup arco_dbwriter_ar_host
+   global arco_dbwriter_ar_id arco_dbwriter_ar_job_id arco_dbwriter_ar_duration
+
+   set arco_dbwriter_ar_id 0
+   set arco_dbwriter_ar_job_id 0
+   set arco_dbwriter_ar_duration 45
+   set arco_dbwriter_ar_host [lindex $ts_config(execd_nodes) 0]
+
+   # we modify the global config - make a backup
+   get_config arco_dbwriter_ar_backup
+
+   # enable reporting and the job log with a short flush time
+   set delimiter " "
+   add_or_replace_array_param new_conf arco_dbwriter_ar_backup reporting_params \
+                              "reporting" "true" $delimiter
+   add_or_replace_array_param new_conf new_conf reporting_params "joblog" "true" $delimiter
+   add_or_replace_array_param new_conf new_conf reporting_params "flush_time" "00:00:03" $delimiter
+   set_config new_conf
+
+   # a PE and a queue on one host for the AR
+   set pe(slots) "2"
+   set pe(allocation_rule) "\$round_robin"
+   add_pe "arco_ar.pe" pe
+   set q(slots) "2"
+   set q(pe_list) "arco_ar.pe"
+   add_queue "arco_ar.q" $arco_dbwriter_ar_host q
+
+   # start dbwriter if necessary
+   if {[get_dbwriter_status 0] != 0} {
+      ts_log_fine "starting dbwriter"
+      if {[startup_dbwriter] != 0} {
+         return -1
+      }
+   }
+
+   # the AR starts now
+   set ar_args "-N arco_ar -A arco_acct -d $arco_dbwriter_ar_duration -q arco_ar.q"
+   append ar_args " -pe arco_ar.pe 2 -l h=$arco_dbwriter_ar_host"
+   set ar_id [submit_ar $ar_args]
+   if {$ar_id <= 0} {
+      return -1
+   }
+   set arco_dbwriter_ar_id $ar_id
+
+   # a job running in the AR
+   set job_args "-o /dev/null -j y -N arco_ar_job -ar $ar_id -pe arco_ar.pe 2"
+   append job_args " $ts_config(product_root)/examples/jobs/sleeper.sh 5"
+   set job_id [submit_job $job_args]
+   if {$job_id <= 0} {
+      return -1
+   }
+   set arco_dbwriter_ar_job_id $job_id
+   if {[wait_for_jobstart $job_id "" 60 1 1] != 0} {
+      return -1
+   }
+   if {[wait_for_jobend $job_id "" 60 0 1] != 0} {
+      return -1
+   }
+
+   # the AR ends after its duration
+   if {[arco_dbwriter_ar_wait_for_end $ar_id [expr {$arco_dbwriter_ar_duration + 60}]] != 0} {
+      return -1
+   }
+
+   # the ar_acct record is written when the AR ends, wait for its import
+   set sql "SELECT aru.aru_id FROM sge_ar ar, sge_ar_usage aru "
+   append sql "WHERE ar.ar_id = aru.aru_parent AND ar.ar_number = $ar_id"
+   if {[arco_dbwriter_ar_wait_for_rows $sql] != 0} {
+      return -1
+   }
+   set sql "SELECT ju.ju_id FROM sge_job j, sge_job_usage ju "
+   append sql "WHERE j.j_id = ju.ju_parent AND j.j_job_number = $job_id"
+   if {[arco_dbwriter_ar_wait_for_rows $sql] != 0} {
+      return -1
+   }
+}
+
+proc arco_dbwriter_ar_cleanup {} {
+   get_current_cluster_config_array ts_config
+   global arco_dbwriter_ar_backup arco_dbwriter_ar_host
+   global arco_dbwriter_ar_id arco_dbwriter_ar_job_id arco_dbwriter_ar_duration
+
+   # shutdown dbwriter
+   ts_log_fine "shutting down dbwriter"
+   if {[shutdown_dbwriter] != 0} {
+      return -1
+   }
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   delete_all_ars
+
+   del_queue "arco_ar.q" "" 1 1
+   del_pe "arco_ar.pe"
+
+   # restore config
+   reset_config arco_dbwriter_ar_backup
+
+   unset -nocomplain arco_dbwriter_ar_backup arco_dbwriter_ar_host
+   unset -nocomplain arco_dbwriter_ar_id arco_dbwriter_ar_job_id arco_dbwriter_ar_duration
+
+   # clean data from the arco database
+   arco_clean_database
+}
+
+#****** advance_reservation/arco_dbwriter_ar_wait_for_end() ********************
+#  NAME
+#     arco_dbwriter_ar_wait_for_end() -- wait until an AR has ended
+#
+#  SYNOPSIS
+#     arco_dbwriter_ar_wait_for_end {ar_id timeout}
+#
+#  INPUTS
+#     ar_id   - id of the AR
+#     timeout - timeout in seconds
+#
+#  RESULT
+#     0 when qrstat no longer shows the AR, -1 on timeout
+#*******************************************************************************
+proc arco_dbwriter_ar_wait_for_end {ar_id timeout} {
+   set end_time [expr {[clock seconds] + $timeout}]
+   while {[clock seconds] < $end_time} {
+      if {[parse_qrstat $ar_id] != 0} {
+         return 0
+      }
+      ts_log_progress
+      sleep_for_seconds 1
+   }
+   ts_log_severe "AR $ar_id did not end within $timeout seconds"
+   return -1
+}
+
+#****** advance_reservation/arco_dbwriter_ar_connect() *************************
+#  NAME
+#     arco_dbwriter_ar_connect() -- connect sqlutil to the arco database
+#
+#  SYNOPSIS
+#     arco_dbwriter_ar_connect {}
+#
+#  RESULT
+#     the id of the sqlutil spawn process, close it with close_spawn_process,
+#     or "" on error
+#*******************************************************************************
+proc arco_dbwriter_ar_connect {} {
+   set id [sqlutil_create]
+   if {$id == "-1"} {
+      ts_log_severe "Can not create sqlutil"
+      return ""
+   }
+   if {[sqlutil_connect [lindex $id 1]] != 0} {
+      ts_log_severe "Can not connect to database"
+      close_spawn_process $id
+      return ""
+   }
+   return $id
+}
+
+#****** advance_reservation/arco_dbwriter_ar_wait_for_rows() *******************
+#  NAME
+#     arco_dbwriter_ar_wait_for_rows() -- wait until a query returns rows
+#
+#  SYNOPSIS
+#     arco_dbwriter_ar_wait_for_rows {sql}
+#
+#  FUNCTION
+#     Repeats the query every 5 seconds until it returns at least one row,
+#     at most arco_dbwriter_poll_count times.
+#
+#  INPUTS
+#     sql - the query
+#
+#  RESULT
+#     0 if the query returned rows, -1 on error or timeout
+#*******************************************************************************
+proc arco_dbwriter_ar_wait_for_rows {sql} {
+   set id [arco_dbwriter_ar_connect]
+   if {$id eq ""} {
+      return -1
+   }
+   set sp_id [lindex $id 1]
+   set column_names {}
+   array set result_array {}
+   set polls [arco_dbwriter_poll_count]
+   for {set i 0} {$i < $polls} {incr i} {
+      set res [sqlutil_query $sp_id "$sql" result_array column_names]
+      if {$res < 0} {
+         ts_log_severe "can not execute query $sql"
+         close_spawn_process $id
+         return -1
+      } elseif {$res > 0} {
+         close_spawn_process $id
+         return 0
+      }
+      ts_log_progress
+      sleep_for_seconds 5
+   }
+   close_spawn_process $id
+   ts_log_severe "no rows found for query $sql - dbwriter problem?"
+   return -1
+}
+
+#****** advance_reservation/arco_dbwriter_ar_query() ***************************
+#  NAME
+#     arco_dbwriter_ar_query() -- run a query
+#
+#  SYNOPSIS
+#     arco_dbwriter_ar_query {sql result_var}
+#
+#  FUNCTION
+#     Connects to the arco database, runs the query and stores the result as
+#     a list of rows, each row a list of the column values, in result_var.
+#
+#  INPUTS
+#     sql        - the query
+#     result_var - name of the variable for the result
+#
+#  RESULT
+#     the number of rows, or -1 on error
+#*******************************************************************************
+proc arco_dbwriter_ar_query {sql result_var} {
+   upvar $result_var rows
+
+   set rows {}
+   set id [arco_dbwriter_ar_connect]
+   if {$id eq ""} {
+      return -1
+   }
+   set column_names {}
+   array set result_array {}
+   set res [sqlutil_query [lindex $id 1] "$sql" result_array column_names]
+   close_spawn_process $id
+   if {$res < 0} {
+      ts_log_severe "can not execute query $sql"
+      return -1
+   }
+   for {set r 0} {$r < $res} {incr r} {
+      set row {}
+      for {set c 0} {$c < [llength $column_names]} {incr c} {
+         lappend row $result_array($r,$c)
+      }
+      lappend rows $row
+   }
+   return $res
+}
+
+#****** advance_reservation/arco_dbwriter_ar_seconds() *************************
+#  NAME
+#     arco_dbwriter_ar_seconds() -- SQL expression for a duration in seconds
+#
+#  SYNOPSIS
+#     arco_dbwriter_ar_seconds {from to}
+#
+#  FUNCTION
+#     Returns an SQL expression for the seconds between two time columns.
+#
+#  INPUTS
+#     from - column with the earlier time
+#     to   - column with the later time
+#
+#  RESULT
+#     the SQL expression
+#*******************************************************************************
+proc arco_dbwriter_ar_seconds {from to} {
+   set db_type [get_database_type]
+   if {$db_type eq "postgres"} {
+      return "EXTRACT(EPOCH FROM ($to - $from))"
+   } elseif {$db_type eq "oracle"} {
+      return "ROUND(($to - $from) * 86400)"
+   }
+   return "TIMESTAMPDIFF(SECOND, $from, $to)"
+}
+
+#****** advance_reservation/arco_dbwriter_ar_same_host() ***********************
+#  NAME
+#     arco_dbwriter_ar_same_host() -- compare host names
+#
+#  SYNOPSIS
+#     arco_dbwriter_ar_same_host {name1 name2}
+#
+#  RESULT
+#     1 if the short host names are equal, else 0
+#*******************************************************************************
+proc arco_dbwriter_ar_same_host {name1 name2} {
+   set short1 [lindex [split $name1 "."] 0]
+   set short2 [lindex [split $name2 "."] 0]
+   if {$short1 eq $short2} {
+      return 1
+   }
+   return 0
+}
+
+#****** advance_reservation/arco_dbwriter_ar_ar() ******************************
+#  NAME
+#     arco_dbwriter_ar_ar() -- check table sge_ar
+#*******************************************************************************
+proc arco_dbwriter_ar_ar {} {
+   global arco_dbwriter_ar_id CHECK_USER
+
+   set sql "SELECT ar_owner, ar_submission_time FROM sge_ar WHERE ar_number = $arco_dbwriter_ar_id"
+   set res [arco_dbwriter_ar_query $sql rows]
+   if {$res != 1} {
+      ts_log_severe "expected 1 row of AR $arco_dbwriter_ar_id in sge_ar, got $res: $rows"
+      return -1
+   }
+   set row [lindex $rows 0]
+   if {[lindex $row 0] ne $CHECK_USER} {
+      ts_log_severe "sge_ar.ar_owner is \"[lindex $row 0]\", expected \"$CHECK_USER\""
+   }
+   if {[string match "1970-*" [lindex $row 1]]} {
+      ts_log_severe "sge_ar.ar_submission_time is not set: [lindex $row 1]"
+   }
+   return 0
+}
+
+#****** advance_reservation/arco_dbwriter_ar_attribute() ***********************
+#  NAME
+#     arco_dbwriter_ar_attribute() -- check table sge_ar_attribute
+#*******************************************************************************
+proc arco_dbwriter_ar_attribute {} {
+   global arco_dbwriter_ar_id arco_dbwriter_ar_duration
+
+   set sql "SELECT ara.ara_name, ara.ara_account, ara.ara_granted_pe, "
+   append sql "[arco_dbwriter_ar_seconds ara.ara_start_time ara.ara_end_time] "
+   append sql "FROM sge_ar ar, sge_ar_attribute ara "
+   append sql "WHERE ar.ar_id = ara.ara_parent AND ar.ar_number = $arco_dbwriter_ar_id"
+   set res [arco_dbwriter_ar_query $sql rows]
+   if {$res < 1} {
+      ts_log_severe "no sge_ar_attribute row of AR $arco_dbwriter_ar_id"
+      return -1
+   }
+   ts_log_fine "sge_ar_attribute of AR $arco_dbwriter_ar_id: $rows"
+   foreach row $rows {
+      lassign $row name account pe duration
+      if {$name ne "arco_ar"} {
+         ts_log_severe "sge_ar_attribute.ara_name is \"$name\", expected \"arco_ar\""
+      }
+      if {$account ne "arco_acct"} {
+         ts_log_severe "sge_ar_attribute.ara_account is \"$account\", expected \"arco_acct\""
+      }
+      if {$pe ne "arco_ar.pe"} {
+         ts_log_severe "sge_ar_attribute.ara_granted_pe is \"$pe\", expected \"arco_ar.pe\""
+      }
+      if {round($duration) != $arco_dbwriter_ar_duration} {
+         ts_log_severe "sge_ar_attribute: ara_end_time - ara_start_time is $duration seconds,\
+                        expected $arco_dbwriter_ar_duration"
+      }
+   }
+   return 0
+}
+
+#****** advance_reservation/arco_dbwriter_ar_resource_usage() ******************
+#  NAME
+#     arco_dbwriter_ar_resource_usage() -- check table sge_ar_resource_usage
+#*******************************************************************************
+proc arco_dbwriter_ar_resource_usage {} {
+   global arco_dbwriter_ar_id arco_dbwriter_ar_host
+
+   set sql "SELECT arru.arru_variable, arru.arru_value "
+   append sql "FROM sge_ar ar, sge_ar_resource_usage arru "
+   append sql "WHERE ar.ar_id = arru.arru_parent AND ar.ar_number = $arco_dbwriter_ar_id"
+   set res [arco_dbwriter_ar_query $sql rows]
+   if {$res < 0} {
+      return -1
+   }
+   ts_log_fine "sge_ar_resource_usage of AR $arco_dbwriter_ar_id: $rows"
+   set found 0
+   foreach row $rows {
+      lassign $row variable value
+      if {$variable eq "hostname"} {
+         set found 1
+         if {![arco_dbwriter_ar_same_host $value $arco_dbwriter_ar_host]} {
+            ts_log_severe "sge_ar_resource_usage: hostname is \"$value\",\
+                           expected \"$arco_dbwriter_ar_host\""
+         }
+      }
+   }
+   if {!$found} {
+      ts_log_severe "sge_ar_resource_usage has no row for the hostname request: $rows"
+   }
+   return 0
+}
+
+#****** advance_reservation/arco_dbwriter_ar_log() *****************************
+#  NAME
+#     arco_dbwriter_ar_log() -- check table sge_ar_log
+#*******************************************************************************
+proc arco_dbwriter_ar_log {} {
+   global arco_dbwriter_ar_id
+
+   set sql "SELECT arl.arl_event, arl.arl_state, arl.arl_message "
+   append sql "FROM sge_ar ar, sge_ar_log arl "
+   append sql "WHERE ar.ar_id = arl.arl_parent AND ar.ar_number = $arco_dbwriter_ar_id "
+   append sql "ORDER BY arl.arl_time, arl.arl_id"
+   set res [arco_dbwriter_ar_query $sql rows]
+   if {$res < 0} {
+      return -1
+   }
+   ts_log_fine "sge_ar_log of AR $arco_dbwriter_ar_id: $rows"
+
+   # the AR starts and is terminated at its end time; sge_qmaster writes no
+   # record when the AR is created
+   set expected {}
+   lappend expected {{START TIME REACHED} r {start time of AR reached}}
+   lappend expected {TERMINATED x {end time of AR reached}}
+   if {$rows ne $expected} {
+      ts_log_severe "sge_ar_log of AR $arco_dbwriter_ar_id is\n$rows\nexpected\n$expected"
+   }
+   return 0
+}
+
+#****** advance_reservation/arco_dbwriter_ar_usage() ***************************
+#  NAME
+#     arco_dbwriter_ar_usage() -- check table sge_ar_usage
+#*******************************************************************************
+proc arco_dbwriter_ar_usage {} {
+   global arco_dbwriter_ar_id arco_dbwriter_ar_host
+
+   set sql "SELECT aru.aru_qname, aru.aru_hostname, aru.aru_slots "
+   append sql "FROM sge_ar ar, sge_ar_usage aru "
+   append sql "WHERE ar.ar_id = aru.aru_parent AND ar.ar_number = $arco_dbwriter_ar_id"
+   set res [arco_dbwriter_ar_query $sql rows]
+   if {$res != 1} {
+      ts_log_severe "expected 1 sge_ar_usage row of AR $arco_dbwriter_ar_id, got $res: $rows"
+      return -1
+   }
+   lassign [lindex $rows 0] qname hostname slots
+   if {$qname ne "arco_ar.q"} {
+      ts_log_severe "sge_ar_usage.aru_qname is \"$qname\", expected \"arco_ar.q\""
+   }
+   if {![arco_dbwriter_ar_same_host $hostname $arco_dbwriter_ar_host]} {
+      ts_log_severe "sge_ar_usage.aru_hostname is \"$hostname\",\
+                     expected \"$arco_dbwriter_ar_host\""
+   }
+   if {$slots != 2} {
+      ts_log_severe "sge_ar_usage.aru_slots is \"$slots\", expected 2"
+   }
+   return 0
+}
+
+#****** advance_reservation/arco_dbwriter_ar_job() *****************************
+#  NAME
+#     arco_dbwriter_ar_job() -- check the relation of the job to the AR
+#
+#  FUNCTION
+#     The accounting record of the job refers to the AR by sge_ar.ar_id, in
+#     sge_job_usage.ju_ar_parent and in view_accounting.ar_parent;
+#     view_ar_time_usage has the duration of the job.
+#*******************************************************************************
+proc arco_dbwriter_ar_job {} {
+   global arco_dbwriter_ar_id arco_dbwriter_ar_job_id
+
+   set res [arco_dbwriter_ar_query "SELECT ar_id FROM sge_ar\
+                                    WHERE ar_number = $arco_dbwriter_ar_id" rows]
+   if {$res != 1} {
+      ts_log_severe "expected 1 row of AR $arco_dbwriter_ar_id in sge_ar, got $res: $rows"
+      return -1
+   }
+   set ar_pk [lindex $rows 0 0]
+
+   set sql "SELECT ju.ju_ar_parent FROM sge_job j, sge_job_usage ju "
+   append sql "WHERE j.j_id = ju.ju_parent AND j.j_job_number = $arco_dbwriter_ar_job_id"
+   set res [arco_dbwriter_ar_query $sql rows]
+   if {$res < 1} {
+      ts_log_severe "no sge_job_usage row of job $arco_dbwriter_ar_job_id"
+      return -1
+   }
+   foreach row $rows {
+      if {[lindex $row 0] != $ar_pk} {
+         ts_log_severe "sge_job_usage.ju_ar_parent of job $arco_dbwriter_ar_job_id is\
+                        [lindex $row 0], expected the ar_id $ar_pk of AR $arco_dbwriter_ar_id"
+      }
+   }
+
+   set sql "SELECT ar_parent FROM view_accounting WHERE job_number = $arco_dbwriter_ar_job_id"
+   set res [arco_dbwriter_ar_query $sql rows]
+   if {$res < 1} {
+      ts_log_severe "no view_accounting row of job $arco_dbwriter_ar_job_id"
+   }
+   foreach row $rows {
+      if {[lindex $row 0] != $ar_pk} {
+         ts_log_severe "view_accounting.ar_parent of job $arco_dbwriter_ar_job_id is\
+                        [lindex $row 0], expected $ar_pk"
+      }
+   }
+
+   # the job runs 5 seconds
+   set db_type [get_database_type]
+   if {$db_type eq "postgres"} {
+      set duration "EXTRACT(EPOCH FROM job_duration)"
+   } elseif {$db_type eq "oracle"} {
+      set duration "ROUND(job_duration * 86400)"
+   } else {
+      set duration "job_duration"
+   }
+   set sql "SELECT $duration FROM view_ar_time_usage WHERE ar_id = $ar_pk"
+   set res [arco_dbwriter_ar_query $sql rows]
+   if {$res != 1} {
+      ts_log_severe "expected 1 view_ar_time_usage row of AR $arco_dbwriter_ar_id,\
+                     got $res: $rows"
+   } else {
+      set job_duration [lindex $rows 0 0]
+      if {![string is double -strict $job_duration] || abs(round($job_duration) - 5) > 2} {
+         ts_log_severe "view_ar_time_usage.job_duration of AR $arco_dbwriter_ar_id is\
+                        \"$job_duration\", expected 5 seconds"
+      }
+   }
+   return 0
+}
+
+#****** advance_reservation/arco_dbwriter_ar_job_log() *************************
+#  NAME
+#     arco_dbwriter_ar_job_log() -- check the job state in sge_job_log
+#
+#  FUNCTION
+#     sge_job_log.jl_state of the job holds the state string as shown by
+#     qstat, e.g. "r", not the numeric job state. The state string of some
+#     events is empty, e.g. of the event pending.
+#*******************************************************************************
+proc arco_dbwriter_ar_job_log {} {
+   global arco_dbwriter_ar_job_id
+
+   set sql "SELECT jl.jl_event, jl.jl_state FROM sge_job j, sge_job_log jl "
+   append sql "WHERE j.j_id = jl.jl_parent AND j.j_job_number = $arco_dbwriter_ar_job_id "
+   append sql "ORDER BY jl.jl_time, jl.jl_id"
+   set res [arco_dbwriter_ar_query $sql rows]
+   if {$res < 1} {
+      ts_log_severe "no sge_job_log row of job $arco_dbwriter_ar_job_id"
+      return -1
+   }
+   ts_log_fine "sge_job_log of job $arco_dbwriter_ar_job_id: $rows"
+   foreach row $rows {
+      lassign $row event state
+      if {[string is integer -strict $state]} {
+         ts_log_severe "sge_job_log.jl_state of job $arco_dbwriter_ar_job_id, event $event,\
+                        is the number $state, expected a state string"
+      }
+   }
+   # the state string of a pending job (state 0) is empty, the job is
+   # transferring (t) when sent and running (r) when delivered
+   set expected {{sent t} {delivered r}}
+   foreach exp $expected {
+      if {[lsearch -exact $rows $exp] < 0} {
+         ts_log_severe "sge_job_log of job $arco_dbwriter_ar_job_id has no row\
+                        \"[lindex $exp 0]\" with state \"[lindex $exp 1]\": $rows"
+      }
+   }
+   return 0
+}
