@@ -1,0 +1,365 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+#****** dbwriter/views *********************************************************
+#  NAME
+#     views -- check the job views of the dbwriter database
+#
+#  FUNCTION
+#     Checks the views of the dbwriter database. The setup function runs a job
+#     for 65 seconds, so that its start and end time lie in different minutes,
+#     and waits until the dbwriter has imported its accounting record. Each
+#     check function then checks one view or one property of several views
+#     with this job; checks of further views get a check function of their
+#     own.
+#
+#     - arco_dbwriter_views_job_times: job_duration of view_job_times matches
+#       the wallclock time of the job, and wait_time + job_duration =
+#       turnaround_time. In MySQL the times are seconds; up to schema version
+#       12 they were computed by subtracting DATETIME values, which is wrong
+#       across a minute boundary. The times are of type interval in
+#       PostgreSQL and a number of days in Oracle; the test converts them to
+#       seconds.
+#     - arco_dbwriter_views_groupname: view_accounting, view_job_log and
+#       view_job_times have the column groupname holding sge_job.j_group, and
+#       no column group. Up to schema version 12 the column was named group in
+#       the PostgreSQL views view_accounting and view_job_log.
+#********************************************************************************
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+# the views were fixed with dbwriter schema version 13 (9.1.10)
+set check_version_range   "9.1.10"
+
+# define test's name and run level descriptions
+set check_name            "arco_dbwriter_views"
+set check_category        "BUG DBWRITER VERIFIED"
+set check_description(0)  "check the times of view_job_times and the column groupname of job views"
+
+# define test's dependencies
+set check_needs           "init_core_system arco_database_install arco_dbwriter_install"
+
+# setup and cleanup functions
+set check_setup_function arco_dbwriter_views_setup
+set check_cleanup_function arco_dbwriter_views_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "arco_dbwriter_views_job_times"
+lappend check_functions "arco_dbwriter_views_groupname"
+
+# -------- local test procedures: initialization------------------------------
+
+proc arco_dbwriter_views_setup {} {
+   get_current_cluster_config_array ts_config
+   global arco_dbwriter_views_backup arco_dbwriter_views_job_id
+
+   set arco_dbwriter_views_job_id 0
+
+   # we modify the global config - make a backup
+   get_config arco_dbwriter_views_backup
+
+   # enable reporting with a short flush time so the acct record reaches the
+   # reporting file quickly
+   set delimiter " "
+   add_or_replace_array_param new_conf arco_dbwriter_views_backup reporting_params \
+                              "reporting" "true" $delimiter
+   add_or_replace_array_param new_conf new_conf reporting_params "flush_time" "00:00:03" $delimiter
+   set_config new_conf
+
+   # start dbwriter if necessary
+   if {[get_dbwriter_status 0] != 0} {
+      ts_log_fine "starting dbwriter"
+      if {[startup_dbwriter] != 0} {
+         return -1
+      }
+   }
+
+   # run the job both check functions look at
+   set job_id [arco_dbwriter_views_run_job]
+   if {$job_id <= 0} {
+      return -1
+   }
+   set arco_dbwriter_views_job_id $job_id
+}
+
+proc arco_dbwriter_views_cleanup {} {
+   get_current_cluster_config_array ts_config
+   global arco_dbwriter_views_backup arco_dbwriter_views_job_id
+
+   # shutdown dbwriter
+   ts_log_fine "shutting down dbwriter"
+   if {[shutdown_dbwriter] != 0} {
+      return -1
+   }
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+
+   # restore config
+   reset_config arco_dbwriter_views_backup
+   unset -nocomplain arco_dbwriter_views_backup arco_dbwriter_views_job_id
+
+   # clean data from the arco database
+   arco_clean_database
+}
+
+#****** views/arco_dbwriter_views_connect() ************************************
+#  NAME
+#     arco_dbwriter_views_connect() -- connect sqlutil to the arco database
+#
+#  SYNOPSIS
+#     arco_dbwriter_views_connect {}
+#
+#  RESULT
+#     the id of the sqlutil spawn process, close it with close_spawn_process,
+#     or "" on error
+#*******************************************************************************
+proc arco_dbwriter_views_connect {} {
+   set id [sqlutil_create]
+   if {$id == "-1"} {
+      ts_log_severe "Can not create sqlutil"
+      return ""
+   }
+   if {[sqlutil_connect [lindex $id 1]] != 0} {
+      ts_log_severe "Can not connect to database"
+      close_spawn_process $id
+      return ""
+   }
+   return $id
+}
+
+#****** views/arco_dbwriter_views_run_job() ************************************
+#  NAME
+#     arco_dbwriter_views_run_job() -- run a job and wait for its import
+#
+#  SYNOPSIS
+#     arco_dbwriter_views_run_job {}
+#
+#  FUNCTION
+#     Runs a job for 65 seconds, so that its start and end time lie in
+#     different minutes, and waits until the dbwriter has stored its
+#     accounting record in sge_job_usage.
+#
+#     The job is submitted on hold and released after some seconds: the views
+#     only show jobs whose start time is not before their submission time, but
+#     the start time comes from the clock of the execution host, which may be
+#     behind the clock of the master host.
+#
+#  RESULT
+#     the job id, or a value <= 0 on error
+#*******************************************************************************
+proc arco_dbwriter_views_run_job {} {
+   get_current_cluster_config_array ts_config
+
+   set job_args "-o /dev/null -j y -h -N arco_views"
+   append job_args " $ts_config(product_root)/examples/jobs/sleeper.sh 65"
+   set job_id [submit_job $job_args]
+   if {$job_id <= 0} {
+      return -1
+   }
+   sleep_for_seconds 3
+   if {[release_job $job_id] != 0} {
+      delete_job $job_id 1
+      return -1
+   }
+   if {[wait_for_jobstart $job_id "" 60 1 1] != 0} {
+      delete_job $job_id 1
+      return -1
+   }
+   if {[wait_for_jobend $job_id "" 180 0 1] != 0} {
+      return -1
+   }
+
+   set id [arco_dbwriter_views_connect]
+   if {$id eq ""} {
+      return -2
+   }
+   set sp_id [lindex $id 1]
+
+   # wait for the dbwriter to import the accounting record of the job
+   set sql "SELECT ju.ju_id FROM sge_job j, sge_job_usage ju "
+   append sql "WHERE j.j_id = ju.ju_parent AND j.j_job_number = $job_id"
+   set column_names {}
+   array set result_array {}
+   set found 0
+   set polls [arco_dbwriter_poll_count]
+   for {set i 0} {$i < $polls} {incr i} {
+      set res [sqlutil_query $sp_id "$sql" result_array column_names]
+      if {$res < 0} {
+         ts_log_severe "can not execute query $sql"
+         close_spawn_process $id
+         return -2
+      } elseif {$res > 0} {
+         set found 1
+         break
+      }
+      ts_log_progress
+      sleep_for_seconds 5
+   }
+   close_spawn_process $id
+
+   if {!$found} {
+      ts_log_severe "no sge_job_usage record found for job $job_id - dbwriter problem?"
+      return -2
+   }
+   return $job_id
+}
+
+#****** views/arco_dbwriter_views_seconds_expr() *******************************
+#  NAME
+#     arco_dbwriter_views_seconds_expr() -- SQL expression for a time in seconds
+#
+#  SYNOPSIS
+#     arco_dbwriter_views_seconds_expr {column}
+#
+#  FUNCTION
+#     Returns an SQL expression which converts a time column of
+#     view_job_times to seconds: MySQL has seconds, PostgreSQL an interval,
+#     Oracle a number of days.
+#
+#  INPUTS
+#     column - name of the column, e.g. job_duration
+#
+#  RESULT
+#     the SQL expression
+#*******************************************************************************
+proc arco_dbwriter_views_seconds_expr {column} {
+   set db_type [get_database_type]
+   if {$db_type eq "postgres"} {
+      return "EXTRACT(EPOCH FROM $column)"
+   } elseif {$db_type eq "oracle"} {
+      return "ROUND($column * 86400)"
+   }
+   return $column
+}
+
+#****** views/arco_dbwriter_views_job_times() **********************************
+#  NAME
+#     arco_dbwriter_views_job_times() -- check the times of view_job_times
+#
+#  FUNCTION
+#     Checks for the job of the setup function that job_duration of
+#     view_job_times matches the wallclock time of the job, and that
+#     wait_time + job_duration = turnaround_time.
+#*******************************************************************************
+proc arco_dbwriter_views_job_times {} {
+   global arco_dbwriter_views_job_id
+
+   set job_id $arco_dbwriter_views_job_id
+   set id [arco_dbwriter_views_connect]
+   if {$id eq ""} {
+      return -2
+   }
+   set sp_id [lindex $id 1]
+
+   set sql "SELECT [arco_dbwriter_views_seconds_expr wait_time] AS wait_s, "
+   append sql "[arco_dbwriter_views_seconds_expr turnaround_time] AS turnaround_s, "
+   append sql "[arco_dbwriter_views_seconds_expr job_duration] AS duration_s, "
+   append sql "wallclock_time FROM view_job_times WHERE job_number = $job_id"
+   set column_names {}
+   array set result_array {}
+   set res [sqlutil_query $sp_id "$sql" result_array column_names]
+   close_spawn_process $id
+   if {$res < 0} {
+      ts_log_severe "can not execute query $sql"
+      return -2
+   } elseif {$res == 0} {
+      ts_log_severe "no record of job $job_id found in view_job_times"
+      return -2
+   }
+
+   set wait_s [expr {round($result_array(0,0))}]
+   set turnaround_s [expr {round($result_array(0,1))}]
+   set duration_s [expr {round($result_array(0,2))}]
+   set wallclock_s $result_array(0,3)
+   ts_log_fine "job $job_id: wait_time $wait_s, turnaround_time $turnaround_s,\
+                job_duration $duration_s, wallclock_time $wallclock_s"
+   if {abs($duration_s - $wallclock_s) > 2} {
+      ts_log_severe "job $job_id: view_job_times.job_duration is $duration_s,\
+                     but the wallclock time is $wallclock_s"
+   }
+   if {$wait_s + $duration_s != $turnaround_s} {
+      ts_log_severe "job $job_id: view_job_times.wait_time $wait_s + job_duration $duration_s\
+                     != turnaround_time $turnaround_s"
+   }
+   return 0
+}
+
+#****** views/arco_dbwriter_views_groupname() **********************************
+#  NAME
+#     arco_dbwriter_views_groupname() -- check the column groupname of job views
+#
+#  FUNCTION
+#     Checks for the job of the setup function that view_accounting,
+#     view_job_log and view_job_times have the column groupname holding
+#     sge_job.j_group, and no column group.
+#*******************************************************************************
+proc arco_dbwriter_views_groupname {} {
+   global arco_dbwriter_views_job_id
+
+   set job_id $arco_dbwriter_views_job_id
+   set id [arco_dbwriter_views_connect]
+   if {$id eq ""} {
+      return -2
+   }
+   set sp_id [lindex $id 1]
+
+   # the group of the job as stored by the dbwriter
+   set sql "SELECT j_group FROM sge_job WHERE j_job_number = $job_id AND j_pe_taskid = 'NONE'"
+   set column_names {}
+   array set result_array {}
+   set res [sqlutil_query $sp_id "$sql" result_array column_names]
+   if {$res <= 0} {
+      ts_log_severe "can not read the group of job $job_id from sge_job"
+      close_spawn_process $id
+      return -2
+   }
+   set j_group $result_array(0,0)
+
+   foreach view {view_accounting view_job_log view_job_times} {
+      set sql "SELECT * FROM $view WHERE job_number = $job_id"
+      set res [sqlutil_query $sp_id "$sql" result_array column_names]
+      if {$res <= 0} {
+         ts_log_severe "no record of job $job_id found in $view"
+         continue
+      }
+      if {[lsearch -exact $column_names "group"] >= 0} {
+         ts_log_severe "$view has a column group, expected groupname: $column_names"
+      }
+      set col [lsearch -exact $column_names "groupname"]
+      if {$col < 0} {
+         ts_log_severe "$view has no column groupname: $column_names"
+      } elseif {$result_array(0,$col) ne $j_group} {
+         set groupname $result_array(0,$col)
+         ts_log_severe "$view.groupname of job $job_id is \"$groupname\", expected \"$j_group\""
+      }
+   }
+
+   close_spawn_process $id
+   return 0
+}
