@@ -46,6 +46,11 @@ set check_cleanup_function  "manop_userset_perm_cleanup"
 
 set check_functions ""
 lappend check_functions "manop_userset_perm_test"
+# CS-3660: the reserved lists can neither be deleted nor lose their ACL type. Both
+# guards came with CS-2394 and exist only from 9.2 on, which check_version_range
+# above already enforces for the whole check.
+lappend check_functions "manop_userset_reserved_nodelete"
+lappend check_functions "manop_userset_reserved_mustbeacl"
 
 # the test cases of the RBAC specification each function performs (covers)
 # or verifies a precondition of (prepares), see doc/reports/format.md
@@ -53,6 +58,8 @@ global check_test_cases
 set check_test_cases(manop_userset_perm_test) {{RSV-02 covers} {ADM-04 prepares} {ADM-05 prepares}}
 
 ## @brief Make the first foreign user an operator (but NOT a manager).
+#
+# @return 0 on success, -1 if the operator could not be added
 proc manop_userset_perm_setup {} {
    global CHECK_FIRST_FOREIGN_SYSTEM_USER manop_perm_operator manop_perm_victim
    global CHECK_SECOND_FOREIGN_SYSTEM_USER
@@ -69,8 +76,16 @@ proc manop_userset_perm_setup {} {
 }
 
 ## @brief Remove the operator again; make sure no test manager remains.
+#
+# Also brings the reserved manager/operator lists back to their saved state in
+# case a test function stopped before it could restore them itself.
+#
+# @return none
 proc manop_userset_perm_cleanup {} {
-   global manop_perm_operator manop_perm_victim CHECK_USER
+   global manop_perm_operator manop_perm_victim CHECK_USER manop_reserved_orig
+
+   manop_reserved_restore_all
+   unset -nocomplain manop_reserved_orig
 
    # remove a possibly leftover test manager (ignore errors)
    catch {del_manager $manop_perm_victim "" $CHECK_USER 0}
@@ -157,4 +172,245 @@ proc manop_userset_perm_test {} {
    if {[lsearch -exact $managers "root"] < 0} {
       ts_log_severe "root was removed from the manager list - it must be refused:\n$out"
    }
+}
+
+# ---------------------------------------------------------------------------
+# CS-3660: the reserved access lists cannot be deleted or retyped
+# ---------------------------------------------------------------------------
+
+## @brief Describe the state of a userset array that matters for the reserved lists.
+#
+# Only the type and the set of entries decide whether a reserved list is intact;
+# the entries are compared as a sorted set because qconf may print them in any order.
+#
+# @param us_var name of an array as filled by get_userset
+# @return "type <TYPE> entries <sorted entry list>"
+proc manop_reserved_state_of {us_var} {
+   upvar $us_var us
+
+   set entries {}
+   foreach entry [split $us(entries) ", \t\n"] {
+      if {$entry ne ""} {
+         lappend entries $entry
+      }
+   }
+   return "type [string toupper [string trim $us(type)]] entries [lsort -unique $entries]"
+}
+
+## @brief Read the current state of a reserved access list.
+#
+# @param name name of the access list, "manager" or "operator"
+# @return the state as given by manop_reserved_state_of, "" if the list does not exist
+proc manop_reserved_state {name} {
+   if {[get_userset $name us "" "" 0] != 0 || ![info exists us(type)] || ![info exists us(entries)]} {
+      return ""
+   }
+   return [manop_reserved_state_of us]
+}
+
+## @brief Save a reserved access list so that it can be restored after the test.
+#
+# The saved object is kept in the global array manop_reserved_orig, which the
+# cleanup function uses as well, so a list is restored even if a test function
+# stops halfway.
+#
+# @param name name of the access list, "manager" or "operator"
+# @return 1 if the list was saved, 0 if it could not be read
+proc manop_reserved_save {name} {
+   global manop_reserved_orig
+
+   if {[info exists manop_reserved_orig($name)]} {
+      ts_log_severe "the reserved access list \"$name\" is still saved from an earlier attempt that could not restore it"
+      return 0
+   }
+   if {[get_userset $name us "" "" 0] != 0 || ![info exists us(type)] || ![info exists us(entries)]} {
+      ts_log_severe "cannot read the reserved access list \"$name\" before the test"
+      return 0
+   }
+   set manop_reserved_orig($name) [array get us]
+   return 1
+}
+
+## @brief Bring a reserved access list back to the state saved by manop_reserved_save.
+#
+# Does nothing if the list is intact. A deleted "manager" list cannot be
+# re-created by a qconf request, because nobody is a manager without it;
+# qmaster seeds a missing reserved list at startup, so qmaster is restarted
+# first. The saved object is then written back as root, who is a member of
+# both lists in any case (seeded, and protected from removal).
+#
+# @param name name of the access list, "manager" or "operator"
+# @return 0 if the list is in its saved state (again), -1 otherwise
+proc manop_reserved_restore {name} {
+   global manop_reserved_orig
+   get_current_cluster_config_array ts_config
+
+   if {![info exists manop_reserved_orig($name)]} {
+      return 0
+   }
+   array set orig $manop_reserved_orig($name)
+   set want [manop_reserved_state_of orig]
+   set have [manop_reserved_state $name]
+   if {$have eq $want} {
+      return 0
+   }
+
+   ts_log_fine "restoring the reserved access list \"$name\": is \"$have\", saved \"$want\""
+   if {$have eq "" && $name eq "manager"} {
+      # qconf -km would be refused as well, so qmaster is stopped by signal
+      ts_log_fine "the manager list is gone - restarting qmaster, which seeds it again"
+      shutdown_system_daemon $ts_config(master_host) qmaster
+      # the socket can not always be re-used immediately
+      sleep_for_seconds 2
+      startup_qmaster
+      set have [manop_reserved_state $name]
+   }
+
+   set host $ts_config(master_host)
+   if {$have eq ""} {
+      set option "-Au"
+   } else {
+      set option "-Mu"
+   }
+   set tmpfile [dump_array_to_tmpfile orig $host]
+   set output [start_sge_bin "qconf" "$option $tmpfile" $host "root" prg_exit_state]
+
+   set have [manop_reserved_state $name]
+   if {$have ne $want} {
+      ts_log_severe "could not restore the reserved access list \"$name\" with qconf $option:\n$output\nis \"$have\", saved \"$want\""
+      return -1
+   }
+   return 0
+}
+
+## @brief Restore both reserved access lists and forget the saved objects.
+#
+# Called by every new test function when it starts and when it ends, and by the
+# cleanup function, so that a failing guard never leaves a changed or deleted
+# list behind, and a test function never saves the state an earlier one broke.
+# A list that could not be restored stays saved, so a later call tries again.
+#
+# @return none
+proc manop_reserved_restore_all {} {
+   global manop_reserved_orig
+
+   foreach name {operator manager} {
+      if {[manop_reserved_restore $name] == 0} {
+         unset -nocomplain manop_reserved_orig($name)
+      }
+   }
+}
+
+## @brief The reserved access lists cannot be deleted, not even by a manager.
+#
+# "qconf -dul operator" and "qconf -dul manager" as a manager must be refused
+# with MSG_USERSET_RESERVED_NODELETE_S, and both lists must keep their type and
+# entries. The operator list goes first: if the guard is broken there, it is
+# re-created at once and the manager list is not tried - deleting it would leave
+# the cluster without a manager until a qmaster restart.
+#
+# @return none (reports failures via ts_log_severe)
+proc manop_userset_reserved_nodelete {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   set host $ts_config(master_host)
+   manop_reserved_restore_all
+
+   foreach name {operator manager} {
+      if {![manop_reserved_save $name]} {
+         break
+      }
+      set want [manop_reserved_state $name]
+      set expected [translate_macro MSG_USERSET_RESERVED_NODELETE_S $name]
+
+      set output [start_sge_bin "qconf" "-dul $name" $host $CHECK_USER prg_exit_state]
+      if {![string match "*$expected*" $output]} {
+         ts_log_severe "manager \"$CHECK_USER\" was not refused with the reserved list message when running 'qconf -dul $name'.\nExpected: $expected\nOutput:\n$output"
+      }
+      if {$prg_exit_state == 0} {
+         ts_log_severe "'qconf -dul $name' exited with 0 although deleting a reserved access list must fail:\n$output"
+      }
+
+      set have [manop_reserved_state $name]
+      if {$have ne $want} {
+         ts_log_severe "the reserved access list \"$name\" changed through 'qconf -dul $name': was \"$want\", is \"$have\""
+      }
+      if {[manop_reserved_restore $name] != 0} {
+         # the cleanup function tries once more
+         return
+      }
+      if {$have eq "" && $name eq "operator"} {
+         ts_log_severe "the delete guard is broken - the manager list is not tried, deleting it would leave the cluster without a manager"
+         break
+      }
+   }
+   manop_reserved_restore_all
+}
+
+## @brief Try to change the type of a reserved access list via qconf -Mu or -mu.
+#
+# @param name   name of the access list, "manager" or "operator"
+# @param type   the type to set, e.g. "DEPT"
+# @param option "-Mu" (from a file) or "-mu" (through the editor)
+# @param host   host to run qconf on
+# @param user   user to run qconf as
+# @return the output of qconf (for -mu: the matching message, see start_vi_edit)
+proc manop_reserved_set_type {name type option host user} {
+   global manop_reserved_orig
+
+   if {$option eq "-Mu"} {
+      array set chg $manop_reserved_orig($name)
+      set chg(type) $type
+      set tmpfile [dump_array_to_tmpfile chg $host]
+      return [start_sge_bin "qconf" "-Mu $tmpfile" $host $user]
+   }
+
+   # through the editor: start_vi_edit returns the first output line that matches
+   # one of the given messages, else the whole output
+   set chg(type) $type
+   set vi_commands [build_vi_command chg]
+   add_message_to_container messages -1 [translate_macro MSG_USERSET_RESERVED_MUSTBEACL_S $name]
+   add_message_to_container messages 0 [translate_macro MSG_SGETEXT_MODIFIEDINLIST_SSSS "*" "*" "*" "*"]
+   return [start_vi_edit "qconf" "-mu $name" $vi_commands messages $host $user]
+}
+
+## @brief The reserved access lists stay of type ACL.
+#
+# Changing "operator" and "manager" to type DEPT via qconf -Mu and via qconf -mu
+# as a manager must be refused with MSG_USERSET_RESERVED_MUSTBEACL_S, and both
+# lists must keep their type and entries. A list a broken guard changed is
+# restored before the next attempt.
+#
+# @return none (reports failures via ts_log_severe)
+proc manop_userset_reserved_mustbeacl {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   set host $ts_config(master_host)
+   manop_reserved_restore_all
+
+   foreach name {operator manager} {
+      if {![manop_reserved_save $name]} {
+         break
+      }
+      set want [manop_reserved_state $name]
+      set expected [translate_macro MSG_USERSET_RESERVED_MUSTBEACL_S $name]
+
+      foreach option {-Mu -mu} {
+         set output [manop_reserved_set_type $name "DEPT" $option $host $CHECK_USER]
+         if {![string match "*$expected*" $output]} {
+            ts_log_severe "manager \"$CHECK_USER\" was not refused with the type ACL message when setting type DEPT on the reserved access list \"$name\" via qconf $option.\nExpected: $expected\nOutput:\n$output"
+         }
+         set have [manop_reserved_state $name]
+         if {$have ne $want} {
+            ts_log_severe "the reserved access list \"$name\" changed through qconf $option with type DEPT: was \"$want\", is \"$have\""
+            if {[manop_reserved_restore $name] != 0} {
+               # the cleanup function tries once more
+               return
+            }
+         }
+      }
+   }
+   manop_reserved_restore_all
 }
