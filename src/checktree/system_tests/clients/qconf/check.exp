@@ -1283,26 +1283,20 @@ proc qconf_sconfl_check {} {
    }
 }
 
-#                                                             max. column:     |
-#****** qconf/qconf_sds_check() ******
+## @brief qconf -sds: exit status and report of the detached settings
 #
-#  NAME
-#     qconf_sds_check - Display detached settings in the cluster  config
+# A queue with the host list NONE and a seq_no setting for the host group
+# @qconf_test is a detached setting: the setting can never take effect. The
+# report then exits non-zero. Since 9.2 (CS-3680) the check also adds a seq_no
+# setting for a host of the group and asserts the two findings in both output
+# forms: the plain sentences unchanged, one per finding, and the JSON document
+# with the hosts of the group the queue lacks (uncovered_hosts), valid against
+# its schema and with the same exit status. Once the queue is gone the two forms
+# agree on the empty report.
 #
-#  SYNOPSIS
-#     qconf_sds_check { } - Call get_detached_settings
-#
-#  FUNCTION
-#     Check basic functionality of qconf
-#
-#  SEE ALSO
-# sge_procedures/get_detached_settings()
-#*******************************
-
+# @return nothing
 proc qconf_sds_check {} {
-
-   global ts_config env queue_names
-   global CHECK_USER
+   global ts_config queue_names
 
    # First do a positive test
    ts_log_fine "1) Doing positive test!"
@@ -1324,10 +1318,23 @@ proc qconf_sds_check {} {
    ts_log_fine "2) Doing exit code test in case of error!\n"
 
    set nohost "NONE"
+   # the JSON form came with the record based report (CS-3680), which renamed the
+   # message of the host finding - asking for the message is asking for the feature
+   set with_json 0
+   if {$ts_config(gridengine_version) >= 92 && [sge_macro MSG_CQUEUE_UNUSEDATTRSETTING_SSS 0] != -1} {
+      set with_json 1
+   }
 
    # Just take the first queue name for testing!
    set queue [lindex $queue_names 0]
    set q_param(seq_no)	"0,\[@qconf_test=1\]"
+   if {$with_json} {
+      # the hosts of the group as the qmaster stores them; with the host list NONE
+      # every one of them is missing from the queue
+      set group_hosts [lsort [string trim [start_sge_bin "qconf" "-shgrp_resolved @qconf_test"]]]
+      set host [lindex $group_hosts 0]
+      set q_param(seq_no) "0,\[@qconf_test=1\],\[$host=2\]"
+   }
 
    ts_log_fine "adding queue \"$queue\" with vi"
    add_queue $queue $nohost q_param 0
@@ -1342,9 +1349,163 @@ proc qconf_sds_check {} {
       ts_log_fine "qconf -sds exit code on error - succeded\n$result0"
    }
 
+   if {$with_json} {
+      qconf_sds_check_plain $queue $host
+      qconf_sds_check_json $queue $host $group_hosts
+   }
+
    #clean up the queue
    del_queue $queue $nohost 0 1
 
+   if {$with_json} {
+      qconf_sds_check_empty
+   }
+}
+
+## @brief The plain report of the two findings of qconf_sds_check, sentence for sentence
+#
+# The sentences are built from the message catalogue, so they are the ones the
+# report wrote before it was built from records (CS-3680). Only the lines naming
+# the test queue are compared, in order: the entries of seq_no are reported in
+# the order they were configured, the host group first. Other queues of the
+# cluster are not this check's.
+#
+# @param queue the test queue
+# @param host the host the queue's host specific seq_no setting names
+# @return nothing
+proc qconf_sds_check_plain {queue host} {
+   global prg_exit_state
+
+   set output [start_sge_bin "qconf" "-sds"]
+   if {$prg_exit_state == 0} {
+      ts_log_severe "qconf -sds exits 0 for a report that is not empty:\n$output"
+   }
+
+   set expected {}
+   lappend expected [translate_macro MSG_CQUEUE_DEFOVERWRITTEN_SSSSS "seq_no" "@qconf_test" $queue \
+                                     "@qconf_test" $queue]
+   lappend expected [translate_macro MSG_CQUEUE_UNUSEDATTRSETTING_SSS "seq_no" $host $queue]
+
+   set found {}
+   foreach line [split $output "\n"] {
+      set line [string trimright $line "\r"]
+      if {[string first "\"$queue\"" $line] >= 0} {
+         lappend found $line
+      }
+   }
+
+   if {$found != $expected} {
+      ts_log_severe "qconf -sds plain report for queue $queue differs\nexpected:\n[join $expected "\n"]\n\
+                     got:\n[join $found "\n"]"
+   }
+}
+
+## @brief The JSON report of the two findings of qconf_sds_check
+#
+# Asserts the exit status, the schema named in $id, the two findings of the test
+# queue with exactly the members their finding type defines, the uncovered hosts
+# of the host group, and the document's validity against
+# ocs-qconf-detached_settings-list.schema.json.
+#
+# @param queue the test queue
+# @param host the host the queue's host specific seq_no setting names
+# @param group_hosts the hosts of @qconf_test, sorted; all of them are uncovered
+# @return nothing
+proc qconf_sds_check_json {queue host group_hosts} {
+   global prg_exit_state
+
+   set output [start_sge_bin "qconf" "-sds -fmt json"]
+   if {$prg_exit_state == 0} {
+      ts_log_severe "qconf -sds -fmt json exits 0 for a report that is not empty:\n$output"
+   }
+   if {[catch {set doc [::json::json2dict $output]} err]} {
+      ts_log_severe "qconf -sds -fmt json wrote no JSON document: $err\n$output"
+      return
+   }
+   if {![dict exists $doc "detached_settings"]} {
+      ts_log_severe "qconf -sds -fmt json has no detached_settings array:\n$output"
+      return
+   }
+   if {![dict exists $doc "\$id"] ||
+       ![string match "*/ocs-qconf-detached_settings-list.schema.json" [dict get $doc "\$id"]]} {
+      ts_log_severe "qconf -sds -fmt json does not name its schema in \$id:\n$output"
+   }
+
+   set expected [dict create]
+   dict set expected "host_not_in_hostlist" [dict create object_type cqueue object $queue attribute seq_no \
+                                                finding host_not_in_hostlist host $host]
+   dict set expected "hostgroup_not_covered" [dict create object_type cqueue object $queue attribute seq_no \
+                                                 finding hostgroup_not_covered hostgroup "@qconf_test" \
+                                                 uncovered_hosts $group_hosts]
+   set seen 0
+   foreach finding [dict get $doc "detached_settings"] {
+      if {![dict exists $finding object] || [dict get $finding object] != $queue} {
+         continue
+      }
+      incr seen
+      set type [dict get $finding finding]
+      if {![dict exists $expected $type]} {
+         ts_log_severe "qconf -sds -fmt json: unexpected finding for queue $queue: $finding"
+         continue
+      }
+      set want [dict get $expected $type]
+      if {[lsort [dict keys $finding]] != [lsort [dict keys $want]]} {
+         ts_log_severe "qconf -sds -fmt json: finding $type has the members [lsort [dict keys $finding]],\
+                        expected [lsort [dict keys $want]]"
+         continue
+      }
+      dict for {key value} $want {
+         if {[dict get $finding $key] != $value} {
+            ts_log_severe "qconf -sds -fmt json: finding $type has $key \"[dict get $finding $key]\",\
+                           expected \"$value\""
+         }
+      }
+   }
+   if {$seen != 2} {
+      ts_log_severe "qconf -sds -fmt json: expected 2 findings for queue $queue, got $seen:\n$output"
+   }
+
+   qconf_sds_validate $output
+}
+
+## @brief With the test queue gone, plain and JSON report agree on the empty report
+#
+# If the cluster has no other detached setting, the plain report exits 0 and the
+# JSON report must exit 0 as well and be the envelope with an empty array.
+# Otherwise only the agreement of the exit status is asserted.
+#
+# @return nothing
+proc qconf_sds_check_empty {} {
+   global prg_exit_state
+
+   set plain [start_sge_bin "qconf" "-sds"]
+   set plain_exit $prg_exit_state
+   set output [start_sge_bin "qconf" "-sds -fmt json"]
+   if {($plain_exit == 0) != ($prg_exit_state == 0)} {
+      ts_log_severe "qconf -sds exits $plain_exit, with -fmt json $prg_exit_state\n$plain\n$output"
+      return
+   }
+   if {$plain_exit != 0} {
+      ts_log_fine "the cluster has other detached settings, the empty report is not checked:\n$plain"
+      return
+   }
+   if {[catch {set doc [::json::json2dict $output]} err] || ![dict exists $doc "detached_settings"] ||
+       [llength [dict get $doc "detached_settings"]] != 0} {
+      ts_log_severe "qconf -sds -fmt json: the empty report is not an empty detached_settings array:\n$output"
+      return
+   }
+   qconf_sds_validate $output
+}
+
+## @brief Validate a qconf -sds JSON document against its schema, if ajv is installed
+# @param json the document
+# @return nothing
+proc qconf_sds_validate {json} {
+   if {[ts_json_ajv_available]} {
+      ts_json_validate $json "detached_settings-list"
+   } else {
+      ts_log_fine "ajv is not available on the master host, the schema validation is skipped"
+   }
 }
 
 #                                                      max. column:     |
