@@ -30,17 +30,31 @@
 #     with this job; checks of further views get a check function of their
 #     own.
 #
+#     The start time of the job comes from the clock of the execution host,
+#     the submission time from the clock of the master host. If the clock of
+#     the execution host is behind, the start time can be before the
+#     submission time. Up to schema version 12 the job was then missing in
+#     view_accounting and view_job_times; since version 13 the views accept a
+#     start time up to one hour before the submission time. The check
+#     functions fail if the job is missing in a view.
+#
 #     - arco_dbwriter_views_job_times: job_duration of view_job_times matches
 #       the wallclock time of the job, and wait_time + job_duration =
-#       turnaround_time. In MySQL the times are seconds; up to schema version
-#       12 they were computed by subtracting DATETIME values, which is wrong
-#       across a minute boundary. The times are of type interval in
-#       PostgreSQL and a number of days in Oracle; the test converts them to
-#       seconds.
+#       turnaround_time (+/- 1 second, PostgreSQL has fractions of seconds).
+#       In MySQL the times are seconds; up to schema version 12 they were
+#       computed by subtracting DATETIME values, which is wrong across a
+#       minute boundary. The times are of type interval in PostgreSQL and a
+#       number of days in Oracle; the test converts them to seconds.
 #     - arco_dbwriter_views_groupname: view_accounting, view_job_log and
 #       view_job_times have the column groupname holding sge_job.j_group, and
 #       no column group. Up to schema version 12 the column was named group in
 #       the PostgreSQL views view_accounting and view_job_log.
+#     - arco_dbwriter_views_clock_skew: runs a short job on every execution
+#       host, without the job of the setup function, and checks that all of
+#       them are in view_accounting and view_job_times. A host whose clock is
+#       slightly behind the clock of the master host starts a job before its
+#       submission time; the check logs such jobs. If no host has such a
+#       clock, the check passes without having seen one.
 #********************************************************************************
 
 # define global variable in this namespace
@@ -71,6 +85,7 @@ set check_cleanup_function arco_dbwriter_views_cleanup
 set check_functions {}
 lappend check_functions "arco_dbwriter_views_job_times"
 lappend check_functions "arco_dbwriter_views_groupname"
+lappend check_functions "arco_dbwriter_views_clock_skew"
 
 # -------- local test procedures: initialization------------------------------
 
@@ -165,26 +180,16 @@ proc arco_dbwriter_views_connect {} {
 #     different minutes, and waits until the dbwriter has stored its
 #     accounting record in sge_job_usage.
 #
-#     The job is submitted on hold and released after some seconds: the views
-#     only show jobs whose start time is not before their submission time, but
-#     the start time comes from the clock of the execution host, which may be
-#     behind the clock of the master host.
-#
 #  RESULT
 #     the job id, or a value <= 0 on error
 #*******************************************************************************
 proc arco_dbwriter_views_run_job {} {
    get_current_cluster_config_array ts_config
 
-   set job_args "-o /dev/null -j y -h -N arco_views"
+   set job_args "-o /dev/null -j y -N arco_views"
    append job_args " $ts_config(product_root)/examples/jobs/sleeper.sh 65"
    set job_id [submit_job $job_args]
    if {$job_id <= 0} {
-      return -1
-   }
-   sleep_for_seconds 3
-   if {[release_job $job_id] != 0} {
-      delete_job $job_id 1
       return -1
    }
    if {[wait_for_jobstart $job_id "" 60 1 1] != 0} {
@@ -199,35 +204,54 @@ proc arco_dbwriter_views_run_job {} {
    if {$id eq ""} {
       return -2
    }
-   set sp_id [lindex $id 1]
+   set ret [arco_dbwriter_views_wait_for_import [lindex $id 1] $job_id]
+   close_spawn_process $id
+   if {$ret != 0} {
+      return -2
+   }
+   return $job_id
+}
 
-   # wait for the dbwriter to import the accounting record of the job
-   set sql "SELECT ju.ju_id FROM sge_job j, sge_job_usage ju "
-   append sql "WHERE j.j_id = ju.ju_parent AND j.j_job_number = $job_id"
+#****** views/arco_dbwriter_views_wait_for_import() ****************************
+#  NAME
+#     arco_dbwriter_views_wait_for_import() -- wait for accounting records
+#
+#  SYNOPSIS
+#     arco_dbwriter_views_wait_for_import {sp_id job_ids}
+#
+#  FUNCTION
+#     Waits until the dbwriter has stored an accounting record in
+#     sge_job_usage for each of the given jobs.
+#
+#  INPUTS
+#     sp_id   - spawn id of the connected sqlutil
+#     job_ids - list of job numbers
+#
+#  RESULT
+#     0 if the records of all jobs are found, -1 on error or timeout
+#*******************************************************************************
+proc arco_dbwriter_views_wait_for_import {sp_id job_ids} {
+   set sql "SELECT DISTINCT j.j_job_number FROM sge_job j, sge_job_usage ju "
+   append sql "WHERE j.j_id = ju.ju_parent AND j.j_job_number IN ([join $job_ids ","])"
+   set expected [llength $job_ids]
    set column_names {}
    array set result_array {}
-   set found 0
+   set res 0
    set polls [arco_dbwriter_poll_count]
    for {set i 0} {$i < $polls} {incr i} {
       set res [sqlutil_query $sp_id "$sql" result_array column_names]
       if {$res < 0} {
          ts_log_severe "can not execute query $sql"
-         close_spawn_process $id
-         return -2
-      } elseif {$res > 0} {
-         set found 1
-         break
+         return -1
+      } elseif {$res == $expected} {
+         return 0
       }
       ts_log_progress
       sleep_for_seconds 5
    }
-   close_spawn_process $id
 
-   if {!$found} {
-      ts_log_severe "no sge_job_usage record found for job $job_id - dbwriter problem?"
-      return -2
-   }
-   return $job_id
+   ts_log_severe "found sge_job_usage records of $res of the jobs $job_ids - dbwriter problem?"
+   return -1
 }
 
 #****** views/arco_dbwriter_views_seconds_expr() *******************************
@@ -303,7 +327,8 @@ proc arco_dbwriter_views_job_times {} {
       ts_log_severe "job $job_id: view_job_times.job_duration is $duration_s,\
                      but the wallclock time is $wallclock_s"
    }
-   if {$wait_s + $duration_s != $turnaround_s} {
+   # each time is rounded, so the sum may differ by one second
+   if {abs($wait_s + $duration_s - $turnaround_s) > 1} {
       ts_log_severe "job $job_id: view_job_times.wait_time $wait_s + job_duration $duration_s\
                      != turnaround_time $turnaround_s"
    }
@@ -357,6 +382,100 @@ proc arco_dbwriter_views_groupname {} {
       } elseif {$result_array(0,$col) ne $j_group} {
          set groupname $result_array(0,$col)
          ts_log_severe "$view.groupname of job $job_id is \"$groupname\", expected \"$j_group\""
+      }
+   }
+
+   close_spawn_process $id
+   return 0
+}
+
+#****** views/arco_dbwriter_views_clock_skew() *********************************
+#  NAME
+#     arco_dbwriter_views_clock_skew() -- check jobs started on all hosts
+#
+#  FUNCTION
+#     Runs a short job on every execution host and checks that all of them
+#     are in view_accounting and view_job_times.
+#
+#     The submission time of a job is taken on the master host, the start time
+#     on the execution host. If the clock of an execution host is slightly
+#     behind, a job which starts right after its submission has a start time
+#     before its submission time. Up to schema version 12 the views did not
+#     show such a job. The jobs are not held, so that they start as early as
+#     possible; the check logs the jobs which started before their submission
+#     time.
+#*******************************************************************************
+proc arco_dbwriter_views_clock_skew {} {
+   get_current_cluster_config_array ts_config
+
+   set job_ids {}
+   foreach host $ts_config(execd_nodes) {
+      set job_args "-o /dev/null -j y -l h=$host -N arco_skew"
+      append job_args " $ts_config(product_root)/examples/jobs/sleeper.sh 1"
+      set job_id [submit_job $job_args]
+      if {$job_id <= 0} {
+         return -1
+      }
+      lappend job_ids $job_id
+   }
+   if {[wait_for_end_of_all_jobs 120] != 0} {
+      return -1
+   }
+
+   set id [arco_dbwriter_views_connect]
+   if {$id eq ""} {
+      return -2
+   }
+   set sp_id [lindex $id 1]
+   if {[arco_dbwriter_views_wait_for_import $sp_id $job_ids] != 0} {
+      close_spawn_process $id
+      return -2
+   }
+   set job_list [join $job_ids ","]
+   set column_names {}
+   array set result_array {}
+
+   # the jobs which started before their submission time
+   set sql "SELECT DISTINCT j.j_job_number FROM sge_job j, sge_job_usage ju "
+   append sql "WHERE j.j_id = ju.ju_parent AND ju.ju_start_time < j.j_submission_time "
+   append sql "AND j.j_job_number IN ($job_list)"
+   set res [sqlutil_query $sp_id "$sql" result_array column_names]
+   if {$res < 0} {
+      ts_log_severe "can not execute query $sql"
+      close_spawn_process $id
+      return -2
+   }
+   set early_jobs {}
+   for {set i 0} {$i < $res} {incr i} {
+      lappend early_jobs $result_array($i,0)
+   }
+   if {[llength $early_jobs] > 0} {
+      ts_log_fine "jobs started before their submission time: $early_jobs"
+   } else {
+      ts_log_fine "no job started before its submission time, the clocks of the hosts agree"
+   }
+
+   # all jobs have to be in the views
+   foreach view {view_accounting view_job_times} {
+      set sql "SELECT DISTINCT job_number FROM $view WHERE job_number IN ($job_list)"
+      set res [sqlutil_query $sp_id "$sql" result_array column_names]
+      if {$res < 0} {
+         ts_log_severe "can not execute query $sql"
+         continue
+      }
+      set found {}
+      for {set i 0} {$i < $res} {incr i} {
+         lappend found $result_array($i,0)
+      }
+      set missing {}
+      foreach job_id $job_ids {
+         if {[lsearch -exact $found $job_id] < 0} {
+            lappend missing $job_id
+         }
+      }
+      if {[llength $missing] > 0} {
+         ts_log_severe "$view misses the jobs $missing\
+                        (jobs started before their submission time: $early_jobs)"
       }
    }
 
