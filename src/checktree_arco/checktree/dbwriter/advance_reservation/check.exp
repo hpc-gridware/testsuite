@@ -572,12 +572,12 @@ proc arco_dbwriter_ar_job {} {
       }
    }
 
-   # the job runs 5 seconds
+   # the job runs 5 seconds; PostgreSQL has an interval, Oracle and MySQL have seconds
    set db_type [get_database_type]
    if {$db_type eq "postgres"} {
       set duration "EXTRACT(EPOCH FROM job_duration)"
    } elseif {$db_type eq "oracle"} {
-      set duration "ROUND(job_duration * 86400)"
+      set duration "ROUND(job_duration)"
    } else {
       set duration "job_duration"
    }
