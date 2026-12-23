@@ -56,6 +56,9 @@ proc ssos_add_queue_level_setup {} {
 
    set ssos_add_queue_host [lindex $ts_config(execd_nodes) 0]
 
+   # the slot capacity of an exec host is its number of cores, sub.q needs 3 slots
+   setup_host_slots_for_binding $ssos_add_queue_host
+
    set queue_conf(slots) 3
    add_queue "sub.q" $ssos_add_queue_host queue_conf
 }
@@ -71,6 +74,7 @@ proc ssos_add_queue_level_cleanup {} {
 
    del_queue "super.q" "" 1 1 "" "" 0
    del_queue "sub.q" "" 1 1 "" "" 0
+   cleanup_host_slots_for_binding
    unset -nocomplain ssos_add_queue_host
 }
 
