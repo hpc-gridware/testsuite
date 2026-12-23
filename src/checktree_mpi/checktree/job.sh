@@ -2,7 +2,7 @@
 #___INFO__MARK_BEGIN_NEW__
 ###########################################################################
 #
-#  Copyright 2025 HPC-Gridware GmbH
+#  Copyright 2025-2026 HPC-Gridware GmbH
 #
 #  Licensed under the Apache License, Version 2.0 (the "License");
 #  you may not use this file except in compliance with the License.
@@ -27,33 +27,12 @@ fi
 TASK_SCRIPT=$1
 shift
 
-# path to the MPI implementation
-if [ -z "$MPIR_HOME" ]; then
-    echo "MPIR_HOME is not set"
-    exit 1
+# MPI_ENV_SCRIPT sets up the environment of the MPI installation in MPIR_HOME
+if [ -z "$MPI_ENV_SCRIPT" ]; then
+   echo "MPI_ENV_SCRIPT is not set"
+   exit 1
 fi
-echo "MPIR_HOME=$MPIR_HOME"
-
-PATH=$MPIR_HOME/bin:$PATH
-export PATH
-echo "PATH=$PATH"
-
-LD_LIBRARY_PATH="$MPIR_HOME/lib:$LD_LIBRARY_PATH"
-export LD_LIBRARY_PATH
-
-# Intel MPI does not ship libfabric since 2021.19, it is a separate component of the oneAPI
-# installation, next to the MPI installation
-if [ -f "$MPIR_HOME/env/vars.sh" ] && [ ! -d "$MPIR_HOME/opt/mpi/libfabric" ]; then
-   LIBFABRIC_ROOT=`readlink -f "$MPIR_HOME"`/../../libfabric/latest
-   if [ -d "$LIBFABRIC_ROOT/lib" ]; then
-      LIBFABRIC_ROOT=`readlink -f "$LIBFABRIC_ROOT"`
-      LD_LIBRARY_PATH="$LIBFABRIC_ROOT/lib:$LD_LIBRARY_PATH"
-      FI_PROVIDER_PATH="$LIBFABRIC_ROOT/lib/libfabric"
-      export FI_PROVIDER_PATH
-      echo "FI_PROVIDER_PATH=$FI_PROVIDER_PATH"
-   fi
-fi
-echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+. "$MPI_ENV_SCRIPT"
 
 echo "Job $JOB_ID"
 
