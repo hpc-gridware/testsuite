@@ -302,7 +302,7 @@ proc ckpt_pet_start_execd {host} {
 # @param what      the tasks that have to migrate, for the error message
 # @return nothing; reports a failure through ts_log_severe
 proc ckpt_pet_shutdown_migration {ckpt task_host kej_host expected what} {
-   global ckpt_pet_hosts ckpt_pet_execd_down
+   global CHECK_USER ckpt_pet_hosts ckpt_pet_execd_down
 
    set job_id [ckpt_pet_submit_job $ckpt $task_host]
    if {$job_id <= 0} {
@@ -337,6 +337,12 @@ proc ckpt_pet_shutdown_migration {ckpt task_host kej_host expected what} {
    }
    ckpt_pet_start_execd $kej_host
    delete_job $job_id 1
+
+   # The restarted execd adopted the shepherds of the job, they are not its children: it notices
+   # their end only when it polls them, once a minute. Until then it keeps the job, and the systemd
+   # slice of the job with it, after qmaster has forgotten the job already.
+   set job_dir "[get_spool_dir $kej_host execd]/active_jobs/$job_id.1"
+   wait_for_remote_dir $kej_host $CHECK_USER $job_dir 120 1 1
 
    set tasks [ckpt_pet_migrated_tasks $lines]
    if {$tasks != $expected} {
