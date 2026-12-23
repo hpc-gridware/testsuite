@@ -1,6 +1,6 @@
 ###########################################################################
 #
-#  Copyright 2025 HPC-Gridware GmbH
+#  Copyright 2025-2026 HPC-Gridware GmbH
 #
 #  Licensed under the Apache License, Version 2.0 (the "License");
 #  you may not use this file except in compliance with the License.
@@ -55,47 +55,14 @@ lappend check_functions "mpi_basic_restart"
 # -------- local test procedures: initialization------------------------------
 
 proc mpi_basic_setup {} {
-   get_current_cluster_config_array ts_config
-   global mpi_basic_backup mpi_basic_global_conf
-
-   # with 9.1.0 the default host slots capacity might be too low
-   setup_host_slots_for_binding
-
-   # make sure accounting records are written quickly
-   get_config mpi_basic_global_conf
-   set conf(reporting_params) [add_or_replace_param $mpi_basic_global_conf(reporting_params) "accounting_flush_time" "accounting_flush_time=0"]
-   set_config conf
-   # we will create parallel environments and checkpointing environents during the test
-   # backup the current list
-   get_pe_list mpi_basic_backup(pe_list)
-   get_ckpt_list mpi_basic_backup(ckpt_list)
-
-   # create a test queue
-   # With 4 slots per queue instance, the 8-slot job cannot run on one host alone, so
-   # mpi_basic_restart has to restart it on its former slave hosts after the migration.
-   # Before 9.1.10 such a job stayed pending (CS-1157), so older versions get 8 slots,
-   # which lets the scheduler place the restarted job on its master host alone.
-   if {[is_version_in_range "9.1.10"]} {
-      set q(slots) 4
-   } else {
-      set q(slots) 8
-   }
-   add_queue "mpi.q" [get_all_hosts_hostgroup] q
-
-   # create the example's checkpointing environment and add it to the queue
-   mpi_configure_ckpt
+   # mpi_basic_restart needs the checkpointing environment of the MPI example
+   mpi_setup_test
 }
 
 proc mpi_basic_setup_level {} {
-   global CHECK_ACT_LEVEL
    global mpi_basic_mpi_list
 
-   if {$CHECK_ACT_LEVEL == 0} {
-      set mpi_basic_mpi_list [lindex [config_mpi_get_mpi_list] 0]
-   } else {
-      set mpi_basic_mpi_list [config_mpi_get_mpi_list]
-   }
-   #set mpi_basic_mpi_list "mpich"
+   set mpi_basic_mpi_list [mpi_get_test_mpi_list]
 }
 
 proc mpi_basic_cleanup_level {} {
@@ -103,38 +70,11 @@ proc mpi_basic_cleanup_level {} {
 }
 
 proc mpi_basic_cleanup {} {
-   get_current_cluster_config_array ts_config
-   global mpi_basic_backup mpi_basic_global_conf
    global mpi_basic_mpi_list
 
-   delete_all_jobs
-   wait_for_end_of_all_jobs
+   mpi_cleanup_test
 
-   del_queue "mpi.q" "" 1 1
-
-   get_pe_list pe_list
-   foreach pe $pe_list {
-      if {[lsearch -exact $mpi_basic_backup(pe_list) $pe] == -1} {
-         # this PE was created during the test
-         ts_log_fine "deleting PE $pe"
-         del_pe $pe
-      }
-   }
-
-   get_ckpt_list ckpt_list
-   foreach ckpt $ckpt_list {
-      if {[lsearch -exact $mpi_basic_backup(ckpt_list) $ckpt] == -1} {
-         # this CKPT was created during the test
-         ts_log_fine "deleting CKPT $ckpt"
-         del_ckpt $ckpt
-      }
-   }
-
-   reset_config mpi_basic_global_conf
-
-   cleanup_host_slots_for_binding
-
-   unset -nocomplain mpi_basic_backup mpi_basic_global_conf mpi_basic_mpi_list
+   unset -nocomplain mpi_basic_mpi_list
 }
 
 proc mpi_basic_run_job {mpi version arch dir with_reschedule} {
@@ -157,6 +97,8 @@ proc mpi_basic_run_job {mpi version arch dir with_reschedule} {
    set install_dir "$base_dir/$mpi-$version/$master_arch"
    set output_file "testmpi.out"
    set job_opts "-cwd -o $output_file -j y -cwd -v MPIR_HOME=$install_dir"
+   set env_script "$ts_config(testsuite_root_dir)/checktree_mpi/checktree/mpi_env.sh"
+   append job_opts " -v MPI_ENV_SCRIPT=$env_script"
    if {$with_reschedule} {
       append job_opts " -ckpt testmpi.ckpt"
    }
@@ -196,12 +138,12 @@ proc mpi_basic_run_job {mpi version arch dir with_reschedule} {
       set mpi_failures {}
       expect {
          full_buffer {
-            ts_log_severe [mpi_basic_job_error $job_id $mpi $version $master_host \
+            ts_log_severe [mpi_job_error $job_id $mpi $version $master_host \
                               "the expect buffer is full" $job_output $mpi_failures]
             set ret 0
          }
          eof {
-            ts_log_severe [mpi_basic_job_error $job_id $mpi $version $master_host \
+            ts_log_severe [mpi_job_error $job_id $mpi $version $master_host \
                               "tail -f of the job output ended" $job_output $mpi_failures]
             set ret 0
          }
@@ -211,7 +153,7 @@ proc mpi_basic_run_job {mpi version arch dir with_reschedule} {
             } else {
                set reason "the job wrote no output for $timeout s"
             }
-            ts_log_severe [mpi_basic_job_error $job_id $mpi $version $master_host \
+            ts_log_severe [mpi_job_error $job_id $mpi $version $master_host \
                               $reason $job_output $mpi_failures]
             set ret 0
          }
@@ -279,42 +221,6 @@ proc mpi_basic_run_job {mpi version arch dir with_reschedule} {
    close_spawn_process $id
 
    return $ret
-}
-
-###
-# @brief build the error message for an MPI job that did not finish as expected
-#
-# @param job_id       - id of the MPI job
-# @param mpi          - name of the MPI installation
-# @param version      - version of the MPI installation
-# @param master_host  - host the master task of the job runs on
-# @param reason       - why waiting for the job output ended
-# @param job_output   - the non-empty job output lines seen so far
-# @param mpi_failures - the output lines in which mpirun reports a failed process
-# @return the error message
-##
-proc mpi_basic_job_error {job_id mpi version master_host reason job_output mpi_failures} {
-   set msg "job $job_id ($mpi $version, master task on $master_host): $reason"
-
-   if {[get_qstat_j_info $job_id qstat_j_info] == 1} {
-      append msg "\nthe job is still in the cluster"
-   } else {
-      append msg "\nthe job has ended"
-   }
-
-   if {[llength $mpi_failures] > 0} {
-      append msg "\nmpirun reported:\n   [join $mpi_failures "\n   "]"
-   }
-
-   set max_lines 30
-   if {[llength $job_output] == 0} {
-      append msg "\nthe job wrote no output"
-   } else {
-      append msg "\nlast $max_lines lines of the job output:\n   "
-      append msg [join [lrange $job_output end-[expr $max_lines - 1] end] "\n   "]
-   }
-
-   return $msg
 }
 
 proc mpi_basic_check_accounting {job_id dir} {
@@ -408,27 +314,6 @@ proc mpi_basic_compare_usage {usage_var acct_var processor errors_var} {
 #   }
 }
 
-proc mpi_basic_get_mpi_versions {mpi} {
-   global CHECK_ACT_LEVEL
-
-   # sort the versions in dictionary order, so that the latest version is at the end
-   set all_versions [lsort -dictionary [config_mpi_get_mpi_versions $mpi]]
-
-   switch $CHECK_ACT_LEVEL {
-      0 -
-      100 {
-         # only the latest version
-         set mpi_versions [lindex $all_versions end]
-      }
-      200 {
-         # all versions
-         set mpi_versions $all_versions
-      }
-   }
-
-   return $mpi_versions
-}
-
 proc mpi_basic_functional {{with_reschedule 0}} {
    get_current_cluster_config_array ts_config
    global mpi_basic_mpi_list
@@ -450,7 +335,7 @@ proc mpi_basic_functional {{with_reschedule 0}} {
       }
 
       # get the list of versions we want to test
-      set mpi_versions [mpi_basic_get_mpi_versions $mpi]
+      set mpi_versions [mpi_get_test_versions $mpi]
 
       foreach version $mpi_versions {
          ts_log_frame

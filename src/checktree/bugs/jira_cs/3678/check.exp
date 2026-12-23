@@ -1,0 +1,141 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3678: the scheduler aborts sge_qmaster with "duplicate key in unique field ULNG_value in
+# list job ids" when it schedules two tasks of an array job in one run.
+#
+# With schedd_job_info true the scheduler keeps the messages of a dispatch attempt with the job
+# category, once the category holds more than one job, and adds them to the messages of the next
+# job of the category. The cached messages already hold the number of the array job after its
+# first task, and adding it again for the next task threw an exception.
+#
+# A plain job and an array job with the same requests make up one category. Both request one
+# host, so every other host gives a message. They are released together, so that one scheduling
+# run sees both.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3678"
+set check_category        "BUG SCHEDULER VERIFIED"
+set check_description(0)  "two array tasks in one scheduling run with schedd_job_info true"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function   cs3678_setup
+set check_cleanup_function cs3678_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3678_array_tasks_in_one_run"
+
+## @brief Switch on the scheduler messages, choose the host the jobs request
+#
+# @return 0 on success, 99 if the cluster has less than two execution hosts
+proc cs3678_setup {} {
+   get_current_cluster_config_array ts_config
+   global cs3678_host cs3678_schedd_backup
+
+   # the hosts the jobs cannot use give the messages
+   if {[llength $ts_config(execd_nodes)] < 2} {
+      ts_log_config "the check needs at least two execution hosts"
+      return 99
+   }
+   set cs3678_host [lindex [host_conf_get_suited_hosts 1] 0]
+
+   get_schedd_config cs3678_schedd_backup
+   set sconf(schedd_job_info) "true"
+   set_schedd_config sconf
+   return 0
+}
+
+## @brief Delete the jobs, restore the scheduler configuration
+proc cs3678_cleanup {} {
+   global cs3678_host cs3678_schedd_backup
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   set_schedd_config cs3678_schedd_backup
+   unset -nocomplain cs3678_host cs3678_schedd_backup
+}
+
+## @brief Is sge_qmaster still running? If not, report it and start it again
+#
+# The jobs are deleted right after the restart, before the scheduler aborts sge_qmaster again.
+#
+# @return 1 when sge_qmaster is running, 0 when it had to be restarted
+proc cs3678_qmaster_survived {} {
+   get_current_cluster_config_array ts_config
+
+   if {[is_qmaster_alive $ts_config(master_host) [get_qmaster_spool_dir]]} {
+      return 1
+   }
+
+   ts_log_severe "sge_qmaster is no longer running after the jobs were scheduled"
+   startup_qmaster
+   delete_all_jobs 1 1
+   return 0
+}
+
+## @brief Two tasks of an array job in one scheduling run keep sge_qmaster alive
+#
+# The plain job is dispatched first and its messages are cached with the category. The first
+# task of the array job adds the array job to them, the second task gets these messages back.
+proc cs3678_array_tasks_in_one_run {} {
+   get_current_cluster_config_array ts_config
+   global cs3678_host
+
+   set sleeper "$ts_config(product_root)/examples/jobs/sleeper.sh"
+   set args "-h -l h=$cs3678_host -o /dev/null -j y"
+   set job_id [submit_job "$args $sleeper 600"]
+   set array_id [submit_job "$args -t 1-4 $sleeper 600"]
+   if {$job_id <= 0 || $array_id <= 0} {
+      ts_log_severe "cannot submit the jobs"
+      return
+   }
+
+   # one qrls for both, so that the next scheduling run sees both
+   set output [start_sge_bin "qrls" "$job_id $array_id"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qrls $job_id $array_id exited with $prg_exit_state:\n$output"
+      return
+   }
+
+   # the scheduling run which starts the plain job sees the array job too
+   wait_for_jobstart $job_id "" 60 0
+   if {![cs3678_qmaster_survived]} {
+      return
+   }
+   if {[is_job_running $job_id ""] != 1} {
+      ts_log_severe "job $job_id does not run on host $cs3678_host"
+   }
+}

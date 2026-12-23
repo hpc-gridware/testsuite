@@ -200,7 +200,16 @@ proc write_autoinst_config {filename host {do_cleanup 1} {file_delete_wait 1} {e
    } else {
       append auto_config_content "QMASTER_SPOOL_DIR=\"$ts_config(product_root)/$ts_config(cell)/spool/qmaster\"\n"
    }
-   append auto_config_content "EXECD_SPOOL_DIR=\"$ts_config(product_root)/$ts_config(cell)/spool\"\n"
+   # the global execd_spool_dir: the local execd spool directory of the master host, as the
+   # interactive installation enters it, so that both installations give the same global
+   # configuration; without a local one the default spool directory
+   set spooldir [get_local_spool_dir $ts_config(master_host) execd 0]
+   if {$spooldir != ""} {
+      append auto_config_content "EXECD_SPOOL_DIR=\"$spooldir\"\n"
+      set local_execd_spool_set 1
+   } else {
+      append auto_config_content "EXECD_SPOOL_DIR=\"$ts_config(product_root)/$ts_config(cell)/spool\"\n"
+   }
    append auto_config_content "GID_RANGE=\"$gid_range\"\n"
    append auto_config_content "SPOOLING_METHOD=\"$ts_config(spooling_method)\"\n"
    append auto_config_content "DB_SPOOLING_DIR=\"$db_dir\"\n"

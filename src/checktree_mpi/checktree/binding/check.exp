@@ -1,0 +1,412 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_need_running_system
+global check_version_range
+
+# bind_rank.sh, the start_proc_args of the PE templates and the cores of every host in the
+# pe_hostfile (CS-3674, CS-3675) came with 9.1.10
+set check_version_range "9.1.10"
+
+# define test's name and run level descriptions
+set check_name            "mpi_binding"
+set check_category        "BINDING MPI PARALLEL VERIFIED"
+set check_description(0)    "MPI rank binding with -binstance pe, latest version of the first MPI"
+set check_description(100)  "MPI rank binding with -binstance pe, latest version of all MPIs"
+set check_description(200)  "MPI rank binding with -binstance pe, all versions of all MPIs"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function mpi_binding_setup
+set check_setup_level_function mpi_binding_setup_level
+set check_cleanup_level_function mpi_binding_cleanup_level
+set check_cleanup_function mpi_binding_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "mpi_binding_wrapper"
+lappend check_functions "mpi_binding_pe_hostfile"
+
+# -------- local test procedures: initialization------------------------------
+
+proc mpi_binding_setup {} {
+   # the queue mpi.q, no checkpointing environment
+   mpi_setup_test 0
+}
+
+proc mpi_binding_setup_level {} {
+   global mpi_binding_mpi_list
+
+   set mpi_binding_mpi_list [mpi_get_test_mpi_list]
+}
+
+proc mpi_binding_cleanup_level {} {
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+}
+
+proc mpi_binding_cleanup {} {
+   global mpi_binding_mpi_list
+
+   mpi_cleanup_test
+
+   unset -nocomplain mpi_binding_mpi_list
+}
+
+# -------- check functions ----------------------------------------------------
+
+###
+# @brief the ranks are bound by $SGE_ROOT/mpi/bind_rank.sh according to SGE_BINDING_CPUSET
+##
+proc mpi_binding_wrapper {} {
+   mpi_binding_test "wrapper"
+}
+
+###
+# @brief the MPI binds the ranks to the cores in the pe_hostfile, with the rankfile or host file
+#        the start_proc_args of the PE templates write, for Intel MPI with the job's options
+##
+proc mpi_binding_pe_hostfile {} {
+   mpi_binding_test "pe_hostfile"
+}
+
+# -------- helper procedures --------------------------------------------------
+
+###
+# @brief run the binding job for all MPI installations, versions and architectures to test
+#
+# @param mode - how the ranks are bound: wrapper or pe_hostfile, see binding/job.sh
+##
+proc mpi_binding_test {mode} {
+   global mpi_binding_mpi_list
+
+   ts_log_fine "testing mpi installations $mpi_binding_mpi_list"
+
+   foreach mpi $mpi_binding_mpi_list {
+      ts_log_frame
+      ts_log_fine "testing $mpi, binding by $mode"
+
+      # create the pe and link it to the queue
+      if {![mpi_configure_pe $mpi]} {
+         continue
+      }
+
+      foreach version [mpi_get_test_versions $mpi] {
+         ts_log_frame
+         ts_log_fine "testing $mpi version $version"
+
+         # we need at least 2 hosts per architecture
+         set archs [mpi_get_arch_list $mpi 2]
+         if {![mpi_check_build $mpi $version $archs]} {
+            continue
+         }
+
+         set dir [get_tmp_directory_name]
+         file mkdir $dir
+         foreach arch $archs {
+            mpi_binding_run_job $mpi $version $arch $dir $mode
+         }
+      }
+   }
+}
+
+###
+# @brief run the binding job of one MPI installation and verify the binding of its ranks
+#
+# A sleeper job bound to one core runs on the master host first, so that the job gets other
+# cores on the master host than on hosts without other jobs. A rank seeing the binding of the
+# master host on another host is detected that way.
+#
+# @param mpi     - name of the MPI installation
+# @param version - version of the MPI installation
+# @param arch    - architecture of the hosts the job runs on
+# @param dir     - directory for the job output
+# @param mode    - how the ranks are bound: wrapper or pe_hostfile, see binding/job.sh
+##
+proc mpi_binding_run_job {mpi version arch dir mode} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER CHECK_ACTUAL_TEST_PATH
+
+   # every rank gets one core: count the cores the job can get on the hosts of this
+   # architecture, a queue instance of mpi.q has 4 slots
+   set master_host ""
+   set free_cores 0
+   foreach host $ts_config(execd_nodes) {
+      if {[resolve_arch $host] ne $arch} {
+         continue
+      }
+      set cores [host_topology_count_cores [host_get_topology $host]]
+      incr free_cores [expr min($cores, 4)]
+      if {$master_host eq "" && $cores >= 2} {
+         set master_host $host
+      }
+   }
+   if {$master_host eq ""} {
+      ts_log_config "no host of architecture $arch has 2 cores, for a sleeper and a rank"
+      return
+   }
+   # the sleeper takes one core of the master host
+   incr free_cores -1
+   set slots [expr min($free_cores, 8)]
+   if {$slots < 4} {
+      ts_log_config "the hosts of architecture $arch have only $free_cores free cores, 4 are needed"
+      return
+   }
+
+   set sleeper_opts "-b y -o /dev/null -j y -q mpi.q@$master_host -bamount 1 -bunit C"
+   set sleeper_id [submit_job "$sleeper_opts sleep 3600"]
+   if {$sleeper_id <= 0} {
+      return
+   }
+   if {[wait_for_jobstart $sleeper_id "" 60] != 0} {
+      delete_job $sleeper_id 1
+      return
+   }
+
+   set base_dir [config_mpi_get_mpi_install_dir]
+   set install_dir "$base_dir/$mpi-$version/[resolve_arch $master_host]"
+   set template [config_mpi_get_mpi_template $mpi]
+   set env_script "$ts_config(testsuite_root_dir)/checktree_mpi/checktree/mpi_env.sh"
+   set output_file "$dir/binding_${mode}_$mpi-$version-$arch.out"
+   set job_opts "-o $output_file -j y -cwd -v MPIR_HOME=$install_dir -v MPI_ENV_SCRIPT=$env_script"
+   append job_opts " -pe $template.pe $slots -l a=$arch -scope master -l h=$master_host"
+   append job_opts " -bamount 1 -bunit C -binstance pe"
+   set job_args "$CHECK_ACTUAL_TEST_PATH/job.sh $mode $CHECK_ACTUAL_TEST_PATH/rank.sh"
+   append job_args " $ts_config(product_root)/mpi/bind_rank.sh"
+
+   ts_log_fine "submitting job with options $job_opts"
+   set job_id [submit_job "$job_opts $job_args" 1 60 "" "" $dir]
+   if {$job_id > 0} {
+      # the ranks end within seconds, the job might be gone before it is seen running
+      if {[wait_for_jobend $job_id "" 180 0 1] == 0} {
+         get_file_content $master_host $CHECK_USER $output_file job_output
+         mpi_binding_check_output $job_id $mpi $version $master_host $mode job_output
+      }
+   }
+
+   delete_job $sleeper_id 1
+}
+
+###
+# @brief verify the binding of the ranks of a job from its output
+#
+# For every host of the pe_hostfile:
+#    - as many ranks run on the host as the job got slots there
+#    - in the mode wrapper, every rank sees the CPUs of the cores the job got on this host in
+#      SGE_BINDING_CPUSET, which bind_rank.sh binds the rank with; in the mode pe_hostfile
+#      MPICH and MVAPICH pass the environment of mpirun to all ranks
+#    - every rank is bound to some of these CPUs, no CPU is used by two ranks, and the ranks
+#      together use all of them
+#
+# @param job_id      - id of the MPI job
+# @param mpi         - name of the MPI installation
+# @param version     - version of the MPI installation
+# @param master_host - host the master task of the job ran on
+# @param mode        - how the ranks are bound: wrapper or pe_hostfile, see binding/job.sh
+# @param output_var  - name of the array with the job output, as filled by get_file_content
+##
+proc mpi_binding_check_output {job_id mpi version master_host mode output_var} {
+   upvar $output_var output
+
+   set errors {}
+   set lines {}
+   set hosts {}
+   set mpirun_exit ""
+   for {set i 1} {$i <= $output(0)} {incr i} {
+      set line [string trim $output($i)]
+      if {$line eq ""} {
+         continue
+      }
+      lappend lines $line
+      if {[regexp {^pe_hostfile: (\S+) (\d+) (\S+)$} $line match host slots cores]} {
+         set host [get_short_hostname $host]
+         lappend hosts $host
+         set pe($host,slots) $slots
+         set pe($host,cores) $cores
+         set ranks($host) {}
+      } elseif {[regexp {^rank host=(\S+) cpuset=(\S+) affinity=(\S*)$} $line \
+                    match host cpuset affinity]} {
+         lappend ranks([get_short_hostname $host]) [list $cpuset $affinity]
+      } elseif {[regexp {^mpirun exit (\d+)$} $line match mpirun_exit]} {
+      } elseif {[string match "job.sh: error:*" $line]} {
+         lappend errors $line
+      }
+   }
+
+   if {[llength $hosts] == 0} {
+      lappend errors "the job did not print the pe_hostfile"
+   }
+   if {$mpirun_exit eq ""} {
+      lappend errors "mpirun did not finish"
+   } elseif {$mpirun_exit != 0} {
+      lappend errors "mpirun exited with $mpirun_exit"
+   }
+
+   foreach host $hosts {
+      set expected [mpi_binding_cores_to_cpus [host_get_topology $host] $pe($host,cores)]
+      if {[llength $expected] == 0} {
+         lappend errors "$host: cannot find the cores $pe($host,cores) in the topology of the host"
+         continue
+      }
+      ts_log_fine "$host: cores $pe($host,cores) are CPUs $expected"
+      if {[llength $ranks($host)] != $pe($host,slots)} {
+         lappend errors "$host: [llength $ranks($host)] ranks ran on the host,\
+                         but the job got $pe($host,slots) slots there"
+      }
+      set used {}
+      foreach rank $ranks($host) {
+         lassign $rank cpuset affinity
+         set cpuset_cpus [mpi_binding_cpuset_to_cpus $cpuset]
+         if {$mode eq "wrapper" && $cpuset_cpus ne $expected} {
+            lappend errors "$host: a rank sees SGE_BINDING_CPUSET=$cpuset (CPUs $cpuset_cpus),\
+                            but the job got CPUs $expected there"
+         }
+         set bound [mpi_binding_cpu_list_to_cpus $affinity]
+         if {[llength $bound] == 0} {
+            lappend errors "$host: a rank is bound to no CPU"
+         }
+         foreach cpu $bound {
+            if {[lsearch -exact $expected $cpu] < 0} {
+               lappend errors "$host: a rank is bound to CPUs $affinity,\
+                               but the job got CPUs $expected"
+               break
+            }
+            if {[lsearch -exact $used $cpu] >= 0} {
+               lappend errors "$host: CPU $cpu is used by more than one rank"
+            }
+            lappend used $cpu
+         }
+      }
+      set used [lsort -integer -unique $used]
+      if {[llength $ranks($host)] == $pe($host,slots) && $used ne $expected} {
+         lappend errors "$host: the ranks use CPUs $used, but the job got CPUs $expected"
+      }
+   }
+
+   if {[llength $errors] > 0} {
+      set msg [mpi_job_error $job_id $mpi $version $master_host \
+                  "the ranks are not bound as expected" $lines {}]
+      ts_log_severe "$msg\nerrors:\n   [join $errors "\n   "]"
+   }
+}
+
+###
+# @brief the CPU ids of cores of a host
+#
+# The CPUs are numbered in the order of the topology string, a core without threads is one CPU.
+# This matches the CPU ids of the operating system on hosts that number the CPUs in that order.
+#
+# @param topology - the topology string of the host, e.g. NSCTTCTT
+# @param cores    - the cores as socket:core, separated by comma, e.g. 0:0,0:1
+# @return the sorted list of the CPU ids, an empty list if a core is not in the topology
+##
+proc mpi_binding_cores_to_cpus {topology cores} {
+   set socket -1
+   set core -1
+   set cpu 0
+   set chars [split [string toupper $topology] ""]
+   set len [llength $chars]
+   for {set i 0} {$i < $len} {incr i} {
+      set c [lindex $chars $i]
+      if {$c eq "S"} {
+         incr socket
+         set core -1
+      } elseif {$c eq "C" || $c eq "E"} {
+         incr core
+         set key "$socket:$core"
+         set cpus($key) {}
+         while {[lindex $chars [expr $i + 1]] eq "T"} {
+            incr i
+            lappend cpus($key) $cpu
+            incr cpu
+         }
+         if {[llength $cpus($key)] == 0} {
+            lappend cpus($key) $cpu
+            incr cpu
+         }
+      }
+   }
+
+   set ret {}
+   foreach key [split $cores ","] {
+      if {![info exists cpus($key)]} {
+         return {}
+      }
+      set ret [concat $ret $cpus($key)]
+   }
+
+   return [lsort -integer -unique $ret]
+}
+
+###
+# @brief the CPU ids of a hwloc bitmap as in SGE_BINDING_CPUSET
+#
+# @param cpuset - 32 bit words in hex, the highest word first, e.g. 0x00000001,0x0000000e
+# @return the sorted list of the CPU ids
+##
+proc mpi_binding_cpuset_to_cpus {cpuset} {
+   set ret {}
+   set offset 0
+   foreach word [lreverse [split $cpuset ","]] {
+      if {![string is xdigit [string range $word 2 end]]} {
+         return {}
+      }
+      set value [expr $word]
+      for {set bit 0} {$value != 0} {incr bit} {
+         if {$value & 1} {
+            lappend ret [expr $offset + $bit]
+         }
+         set value [expr $value >> 1]
+      }
+      incr offset 32
+   }
+
+   return [lsort -integer $ret]
+}
+
+###
+# @brief the CPU ids of a CPU list as in /proc/<pid>/status Cpus_allowed_list
+#
+# @param cpu_list - CPU ids and ranges, separated by comma, e.g. 0,2-3
+# @return the sorted list of the CPU ids
+##
+proc mpi_binding_cpu_list_to_cpus {cpu_list} {
+   set ret {}
+   foreach part [split $cpu_list ","] {
+      if {[regexp {^(\d+)-(\d+)$} $part match first last]} {
+         for {set cpu $first} {$cpu <= $last} {incr cpu} {
+            lappend ret $cpu
+         }
+      } elseif {[string is integer -strict $part]} {
+         lappend ret $part
+      }
+   }
+
+   return [lsort -integer -unique $ret]
+}

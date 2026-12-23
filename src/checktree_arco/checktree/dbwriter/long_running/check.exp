@@ -99,6 +99,7 @@ ts_source "$CHECK_ACTUAL_TEST_PATH/dbwriter_long_artifacts"
 #   - raises the exec host slot capacity for the test host,
 #   - enables qmaster reporting,
 #   - creates the tight-integration PE and queue,
+#   - creates the queue with the custom usage epilog,
 #   - creates the test project,
 #   - shortens the two deletion rules Phase G asserts on,
 #   - starts the dbwriter.
@@ -174,6 +175,12 @@ proc dbwriter_long_running_setup {} {
       return -1
    }
 
+   # the queue for the job with custom usage values (Phase C, Phase G), on one
+   # host. Its epilog ships next to this check.exp.
+   if {[dbwriter_long_setup_usage_queue [lindex $dbwriter_long_test_hosts 0]] != 0} {
+      return -1
+   }
+
    # create the project the workload jobs run under
    if {[workload::setup_project] != 0} {
       return -1
@@ -228,6 +235,7 @@ proc dbwriter_long_running_setup {} {
 #   - closes the db connection,
 #   - deletes leftover jobs,
 #   - removes the test PE and queue,
+#   - removes the queue with the custom usage epilog,
 #   - removes the test project,
 #   - restores the exec host slot capacity,
 #   - stops the dbwriter,
@@ -242,6 +250,7 @@ proc dbwriter_long_running_cleanup {} {
    global dbwriter_long_config_backup
    global dbwriter_long_exechost_backup
    global dbwriter_long_test_hosts
+   global dbwriter_long_usage_queue dbwriter_long_usage_queue_created
 
    db::disconnect
 
@@ -253,6 +262,12 @@ proc dbwriter_long_running_cleanup {} {
       workload::cleanup_pe_queue $dbwriter_long_test_hosts
       cleanup_host_slots_for_binding
       unset dbwriter_long_test_hosts
+   }
+
+   # remove the queue with the custom usage epilog
+   if {[info exists dbwriter_long_usage_queue_created]} {
+      del_queue $dbwriter_long_usage_queue "" 1 1
+      unset dbwriter_long_usage_queue_created
    }
 
    # remove the test project
@@ -298,7 +313,34 @@ proc dbwriter_long_running_cleanup {} {
    unset -nocomplain ::dbwriter_long_online_usage_vars
    unset -nocomplain ::dbwriter_long_report_variables
    unset -nocomplain ::dbwriter_long_test_hosts
+   unset -nocomplain ::dbwriter_long_usage_queue
+   unset -nocomplain ::dbwriter_long_usage_job
+   unset -nocomplain ::dbwriter_long_ar_number
 
+   return 0
+}
+
+##
+# @brief Create the queue for the job with custom usage values.
+#
+# The shepherd writes the usage file of a job when the job has ended, so a job
+# can not add custom usage values itself. The epilog of this queue appends them
+# (dbwriter_long_custom_usage_epilog.sh, next to this check.exp).
+#
+# @param host the exec host of the queue
+# @return 0 on success, else -1 (error reported via ts_log_severe)
+proc dbwriter_long_setup_usage_queue {host} {
+   global CHECK_ACTUAL_TEST_PATH
+   global dbwriter_long_usage_queue dbwriter_long_usage_queue_created
+
+   set dbwriter_long_usage_queue "dbwriter_long_usage.q"
+   set q_def(slots)  2
+   set q_def(epilog) "$CHECK_ACTUAL_TEST_PATH/dbwriter_long_custom_usage_epilog.sh"
+   if {[add_queue $dbwriter_long_usage_queue $host q_def] != 0} {
+      ts_log_severe "dbwriter long test: can not create queue $dbwriter_long_usage_queue"
+      return -1
+   }
+   set dbwriter_long_usage_queue_created 1
    return 0
 }
 
@@ -565,6 +607,9 @@ proc dbwriter_long_enable_reporting {} {
    add_or_replace_array_param new new  reporting_params "log_consumables" "true"     $d
    add_or_replace_array_param new new  reporting_params "online_usage" \
       [join $dbwriter_long_online_usage_vars "|"] $d
+   # the epilog of dbwriter_long_usage.q reports custom_dbwl_* usage values
+   add_or_replace_array_param new new  reporting_params "usage_patterns" \
+      "custom:custom_dbwl_*" $d
    # frequent load reports so host_values and online_usage accrue quickly
    set new(load_report_time) "00:00:15"
    set_config new
@@ -753,11 +798,14 @@ proc dbwriter_long_phase_c_assert_ar_resources {host} {
 
 proc dbwriter_long_phase_c_check_ar {host} {
    global CHECK_USER
+   global dbwriter_long_ar_number
 
    set ar_id [workload::create_ar $host]
    if {$ar_id <= 0} {
       return -1
    }
+   # Phase G asserts that the deletion rule of the scope ar_values deletes it
+   set dbwriter_long_ar_number $ar_id
    set ar_job [workload::submit_into_ar $ar_id $CHECK_USER $host]
    if {$ar_job <= 0} {
       workload::delete_ar_reservation $ar_id
@@ -801,6 +849,61 @@ proc dbwriter_long_phase_c_check_ar {host} {
 }
 
 ##
+# @brief Run a job with custom usage values and assert sge_job_usage_values.
+#
+# The job runs in dbwriter_long_usage.q, whose epilog reports the custom usage
+# values custom_dbwl_count and custom_dbwl_value. It is the only job of the
+# test with custom usage values; Phase G asserts that the deletion rule of the
+# scope "job" deletes them together with the job.
+#
+# @return 0 if both values are stored, else -1 (error reported via ts_log_severe)
+proc dbwriter_long_phase_c_check_custom_usage {} {
+   global CHECK_USER
+   global dbwriter_long_usage_queue dbwriter_long_usage_job
+   get_current_cluster_config_array ts_config
+
+   set sleeper "$ts_config(product_root)/examples/jobs/sleeper.sh"
+   set job_id [workload::submit_retry \
+      "-q $dbwriter_long_usage_queue -N dbwl_usage -o /dev/null -e /dev/null $sleeper 5" \
+      $CHECK_USER]
+   if {$job_id <= 0} {
+      return -1
+   }
+   if {[wait_for_jobend $job_id "" 300 0 1] != 0} {
+      ts_log_severe "dbwriter long test: the custom usage job $job_id did not finish in time"
+      return -1
+   }
+   set dbwriter_long_usage_job $job_id
+
+   if {[db::connect] != 0} {
+      return -1
+   }
+
+   set where "juv_parent IN (SELECT ju_id FROM sge_job_usage WHERE ju_parent IN\
+              (SELECT j_id FROM sge_job WHERE j_job_number = $job_id))"
+   set deadline [expr {[clock seconds] + 300}]
+   while {1} {
+      set n [db::count sge_job_usage_values $where]
+      if {$n < 0 || $n >= 2 || [clock seconds] >= $deadline} {
+         break
+      }
+      ts_log_fine "dbwriter long test: waiting for the custom usage values of job $job_id"
+      dbwriter_long_wait_and_check 15
+   }
+
+   set rc 0
+   if {$n != 2} {
+      ts_log_severe "dbwriter long test: sge_job_usage_values has $n rows for job $job_id,\
+                     expected 2 (custom_dbwl_count, custom_dbwl_value)"
+      set rc -1
+   } else {
+      ts_log_fine "dbwriter long test: the custom usage values of job $job_id are stored"
+   }
+   db::disconnect
+   return $rc
+}
+
+##
 # @brief Phase C - run the first-hour workload and assert the per-job records.
 #
 # Runs at check run level 400. Runs the first-hour deterministic workload
@@ -836,6 +939,12 @@ proc dbwriter_long_running_phase_c {} {
 
    # advance reservation: create one, run a job in it, assert the sge_ar* tables
    if {[dbwriter_long_phase_c_check_ar $host] != 0} {
+      return [dbwriter_long_artifacts::finish_phase dbwriter_long_running_phase_c -1]
+   }
+
+   # a job with custom usage values - after the AR, the job counts asserted
+   # above cover the first-hour workload only
+   if {[dbwriter_long_phase_c_check_custom_usage] != 0} {
       return [dbwriter_long_artifacts::finish_phase dbwriter_long_running_phase_c -1]
    }
 
@@ -2826,6 +2935,141 @@ proc dbwriter_long_phase_g_assert_restore_deletes_nothing {} {
 }
 
 ##
+# @brief Collect the job and advance reservation rows a deletion pass missed.
+#
+# Checks the rows the deletion rules of the scopes "job" and "ar_values" must
+# have deleted:
+#   - jobs submitted before the retention window plus the grace time,
+#   - the job with custom usage values from Phase C and its
+#     sge_job_usage_values rows (it is the only job with such rows),
+#   - advance reservations which ended before the retention window plus the
+#     grace time,
+#   - the advance reservation from Phase C and its rows in sge_ar_attribute,
+#     sge_ar_log, sge_ar_usage and sge_ar_resource_usage (it is the only
+#     advance reservation of the test).
+#
+# @param retention the retention window of both rules in seconds
+# @param grace     the grace time in seconds, see dbwriter_long_running_phase_g
+# @param a_left    name of a list variable which receives one message per
+#                  leftover
+# @return 0 if the rows could be counted, else -1
+proc dbwriter_long_phase_g_job_ar_leftovers {retention grace a_left} {
+   global dbwriter_long_usage_job dbwriter_long_ar_number
+   upvar $a_left left
+
+   set left {}
+   set cutoff [db::ago [expr {$retention + $grace}]]
+
+   # a sparse sge_job row carries an epoch-0 submission time until its
+   # accounting record completes it, the deletion rule keeps it
+   set checks [list \
+      [list "jobs submitted before the retention window" sge_job \
+         "j_submission_time < $cutoff AND j_submission_time > [db::ago 31536000]"] \
+      [list "custom usage values" sge_job_usage_values ""] \
+      [list "advance reservations which ended before the retention window" \
+         sge_ar_attribute "ara_end_time < $cutoff"]]
+   if {[info exists dbwriter_long_usage_job]} {
+      lappend checks [list "rows of the custom usage job $dbwriter_long_usage_job" \
+         sge_job "j_job_number = $dbwriter_long_usage_job"]
+   }
+   if {[info exists dbwriter_long_ar_number]} {
+      lappend checks [list "rows of the advance reservation $dbwriter_long_ar_number" \
+         sge_ar "ar_number = $dbwriter_long_ar_number"]
+      foreach table {sge_ar_attribute sge_ar_log sge_ar_usage sge_ar_resource_usage} {
+         lappend checks [list "rows of the advance reservation\
+            $dbwriter_long_ar_number" $table ""]
+      }
+   }
+
+   foreach check $checks {
+      lassign $check what table where
+      set n [db::count $table $where]
+      if {$n < 0} {
+         ts_log_severe "dbwriter long test: can not count the $what in $table"
+         return -1
+      }
+      if {$n > 0} {
+         lappend left "$n row(s) in $table: $what"
+      }
+   }
+   return 0
+}
+
+##
+# @brief Assert that the deletion rules for jobs and advance reservations work.
+#
+# Sets the retention of the deletion rules of the scopes "job" and "ar_values"
+# to one day and waits for a deletion pass. The jobs and the advance
+# reservation of Phase C are more than one day old by now. The rule for jobs
+# has to delete the custom usage values of a job (sge_job_usage_values), the
+# rule for advance reservations the rows in sge_ar_attribute.
+#
+# The rules are shortened only here: the jobs Phase F asserts on are older
+# than one day at the end of Phase F.
+#
+# If the dbwriter read its rules just before they were written, the first pass
+# still runs with the old rules. So the assertion waits for one more pass
+# before it reports leftover rows.
+#
+# @param retention the retention window of both rules in seconds, a multiple
+#                  of one hour
+# @param grace     the grace time in seconds, see dbwriter_long_running_phase_g
+# @return 0 if all expired rows are deleted, else -1 (via ts_log_severe)
+proc dbwriter_long_phase_g_assert_jobs_and_ars_deleted {retention grace} {
+   if {$retention % 86400 == 0} {
+      set time_range  "day"
+      set time_amount [expr {$retention / 86400}]
+   } else {
+      set time_range  "hour"
+      set time_amount [expr {$retention / 3600}]
+   }
+   foreach scope {job ar_values} {
+      if {[dbwriter_xml::write_delete_rule $scope $time_range $time_amount] != 0} {
+         return -1
+      }
+   }
+   ts_log_fine "dbwriter long test: retention of the job and ar_values rules set to\
+                $time_amount ${time_range}(s), waiting for the next deletion pass"
+
+   for {set pass 1} {$pass <= 2} {incr pass} {
+      if {[dbwriter_long_phase_g_wait_for_delete_pass] != 0} {
+         return -1
+      }
+      if {[dbwriter_long_phase_g_job_ar_leftovers $retention $grace left] != 0} {
+         return -1
+      }
+      if {[llength $left] == 0} {
+         break
+      }
+      ts_log_fine "dbwriter long test: after deletion pass $pass: [join $left {, }]"
+   }
+
+   set rc 0
+   if {[llength $left] > 0} {
+      ts_log_severe "dbwriter long test: the deletion rules of the scopes job and\
+                     ar_values did not delete expired rows:\n[join $left "\n"]"
+      set rc -1
+   } else {
+      ts_log_fine "dbwriter long test: the expired jobs and advance reservations\
+                   are deleted"
+   }
+
+   # the rules must not delete jobs inside the retention window
+   set n_kept [db::count sge_job "j_submission_time >= [db::ago $retention]"]
+   if {$n_kept < 0} {
+      return -1
+   }
+   if {$n_kept == 0} {
+      ts_log_info "dbwriter long test: no job was submitted inside the ${retention}s\
+                   retention window, the job rule can not be checked for kept rows"
+   } else {
+      ts_log_fine "dbwriter long test: $n_kept jobs inside the retention window\
+                   were kept"
+   }
+   return $rc
+}
+
+##
 # @brief Phase G - the deletion-rule part of the long-running dbwriter test.
 #
 # Runs at check run level 400 after Phase F, when the run has been going for
@@ -2835,7 +3079,9 @@ proc dbwriter_long_phase_g_assert_restore_deletes_nothing {} {
 #   - the online_usage rule at 1 day.
 #
 # Asserts that each rule expired what it covers, kept what it does not cover,
-# and that restoring the shipped windows removes nothing further.
+# then sets the rules for jobs and advance reservations to 1 day and asserts
+# that they delete the jobs and the advance reservation of Phase C, and
+# finally that restoring the shipped windows removes nothing further.
 #
 # @return 0 if every deletion assertion holds, else -1
 proc dbwriter_long_running_phase_g {} {
@@ -2875,6 +3121,11 @@ proc dbwriter_long_running_phase_g {} {
       }
       if {[dbwriter_long_phase_g_assert_online_usage_deleted \
               $online_usage_retention $delete_grace] != 0} {
+         set rc -1
+      }
+      # the job rule also deletes online_usage rows, so it is set after the
+      # online_usage assertion
+      if {[dbwriter_long_phase_g_assert_jobs_and_ars_deleted 86400 $delete_grace] != 0} {
          set rc -1
       }
       if {[dbwriter_long_phase_g_assert_restore_deletes_nothing] != 0} {
