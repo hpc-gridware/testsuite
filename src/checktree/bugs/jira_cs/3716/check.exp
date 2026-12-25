@@ -1,0 +1,109 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3716: users and projects share one namespace again.
+#
+# The share tree resolves a node name to a project first, so a user may not take the name of a project and a
+# project not the name of a user. Since 9.0 the qmaster looked the name up in the list of its own type only and
+# accepted both.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3716"
+set check_category        "BUG QCONF VERIFIED"
+set check_description(0)  "a user may not take the name of a project, a project not the name of a user"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_cleanup_function cs3716_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3716_user_named_like_project"
+lappend check_functions "cs3716_project_named_like_user"
+
+## @brief Remove the users and projects the test may have left
+#
+# @return nothing
+proc cs3716_cleanup {} {
+   foreach name {cs3716_prj cs3716_usr} {
+      if {[cs3716_exists "-suserl" $name]} {
+         del_user $name "" "" 0
+      }
+      if {[cs3716_exists "-sprjl" $name]} {
+         del_project $name "" "" 0
+      }
+   }
+}
+
+## @brief Whether a qconf list switch shows a name
+#
+# @param switch the qconf switch listing the names, -suserl or -sprjl
+# @param name the name to look for
+# @return 1 if the list holds the name, 0 otherwise
+proc cs3716_exists {switch name} {
+   set output [string map {"\r" ""} [start_sge_bin "qconf" $switch]]
+   return [expr {[lsearch -exact [split [string trim $output] "\n"] $name] >= 0}]
+}
+
+## @brief A user named like an existing project is refused
+#
+# @return nothing
+proc cs3716_user_named_like_project {} {
+   if {[add_project cs3716_prj] != 0} {
+      ts_log_severe "cannot add project cs3716_prj"
+      return
+   }
+   set ret [add_user cs3716_prj chg 1 "" "" 0]
+   if {$ret == 0 || [cs3716_exists "-suserl" cs3716_prj]} {
+      ts_log_severe "user cs3716_prj was added although a project of that name exists (add_user returned $ret),\
+                     CS-3716"
+   }
+   cs3716_cleanup
+}
+
+## @brief A project named like an existing user is refused
+#
+# @return nothing
+proc cs3716_project_named_like_user {} {
+   if {[add_user cs3716_usr] != 0} {
+      ts_log_severe "cannot add user cs3716_usr"
+      return
+   }
+   set ret [add_project cs3716_usr chg 1 "" "" 0]
+   if {$ret == 0 || [cs3716_exists "-sprjl" cs3716_usr]} {
+      ts_log_severe "project cs3716_usr was added although a user of that name exists (add_project returned $ret),\
+                     CS-3716"
+   }
+   cs3716_cleanup
+}
