@@ -1,0 +1,286 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3717: qconf -aattr with a value already held adds the other values.
+#
+# The qmaster stopped at the first value of an append that the list held already, so the values after it were
+# never added, while qconf reported the object as modified and exited with 0. The test covers attributes holding
+# names (user_lists) and attributes holding name=value pairs (complex_values, load_thresholds), given on the
+# command line with -aattr and in a file with -Aattr.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3717"
+set check_category        "BUG QCONF VERIFIED"
+set check_description(0)  "qconf -aattr with a value already held adds the other values"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3717_setup
+set check_cleanup_function cs3717_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3717_exechost"
+lappend check_functions "cs3717_pe"
+lappend check_functions "cs3717_queue"
+lappend check_functions "cs3717_exechost_complex_values"
+lappend check_functions "cs3717_queue_load_thresholds"
+lappend check_functions "cs3717_Aattr_exechost_complex_values"
+lappend check_functions "cs3717_Aattr_pe"
+
+## @brief Remember the objects the test works on and the values it changes
+#
+# @return nothing
+proc cs3717_setup {} {
+   global ts_config cs3717_host cs3717_saved
+
+   set cs3717_host [lindex $ts_config(execd_nodes) 0]
+   get_exechost host_conf $cs3717_host
+   set cs3717_saved(complex_values) $host_conf(complex_values)
+   get_queue "all.q" queue_conf
+   set cs3717_saved(load_thresholds) $queue_conf(load_thresholds)
+}
+
+## @brief Reset the attributes the test changed
+#
+# @return nothing
+proc cs3717_cleanup {} {
+   global cs3717_host cs3717_saved
+
+   start_sge_bin "qconf" "-rattr exechost user_lists NONE $cs3717_host"
+   start_sge_bin "qconf" "-rattr pe user_lists NONE mytestpe"
+   start_sge_bin "qconf" "-rattr queue user_lists NONE all.q"
+   start_sge_bin "qconf" "-rattr exechost complex_values \"$cs3717_saved(complex_values)\" $cs3717_host"
+   start_sge_bin "qconf" "-rattr queue load_thresholds \"$cs3717_saved(load_thresholds)\" all.q"
+   unset -nocomplain cs3717_host cs3717_saved
+}
+
+## @brief The value of an attribute as qconf shows an object, its names sorted
+#
+# @param show the qconf switch and the object name showing the object
+# @param attr the attribute
+# @return the names, a Tcl list; NONE as an empty list
+proc cs3717_names {show attr} {
+   set output [string map {"\r" ""} [start_sge_bin "qconf" $show]]
+   set names {}
+   foreach line [split $output "\n"] {
+      if {[lindex $line 0] eq $attr} {
+         foreach name [split [lrange $line 1 end] ", "] {
+            if {$name ne "" && $name ne "NONE"} {
+               lappend names $name
+            }
+         }
+      }
+   }
+   return [lsort $names]
+}
+
+## @brief Append a held and a new user list to an object and check that both end up in it
+#
+# @param obj the qconf object type of -aattr, e.g. exechost
+# @param name the object's name
+# @param show the qconf switch and the object name showing the object
+# @return nothing
+proc cs3717_append_held_and_new {obj name show} {
+   set output [start_sge_bin "qconf" "-rattr $obj user_lists deadlineusers $name"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot set user_lists of $obj $name:\n$output"
+      return
+   }
+   set qconf_args "-aattr $obj user_lists \"deadlineusers defaultdepartment\" $name"
+   set output [start_sge_bin "qconf" $qconf_args]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qconf $qconf_args exited with $prg_exit_state:\n$output"
+      return
+   }
+   set names [cs3717_names $show "user_lists"]
+   if {$names ne {deadlineusers defaultdepartment}} {
+      ts_log_severe "after qconf $qconf_args user_lists of $obj $name is \"$names\", expected \"deadlineusers\
+                     defaultdepartment\", CS-3717:\n$output"
+   }
+}
+
+## @brief -aattr exechost user_lists with a held and a new list
+#
+# @return nothing
+proc cs3717_exechost {} {
+   global cs3717_host
+
+   cs3717_append_held_and_new "exechost" $cs3717_host "-se $cs3717_host"
+}
+
+## @brief -aattr pe user_lists with a held and a new list
+#
+# @return nothing
+proc cs3717_pe {} {
+   cs3717_append_held_and_new "pe" "mytestpe" "-sp mytestpe"
+}
+
+## @brief -aattr queue user_lists with a held and a new list
+#
+# @return nothing
+proc cs3717_queue {} {
+   cs3717_append_held_and_new "queue" "all.q" "-sq all.q"
+}
+
+## @brief The name=value pairs of an attribute as qconf shows an object
+#
+# @param show the qconf switch and the object name showing the object
+# @param attr the attribute
+# @return the pairs as a dict of name and value; NONE as an empty dict
+proc cs3717_pairs {show attr} {
+   set output [string map {"\r" ""} [start_sge_bin "qconf" $show]]
+   set pairs [dict create]
+   foreach line [split $output "\n"] {
+      if {[lindex $line 0] eq $attr} {
+         foreach pair [split [lrange $line 1 end] ", "] {
+            set name_value [split $pair "="]
+            if {[llength $name_value] == 2} {
+               dict set pairs [lindex $name_value 0] [lindex $name_value 1]
+            }
+         }
+      }
+   }
+   return $pairs
+}
+
+## @brief Run qconf, which has to succeed
+#
+# @param qconf_args the qconf arguments
+# @param host the host qconf runs on; empty for any suited host
+# @return 1 if qconf exited with 0, else 0 after a severe error
+proc cs3717_qconf {qconf_args {host ""}} {
+   set output [start_sge_bin "qconf" $qconf_args $host]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qconf $qconf_args exited with $prg_exit_state:\n$output"
+      return 0
+   }
+   return 1
+}
+
+## @brief Check that a held pair kept its value and a new pair was added
+#
+# @param show the qconf switch and the object name showing the object
+# @param attr the attribute
+# @param held the name of the pair the attribute held before
+# @param held_value the value the held pair has to keep
+# @param new the name of the pair that has to be added
+# @param new_value the value the new pair has to have
+# @param what what was done, for the error message
+# @return nothing
+proc cs3717_check_pairs {show attr held held_value new new_value what} {
+   set pairs [cs3717_pairs $show $attr]
+   if {![dict exists $pairs $held] || [dict get $pairs $held] ne $held_value} {
+      ts_log_severe "after $what $attr holds \"$pairs\", expected $held=$held_value unchanged"
+   }
+   if {![dict exists $pairs $new] || [dict get $pairs $new] ne $new_value} {
+      ts_log_severe "after $what $attr holds \"$pairs\", expected $new=$new_value added, CS-3717"
+   }
+}
+
+## @brief -aattr exechost complex_values with a held and a new pair
+#
+# @return nothing
+proc cs3717_exechost_complex_values {} {
+   global cs3717_host
+
+   if {![cs3717_qconf "-rattr exechost complex_values h_vmem=1G $cs3717_host"]} {
+      return
+   }
+   set qconf_args "-aattr exechost complex_values h_vmem=2G,h_fsize=1G $cs3717_host"
+   if {[cs3717_qconf $qconf_args]} {
+      cs3717_check_pairs "-se $cs3717_host" "complex_values" "h_vmem" "1G" "h_fsize" "1G" "qconf $qconf_args"
+   }
+}
+
+## @brief -aattr queue load_thresholds with a held and a new pair
+#
+# @return nothing
+proc cs3717_queue_load_thresholds {} {
+   if {![cs3717_qconf "-rattr queue load_thresholds np_load_avg=11.00 all.q"]} {
+      return
+   }
+   set qconf_args "-aattr queue load_thresholds np_load_avg=2,mem_used=1G all.q"
+   if {[cs3717_qconf $qconf_args]} {
+      cs3717_check_pairs "-sq all.q" "load_thresholds" "np_load_avg" "11.00" "mem_used" "1G" "qconf $qconf_args"
+   }
+}
+
+## @brief Write an -Aattr file holding one attribute line
+#
+# The file is written on the local host, qconf -Aattr has to run there as well.
+#
+# @param line the attribute line, the attribute name followed by its value
+# @return the file name
+proc cs3717_attr_file {line} {
+   set file_name [get_tmp_file_name]
+   set f [open $file_name "w"]
+   puts $f $line
+   close $f
+   return $file_name
+}
+
+## @brief -Aattr exechost with complex_values holding a held and a new pair
+#
+# @return nothing
+proc cs3717_Aattr_exechost_complex_values {} {
+   global cs3717_host
+
+   if {![cs3717_qconf "-rattr exechost complex_values h_vmem=1G $cs3717_host"]} {
+      return
+   }
+   set file_name [cs3717_attr_file "complex_values h_vmem=2G,h_fsize=1G"]
+   set qconf_args "-Aattr exechost $file_name $cs3717_host"
+   if {[cs3717_qconf $qconf_args [gethostname]]} {
+      cs3717_check_pairs "-se $cs3717_host" "complex_values" "h_vmem" "1G" "h_fsize" "1G" "qconf $qconf_args"
+   }
+}
+
+## @brief -Aattr pe with user_lists holding a held and a new list
+#
+# @return nothing
+proc cs3717_Aattr_pe {} {
+   if {![cs3717_qconf "-rattr pe user_lists deadlineusers mytestpe"]} {
+      return
+   }
+   set file_name [cs3717_attr_file "user_lists deadlineusers defaultdepartment"]
+   set qconf_args "-Aattr pe $file_name mytestpe"
+   if {[cs3717_qconf $qconf_args [gethostname]]} {
+      set names [cs3717_names "-sp mytestpe" "user_lists"]
+      if {$names ne {deadlineusers defaultdepartment}} {
+         ts_log_severe "after qconf $qconf_args user_lists of pe mytestpe is \"$names\", expected \"deadlineusers\
+                        defaultdepartment\", CS-3717"
+      }
+   }
+}
