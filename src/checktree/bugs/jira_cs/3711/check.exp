@@ -1,0 +1,151 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3711: report_variables of an exec host accepts only complex variables, also when appended.
+#
+# The qmaster checked the names of the request after merging them into the host. Merging moves an appended name
+# out of the request, so a name added to a non-empty list with -aattr or -mattr was never checked and an unknown
+# complex name was stored.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3711"
+set check_category        "BUG HOST QCONF VERIFIED"
+set check_description(0)  "report_variables of an exec host accepts only complex variables, also when appended"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3711_setup
+set check_cleanup_function cs3711_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3711_unknown_names_refused"
+lappend check_functions "cs3711_known_names_accepted"
+
+## @brief Remember the exec host the test works on and its report_variables
+#
+# @return nothing
+proc cs3711_setup {} {
+   global ts_config cs3711_host cs3711_saved
+
+   set cs3711_host [lindex $ts_config(execd_nodes) 0]
+   get_exechost host_conf $cs3711_host
+   set cs3711_saved $host_conf(report_variables)
+}
+
+## @brief Restore the report_variables of the exec host
+#
+# @return nothing
+proc cs3711_cleanup {} {
+   global cs3711_host cs3711_saved
+
+   set output [start_sge_bin "qconf" "-rattr exechost report_variables $cs3711_saved $cs3711_host"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "cannot restore report_variables \"$cs3711_saved\" of $cs3711_host:\n$output"
+   }
+   unset -nocomplain cs3711_host cs3711_saved
+}
+
+## @brief The report_variables of the exec host, sorted, with NONE as an empty list
+#
+# @return the names, a Tcl list
+proc cs3711_report_variables {} {
+   global cs3711_host
+
+   get_exechost host_conf $cs3711_host
+   set names {}
+   foreach name [split $host_conf(report_variables) ", "] {
+      if {$name ne "" && [string toupper $name] ne "NONE"} {
+         lappend names $name
+      }
+   }
+   return [lsort $names]
+}
+
+## @brief Run qconf on the report_variables of the exec host and check its exit code and the stored names
+#
+# @param switches the qconf switch and the value, the host is appended
+# @param expect_ok 1 if qconf has to succeed, 0 if it has to fail
+# @param expected the names stored afterwards, a Tcl list
+# @return 1 if both held, 0 otherwise
+proc cs3711_qconf {switches expect_ok expected} {
+   global cs3711_host
+
+   set qconf_args "$switches $cs3711_host"
+   set output [start_sge_bin "qconf" $qconf_args]
+   set ok [expr {$prg_exit_state == 0}]
+   if {$ok != $expect_ok} {
+      ts_log_severe "qconf $qconf_args exited with $prg_exit_state, expected [expr {$expect_ok ? "success" : "a\
+                     failure"}], CS-3711:\n$output"
+      return 0
+   }
+   set stored [cs3711_report_variables]
+   if {$stored ne [lsort $expected]} {
+      ts_log_severe "after qconf $qconf_args report_variables is \"$stored\", expected \"[lsort $expected]\",\
+                     CS-3711"
+      return 0
+   }
+   return 1
+}
+
+## @brief An unknown complex name is refused however it is given, and the stored list stays as it was
+#
+# @return nothing
+proc cs3711_unknown_names_refused {} {
+   if {![cs3711_qconf "-rattr exechost report_variables cpu" 1 {cpu}]} {
+      return
+   }
+   # into an empty list - refused before CS-3711 already
+   cs3711_qconf "-rattr exechost report_variables NONE" 1 {}
+   cs3711_qconf "-aattr exechost report_variables cs3711_nosuch" 0 {}
+
+   # into a list holding a name - accepted before CS-3711
+   cs3711_qconf "-rattr exechost report_variables cpu" 1 {cpu}
+   cs3711_qconf "-aattr exechost report_variables cs3711_nosuch" 0 {cpu}
+   cs3711_qconf "-mattr exechost report_variables cpu,cs3711_other" 0 {cpu}
+   cs3711_qconf "-rattr exechost report_variables cpu,cs3711_other" 0 {cpu}
+}
+
+## @brief Known complex names are added, changed and removed as before
+#
+# @return nothing
+proc cs3711_known_names_accepted {} {
+   if {![cs3711_qconf "-rattr exechost report_variables cpu" 1 {cpu}]} {
+      return
+   }
+   cs3711_qconf "-aattr exechost report_variables mem_free" 1 {cpu mem_free}
+   cs3711_qconf "-mattr exechost report_variables cpu,np_load_avg" 1 {cpu mem_free np_load_avg}
+   cs3711_qconf "-dattr exechost report_variables mem_free" 1 {cpu np_load_avg}
+   cs3711_qconf "-rattr exechost report_variables NONE" 1 {}
+}
