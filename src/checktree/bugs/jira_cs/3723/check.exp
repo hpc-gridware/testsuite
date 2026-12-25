@@ -1,0 +1,211 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3723: the access lists and project lists of a parallel environment, an execution host and a role can be
+# separated by commas.
+#
+# sge_pe(5), sge_host_conf(5) and sge_role(5) describe these lists as comma separated, but they were read with
+# blanks as the only separator, so "a,b" was taken as one name and refused. Blanks, commas and both mixed are
+# accepted now, in the configuration file and with the attribute switches; the lists are shown blank separated.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3723"
+set check_category        "BUG QCONF VERIFIED"
+set check_description(0)  "the access and project lists of a pe, an execution host and a role take commas"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3723_setup
+set check_cleanup_function cs3723_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3723_pe_file"
+lappend check_functions "cs3723_pe_rattr"
+lappend check_functions "cs3723_exechost_rattr"
+lappend check_functions "cs3723_role_file"
+
+## @brief Create two access lists and two projects, remember the execution host's lists
+#
+# @return nothing
+proc cs3723_setup {} {
+   global ts_config cs3723_host cs3723_saved
+
+   set cs3723_host [lindex $ts_config(execd_nodes) 0]
+   foreach attr {user_lists xuser_lists projects xprojects} {
+      set cs3723_saved($attr) [cs3723_value "-se" $cs3723_host $attr]
+   }
+   add_access_list [list root] "cs3723_ul1"
+   add_access_list [list root] "cs3723_ul2"
+   add_project "cs3723_p1"
+   add_project "cs3723_p2"
+}
+
+## @brief Remove what the check created and restore the execution host's lists
+#
+# @return nothing
+proc cs3723_cleanup {} {
+   global cs3723_host cs3723_saved
+
+   foreach role {cs3723_r3 cs3723_r2 cs3723_r1} {
+      start_sge_bin "qconf" "-drole $role"
+   }
+   start_sge_bin "qconf" "-dp cs3723_pe"
+   foreach attr {user_lists xuser_lists projects xprojects} {
+      start_sge_bin "qconf" "-rattr exechost $attr $cs3723_saved($attr) $cs3723_host"
+   }
+   del_project "cs3723_p2"
+   del_project "cs3723_p1"
+   del_access_list "cs3723_ul2"
+   del_access_list "cs3723_ul1"
+   unset -nocomplain cs3723_host cs3723_saved
+}
+
+## @brief The value of an attribute as qconf shows it, continuation lines joined
+#
+# @param show_switch the qconf switch showing the object
+# @param name the name of the object
+# @param attr the attribute
+# @return the value, blanks between the names reduced to one, "" when the attribute is not shown
+proc cs3723_value {show_switch name attr} {
+   set output [string map {"\r" "" "\\\n" ""} [start_sge_bin "qconf" "$show_switch $name"]]
+   foreach line [split $output "\n"] {
+      if {[regexp "^$attr\\s+(.*)\$" $line -> value]} {
+         return [regsub -all {\s+} [string trim $value] " "]
+      }
+   }
+   return ""
+}
+
+## @brief Run qconf, which has to succeed
+#
+# @param qconf_args the qconf arguments
+# @return 1 on success, else 0 after a severe error
+proc cs3723_qconf {qconf_args} {
+   set output [start_sge_bin "qconf" $qconf_args]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qconf $qconf_args exited with $prg_exit_state, CS-3723:\n$output"
+      return 0
+   }
+   return 1
+}
+
+## @brief Check the value of an attribute
+#
+# @param show_switch the qconf switch showing the object
+# @param name the name of the object
+# @param attr the attribute
+# @param expected the value it has to have, the names separated by one blank
+# @param what what was done, for the error message
+# @return nothing
+proc cs3723_expect {show_switch name attr expected what} {
+   set value [cs3723_value $show_switch $name $attr]
+   if {$value ne $expected} {
+      ts_log_severe "after $what $attr of $name is \"$value\", expected \"$expected\", CS-3723"
+   }
+}
+
+## @brief Write a file of attribute lines
+#
+# @param lines the lines of the file
+# @return the name of the file
+proc cs3723_file {lines} {
+   set file [get_tmp_file_name [gethostname]]
+   set f [open $file "w"]
+   foreach line $lines {
+      puts $f $line
+   }
+   close $f
+   return $file
+}
+
+## @brief A parallel environment added from a file takes comma separated access lists
+#
+# @return nothing
+proc cs3723_pe_file {} {
+   set pe_conf(slots) 1
+   set pe_conf(user_lists) "cs3723_ul1,cs3723_ul2"
+   if {[add_pe "cs3723_pe" pe_conf] == 0} {
+      cs3723_expect "-sp" "cs3723_pe" "user_lists" "cs3723_ul1 cs3723_ul2" "qconf -Ap"
+   }
+}
+
+## @brief -rattr on a parallel environment takes blanks, commas and both mixed
+#
+# @return nothing
+proc cs3723_pe_rattr {} {
+   foreach {attr value} [list user_lists "cs3723_ul2,cs3723_ul1" xuser_lists "cs3723_ul1, cs3723_ul2" \
+                              user_lists "cs3723_ul1 cs3723_ul2"] {
+      set qconf_args "-rattr pe $attr \"$value\" cs3723_pe"
+      if {[cs3723_qconf $qconf_args]} {
+         cs3723_expect "-sp" "cs3723_pe" $attr [regsub -all {[ ,]+} $value " "] "qconf $qconf_args"
+      }
+      cs3723_qconf "-rattr pe $attr NONE cs3723_pe"
+   }
+}
+
+## @brief -rattr on an execution host takes comma separated access lists and projects
+#
+# @return nothing
+proc cs3723_exechost_rattr {} {
+   global cs3723_host
+
+   foreach {attr value} {user_lists cs3723_ul1,cs3723_ul2 xuser_lists cs3723_ul2,cs3723_ul1
+                         projects cs3723_p1,cs3723_p2 xprojects cs3723_p2,cs3723_p1} {
+      set qconf_args "-rattr exechost $attr $value $cs3723_host"
+      if {[cs3723_qconf $qconf_args]} {
+         cs3723_expect "-se" $cs3723_host $attr [string map {"," " "} $value] "qconf $qconf_args"
+      }
+      cs3723_qconf "-rattr exechost $attr NONE $cs3723_host"
+   }
+}
+
+## @brief A role added from a file takes comma separated access lists and parent roles
+#
+# @return nothing
+proc cs3723_role_file {} {
+   foreach role {cs3723_r1 cs3723_r2} {
+      set file [cs3723_file [list "name $role" "enabled TRUE" "user_list NONE" "parent_role_list NONE" \
+                                 "perm_list NONE"]]
+      if {![cs3723_qconf "-Arole $file"]} {
+         return
+      }
+   }
+   set file [cs3723_file [list "name cs3723_r3" "enabled TRUE" "user_list cs3723_ul1,cs3723_ul2" \
+                              "parent_role_list cs3723_r1,cs3723_r2" "perm_list NONE"]]
+   if {[cs3723_qconf "-Arole $file"]} {
+      cs3723_expect "-srole" "cs3723_r3" "user_list" "cs3723_ul1 cs3723_ul2" "qconf -Arole"
+      cs3723_expect "-srole" "cs3723_r3" "parent_role_list" "cs3723_r1 cs3723_r2" "qconf -Arole"
+   }
+}
