@@ -1,0 +1,175 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3722: qconf -mattr on the access lists of a parallel environment or an execution host.
+#
+# The check against "-mattr NONE" took a list with one userset element for NONE, because the element's
+# US_entries is never set in a request, so -mattr and -Mattr on user_lists and xuser_lists of a parallel
+# environment or an execution host were always refused. They now change the list; NONE stays refused.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3722"
+set check_category        "BUG QCONF VERIFIED"
+set check_description(0)  "qconf -mattr on the access lists of a parallel environment or an execution host"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3722_setup
+set check_cleanup_function cs3722_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3722_pe"
+lappend check_functions "cs3722_exechost"
+lappend check_functions "cs3722_Mattr"
+lappend check_functions "cs3722_none_refused"
+
+## @brief Create two access lists and a parallel environment, remember the execution host's access lists
+#
+# @return nothing
+proc cs3722_setup {} {
+   global ts_config cs3722_host cs3722_saved
+
+   set cs3722_host [lindex $ts_config(execd_nodes) 0]
+   foreach attr {user_lists xuser_lists} {
+      set cs3722_saved($attr) [cs3722_value "-se" $cs3722_host $attr]
+   }
+   add_access_list [list root] "cs3722_ul1"
+   add_access_list [list root] "cs3722_ul2"
+   set pe_conf(user_lists) "NONE"
+   set pe_conf(xuser_lists) "NONE"
+   add_pe "cs3722_pe" pe_conf
+}
+
+## @brief Remove the objects the setup created and restore the execution host's access lists
+#
+# @return nothing
+proc cs3722_cleanup {} {
+   global cs3722_host cs3722_saved
+
+   del_pe "cs3722_pe"
+   foreach attr {user_lists xuser_lists} {
+      start_sge_bin "qconf" "-rattr exechost $attr $cs3722_saved($attr) $cs3722_host"
+   }
+   del_access_list "cs3722_ul2"
+   del_access_list "cs3722_ul1"
+   unset -nocomplain cs3722_host cs3722_saved
+}
+
+## @brief The value of an attribute as qconf shows it, continuation lines joined and blanks removed
+#
+# @param show_switch the qconf switch showing the object
+# @param name the name of the object
+# @param attr the attribute
+# @return the value, "" when the attribute is not shown
+proc cs3722_value {show_switch name attr} {
+   set output [string map {"\r" "" "\\\n" ""} [start_sge_bin "qconf" "$show_switch $name"]]
+   foreach line [split $output "\n"] {
+      if {[regexp "^$attr\\s+(.*)\$" $line -> value]} {
+         return [string map {" " ""} $value]
+      }
+   }
+   return ""
+}
+
+## @brief Run qconf, which has to succeed, and check the value of an attribute afterwards
+#
+# @param qconf_args the qconf arguments
+# @param show_switch the qconf switch showing the object
+# @param name the name of the object
+# @param attr the attribute
+# @param expected the value it has to have, without blanks
+# @return nothing
+proc cs3722_change {qconf_args show_switch name attr expected} {
+   set output [start_sge_bin "qconf" $qconf_args]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qconf $qconf_args exited with $prg_exit_state, CS-3722:\n$output"
+      return
+   }
+   set value [cs3722_value $show_switch $name $attr]
+   if {$value ne $expected} {
+      ts_log_severe "after qconf $qconf_args $attr of $name is \"$value\", expected \"$expected\""
+   }
+}
+
+## @brief -mattr adds an access list to an empty and to a filled list of a parallel environment
+#
+# @return nothing
+proc cs3722_pe {} {
+   foreach attr {user_lists xuser_lists} {
+      cs3722_change "-mattr pe $attr cs3722_ul1 cs3722_pe" "-sp" "cs3722_pe" $attr "cs3722_ul1"
+      cs3722_change "-mattr pe $attr cs3722_ul2 cs3722_pe" "-sp" "cs3722_pe" $attr "cs3722_ul1cs3722_ul2"
+      start_sge_bin "qconf" "-rattr pe $attr NONE cs3722_pe"
+   }
+}
+
+## @brief -mattr adds an access list to the lists of an execution host
+#
+# @return nothing
+proc cs3722_exechost {} {
+   global cs3722_host
+
+   foreach attr {user_lists xuser_lists} {
+      start_sge_bin "qconf" "-rattr exechost $attr NONE $cs3722_host"
+      cs3722_change "-mattr exechost $attr cs3722_ul1 $cs3722_host" "-se" $cs3722_host $attr "cs3722_ul1"
+      start_sge_bin "qconf" "-rattr exechost $attr NONE $cs3722_host"
+   }
+}
+
+## @brief -Mattr with a file naming user_lists changes the list of a parallel environment
+#
+# @return nothing
+proc cs3722_Mattr {} {
+   set file [get_tmp_file_name [gethostname]]
+   set f [open $file "w"]
+   puts $f "user_lists cs3722_ul2"
+   close $f
+   cs3722_change "-Mattr pe $file cs3722_pe" "-sp" "cs3722_pe" "user_lists" "cs3722_ul2"
+   start_sge_bin "qconf" "-rattr pe user_lists NONE cs3722_pe"
+}
+
+## @brief -mattr NONE on an access list attribute is still refused
+#
+# @return nothing
+proc cs3722_none_refused {} {
+   start_sge_bin "qconf" "-rattr pe user_lists cs3722_ul1 cs3722_pe"
+   set output [start_sge_bin "qconf" "-mattr pe user_lists NONE cs3722_pe"]
+   if {$prg_exit_state == 0} {
+      ts_log_severe "qconf -mattr pe user_lists NONE cs3722_pe succeeded, expected it to be refused:\n$output"
+   }
+   set value [cs3722_value "-sp" "cs3722_pe" "user_lists"]
+   if {$value ne "cs3722_ul1"} {
+      ts_log_severe "the refused -mattr NONE changed user_lists of cs3722_pe to \"$value\""
+   }
+}
