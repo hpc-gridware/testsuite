@@ -1,0 +1,237 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3720: qconf -dattr and -Dattr refuse an attribute that holds a single value.
+#
+# Applied to an attribute that is no list (a queue's tmpdir or slots, a parallel environment's slots, the enabled
+# of a resource quota set), -dattr set the attribute to the value given and reported the object as modified.
+# It is now refused and the object stays unchanged; removing entries from a list, and flag letters from a
+# checkpointing environment's when, works as before.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3720"
+set check_category        "BUG QCONF VERIFIED"
+set check_description(0)  "qconf -dattr and -Dattr refuse an attribute that holds a single value"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3720_setup
+set check_cleanup_function cs3720_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3720_queue"
+lappend check_functions "cs3720_queue_instance"
+lappend check_functions "cs3720_pe"
+lappend check_functions "cs3720_ckpt"
+lappend check_functions "cs3720_rqs"
+lappend check_functions "cs3720_Dattr"
+
+## @brief Create the parallel environment, checkpointing environment and resource quota set the test changes
+#
+# @return nothing
+proc cs3720_setup {} {
+   global ts_config cs3720_host
+
+   set cs3720_host [lindex $ts_config(execd_nodes) 0]
+
+   set pe_conf(slots) 10
+   set pe_conf(user_lists) "NONE"
+   add_pe "cs3720_pe" pe_conf
+
+   set ckpt_conf(when) "sx"
+   set ckpt_conf(ckpt_dir) "/tmp"
+   add_ckpt "cs3720_ckpt" ckpt_conf
+
+   set rqs_conf(cs3720_rqs,description) "cs3720"
+   set rqs_conf(cs3720_rqs,enabled) "FALSE"
+   set rqs_conf(cs3720_rqs,limit) [list "to slots=4,h_vmem=1G"]
+   add_rqs rqs_conf
+}
+
+## @brief Remove the objects the setup created
+#
+# The queue is not touched: a refused -dattr leaves it unchanged, which the check functions verify, and the
+# cluster may hold overrides of its own.
+#
+# @return nothing
+proc cs3720_cleanup {} {
+   global cs3720_host
+
+   del_rqs "cs3720_rqs"
+   del_ckpt "cs3720_ckpt"
+   del_pe "cs3720_pe"
+   unset -nocomplain cs3720_host
+}
+
+## @brief The configuration of an object as qconf shows it
+#
+# @param show_switch the qconf switch showing the object, e.g. -sq
+# @param name the name of the object
+# @return the output of qconf
+proc cs3720_show {show_switch name} {
+   return [start_sge_bin "qconf" "$show_switch $name"]
+}
+
+## @brief Check that a qconf call is refused and leaves the object unchanged
+#
+# @param qconf_args the qconf arguments
+# @param show_switch the qconf switch showing the object
+# @param name the name of the object
+# @return nothing
+proc cs3720_refused {qconf_args show_switch name} {
+   set before [cs3720_show $show_switch $name]
+   set output [start_sge_bin "qconf" $qconf_args]
+   if {$prg_exit_state == 0} {
+      ts_log_severe "qconf $qconf_args succeeded, expected it to be refused, CS-3720:\n$output"
+   }
+   set after [cs3720_show $show_switch $name]
+   if {$before ne $after} {
+      ts_log_severe "qconf $qconf_args changed $name, CS-3720:\nbefore:\n$before\nafter:\n$after"
+   }
+}
+
+## @brief Run a qconf call that has to succeed
+#
+# @param qconf_args the qconf arguments
+# @return 1 on success, else 0 after a severe error
+proc cs3720_qconf {qconf_args} {
+   set output [start_sge_bin "qconf" $qconf_args]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qconf $qconf_args exited with $prg_exit_state:\n$output"
+      return 0
+   }
+   return 1
+}
+
+## @brief The value of an attribute as qconf shows it, continuation lines joined and blanks removed
+#
+# @param show_switch the qconf switch showing the object
+# @param name the name of the object
+# @param attr the attribute
+# @return the value, "" when the attribute is not shown
+proc cs3720_value {show_switch name attr} {
+   set output [string map {"\r" "" "\\\n" ""} [cs3720_show $show_switch $name]]
+   foreach line [split $output "\n"] {
+      # a regexp, not a list operation: a value with brackets would come back in braces
+      if {[regexp "^\\s*$attr\\s+(.*)\$" $line -> value]} {
+         return [string map {" " ""} $value]
+      }
+   }
+   return ""
+}
+
+## @brief Check the value of an attribute
+#
+# @param show_switch the qconf switch showing the object
+# @param name the name of the object
+# @param attr the attribute
+# @param expected the value it has to have, without blanks
+# @param what what was done, for the error message
+# @return nothing
+proc cs3720_expect {show_switch name attr expected what} {
+   set value [cs3720_value $show_switch $name $attr]
+   if {$value ne $expected} {
+      ts_log_severe "after $what $attr of $name is \"$value\", expected \"$expected\""
+   }
+}
+
+## @brief -dattr on queue attributes holding a single value is refused, a list attribute still loses the entry
+#
+# @return nothing
+proc cs3720_queue {} {
+   foreach {attr value} {tmpdir /nonexist slots 3 shell /bin/false qtype BATCH} {
+      cs3720_refused "-dattr queue $attr $value all.q" "-sq" "all.q"
+   }
+   set saved [cs3720_value "-sq" "all.q" "load_thresholds"]
+   if {[cs3720_qconf "-aattr queue load_thresholds mem_used=1G all.q"] &&
+       [cs3720_qconf "-dattr queue load_thresholds mem_used all.q"]} {
+      cs3720_expect "-sq" "all.q" "load_thresholds" $saved "qconf -dattr queue load_thresholds mem_used all.q"
+   }
+}
+
+## @brief -dattr on a queue instance's attribute holding a single value is refused and creates no override
+#
+# @return nothing
+proc cs3720_queue_instance {} {
+   global cs3720_host
+
+   cs3720_refused "-dattr queue slots 3 all.q@$cs3720_host" "-sq" "all.q"
+}
+
+## @brief -dattr on the slots of a parallel environment is refused, its user_lists still lose the entry
+#
+# @return nothing
+proc cs3720_pe {} {
+   cs3720_refused "-dattr pe slots 5 cs3720_pe" "-sp" "cs3720_pe"
+   if {[cs3720_qconf "-aattr pe user_lists deadlineusers cs3720_pe"] &&
+       [cs3720_qconf "-dattr pe user_lists deadlineusers cs3720_pe"]} {
+      cs3720_expect "-sp" "cs3720_pe" "user_lists" "NONE" "qconf -dattr pe user_lists deadlineusers cs3720_pe"
+   }
+}
+
+## @brief -dattr on the ckpt_dir of a checkpointing environment is refused, its when still loses the letter
+#
+# @return nothing
+proc cs3720_ckpt {} {
+   cs3720_refused "-dattr ckpt ckpt_dir /tmp cs3720_ckpt" "-sckpt" "cs3720_ckpt"
+   if {[cs3720_qconf "-dattr ckpt when s cs3720_ckpt"]} {
+      cs3720_expect "-sckpt" "cs3720_ckpt" "when" "x" "qconf -dattr ckpt when s cs3720_ckpt"
+   }
+}
+
+## @brief -dattr on the enabled and description of a resource quota set is refused, a limit still loses the entry
+#
+# @return nothing
+proc cs3720_rqs {} {
+   cs3720_refused "-dattr resource_quota enabled FALSE cs3720_rqs/1" "-srqs" "cs3720_rqs"
+   cs3720_refused "-dattr resource_quota description cs3720 cs3720_rqs/1" "-srqs" "cs3720_rqs"
+   if {[cs3720_qconf "-dattr resource_quota limit h_vmem cs3720_rqs/1"]} {
+      cs3720_expect "-srqs" "cs3720_rqs" "limit" "toslots=4" "qconf -dattr resource_quota limit h_vmem cs3720_rqs/1"
+   }
+}
+
+## @brief -Dattr with a file naming an attribute holding a single value is refused, also next to a list attribute
+#
+# @return nothing
+proc cs3720_Dattr {} {
+   set host [gethostname]
+   foreach content [list "slots 5\n" "user_lists deadlineusers\nslots 5\n"] {
+      set file [get_tmp_file_name $host]
+      set f [open $file "w"]
+      puts -nonewline $f $content
+      close $f
+      cs3720_refused "-Dattr pe $file cs3720_pe" "-sp" "cs3720_pe"
+   }
+}

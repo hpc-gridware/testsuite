@@ -2389,24 +2389,15 @@ proc qconf_add_delete_modify_calendar {} {
    }
 }
 
-#****** qconf/qconf_add_delete_modify_replace_attr() ******
+## @brief Add, modify, replace and delete attributes of a temporary queue with the qconf attribute switches
 #
-#  NAME
-#     qconf_add_delete_modify_replace_attr - Create modify then destroy attributes of object queue qocnf_queue.q . Can also be object exechost....
+# Creates the queue qconf_queue.q, changes its attributes with -aattr/-Aattr, -mattr/-Mattr, -rattr/-Rattr and
+# -dattr/-Dattr, tries the switches with an attribute that does not exist and checks that -dattr is refused for
+# slots, which holds a single value (CS-3720), then deletes the queue.
 #
-#  SYNOPSIS
-#     qconf_add_delete_modify_replace_attr { } - First create a temporary queue, qocnf_queue.q
-#                                            Then modify it and delete it.
-#                                            Then create it in slow add mode
-#                                            Then modify it slow and delete it
-#
-#  FUNCTION
-#     Check basic functionality of qconf
-#
-#  SEE ALSO
-# sge_attributes/get_attr()
-# sge_attributes/mod_attr()
-#*******************************
+# @return nothing
+# @see get_attr
+# @see mod_attr
 proc qconf_add_delete_modify_replace_attr {} {
    global ts_config env
    global CHECK_USER
@@ -2585,16 +2576,16 @@ proc qconf_add_delete_modify_replace_attr {} {
       ts_log_fine "result is $result32"
    }
 
-   # Now delete it via -dattr using good values
+   # -dattr on slots, which holds a single value, is refused (CS-3720)
    set attr_name "slots"
    set val "1"
    ts_log_fine "Delete attr $attr_name on $queue_name slow ...\n"
-   set result22 [del_attr $obj_spec $attr_name $val $target 0]
+   set result22 [del_attr $obj_spec $attr_name $val $target 0 "" "" 0]
 
-   if { ( $result22 == 0 ) } {
-      ts_log_fine "qconf -dattr slow succeded"
+   if {$result22 == 0} {
+      ts_log_severe "qconf -dattr $obj_spec $attr_name $val $target succeeded, expected it to be refused (CS-3720)"
    } else {
-      ts_log_fine "result is $result22"
+      ts_log_fine "qconf -dattr on $attr_name refused as expected, result is $result22"
    }
 
    # Now delete queue
