@@ -1,0 +1,210 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3718: qconf -dattr on a queue's complex entry list removes every name given.
+#
+# A cluster queue's load_thresholds, suspend_thresholds and complex_values were read as alternating names and
+# values, so "-dattr queue load_thresholds mem_free,mem_used" removed mem_free only (read as mem_free=mem_used)
+# and reported success, and a single name on a queue instance was a parse error. A name alone now names an
+# entry to remove; for any other change an entry without a value is refused.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3718"
+set check_category        "BUG QCONF VERIFIED"
+set check_description(0)  "qconf -dattr on a queue's complex entry list removes every name given"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3718_setup
+set check_cleanup_function cs3718_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3718_dattr_names"
+lappend check_functions "cs3718_dattr_name_on_instance"
+lappend check_functions "cs3718_dattr_pairs"
+lappend check_functions "cs3718_dattr_complex_values"
+lappend check_functions "cs3718_name_without_value_refused"
+
+## @brief Remember the queue instance the test works on and the values it changes
+#
+# @return nothing
+proc cs3718_setup {} {
+   global ts_config cs3718_host cs3718_saved
+
+   set cs3718_host [lindex $ts_config(execd_nodes) 0]
+   get_queue "all.q" queue_conf
+   foreach attr {load_thresholds complex_values} {
+      set cs3718_saved($attr) $queue_conf($attr)
+   }
+}
+
+## @brief Restore the attributes the test changed
+#
+# @return nothing
+proc cs3718_cleanup {} {
+   global cs3718_host cs3718_saved
+
+   start_sge_bin "qconf" "-purge queue load_thresholds all.q@$cs3718_host"
+   foreach attr {load_thresholds complex_values} {
+      start_sge_bin "qconf" "-rattr queue $attr \"$cs3718_saved($attr)\" all.q"
+   }
+   unset -nocomplain cs3718_host cs3718_saved
+}
+
+## @brief Run qconf and check its exit status
+#
+# @param qconf_args the qconf arguments
+# @param expect_ok 1 if qconf has to succeed, 0 if it has to fail
+# @return 1 if qconf ended as expected, else 0 after a severe error
+proc cs3718_qconf {qconf_args {expect_ok 1}} {
+   set output [start_sge_bin "qconf" $qconf_args]
+   if {$expect_ok && $prg_exit_state != 0} {
+      ts_log_severe "qconf $qconf_args exited with $prg_exit_state:\n$output"
+      return 0
+   }
+   if {!$expect_ok && $prg_exit_state == 0} {
+      ts_log_severe "qconf $qconf_args succeeded, expected it to be refused, CS-3718:\n$output"
+      return 0
+   }
+   return 1
+}
+
+## @brief The value of an attribute of all.q as qconf shows it, continuation lines joined
+#
+# @param attr the attribute
+# @return the value, blanks removed
+proc cs3718_value {attr} {
+   set output [string map {"\r" "" "\\\n" ""} [start_sge_bin "qconf" "-sq all.q"]]
+   foreach line [split $output "\n"] {
+      # a regexp, not a list operation: a value with brackets would come back in braces
+      if {[regexp "^$attr\\s+(.*)\$" $line -> value]} {
+         return [string map {" " ""} $value]
+      }
+   }
+   return ""
+}
+
+## @brief Check the value of an attribute of all.q
+#
+# @param attr the attribute
+# @param expected the value it has to have, without blanks
+# @param what what was done, for the error message
+# @return nothing
+proc cs3718_expect {attr expected what} {
+   set value [cs3718_value $attr]
+   if {$value ne $expected} {
+      ts_log_severe "after $what $attr of all.q is \"$value\", expected \"$expected\", CS-3718"
+   }
+}
+
+## @brief -dattr with two names removes both entries
+#
+# @return nothing
+proc cs3718_dattr_names {} {
+   if {![cs3718_qconf "-rattr queue load_thresholds np_load_avg=11.00,mem_used=1G,mem_free=1G all.q"]} {
+      return
+   }
+   set qconf_args "-dattr queue load_thresholds mem_free,mem_used all.q"
+   if {[cs3718_qconf $qconf_args]} {
+      cs3718_expect "load_thresholds" "np_load_avg=11.00" "qconf $qconf_args"
+   }
+}
+
+## @brief -dattr with a single name on a queue instance removes the entry of its override
+#
+# @return nothing
+proc cs3718_dattr_name_on_instance {} {
+   global cs3718_host
+
+   if {![cs3718_qconf "-rattr queue load_thresholds np_load_avg=11.00 all.q"] ||
+       ![cs3718_qconf "-aattr queue load_thresholds np_load_avg=5,mem_used=2G all.q@$cs3718_host"]} {
+      return
+   }
+   set qconf_args "-dattr queue load_thresholds mem_used all.q@$cs3718_host"
+   if {[cs3718_qconf $qconf_args]} {
+      # the override is shown under the host name as qmaster resolved it, short or long
+      set value [cs3718_value "load_thresholds"]
+      set expected {}
+      foreach long {0 1} {
+         lappend expected "np_load_avg=11.00,\[[resolve_host $cs3718_host $long]=np_load_avg=5\]"
+      }
+      if {[lsearch -exact $expected $value] < 0} {
+         ts_log_severe "after qconf $qconf_args load_thresholds of all.q is \"$value\", expected one of \"$expected\", CS-3718"
+      }
+   }
+   # the following functions expect all.q without an override
+   cs3718_qconf "-purge queue load_thresholds all.q@$cs3718_host"
+}
+
+## @brief -dattr with name=value pairs removes the entries as before
+#
+# @return nothing
+proc cs3718_dattr_pairs {} {
+   if {![cs3718_qconf "-rattr queue load_thresholds np_load_avg=11.00,mem_used=1G,mem_free=1G all.q"]} {
+      return
+   }
+   set qconf_args "-dattr queue load_thresholds mem_used=1G,mem_free=1G all.q"
+   if {[cs3718_qconf $qconf_args]} {
+      cs3718_expect "load_thresholds" "np_load_avg=11.00" "qconf $qconf_args"
+   }
+}
+
+## @brief -dattr on complex_values with two names removes both entries
+#
+# @return nothing
+proc cs3718_dattr_complex_values {} {
+   if {![cs3718_qconf "-rattr queue complex_values h_vmem=1G,h_fsize=1G,h_rt=1:0:0 all.q"]} {
+      return
+   }
+   set qconf_args "-dattr queue complex_values h_fsize,h_vmem all.q"
+   if {[cs3718_qconf $qconf_args]} {
+      cs3718_expect "complex_values" "h_rt=1:0:0" "qconf $qconf_args"
+   }
+}
+
+## @brief A name without a value is refused by -aattr, -mattr and -rattr and changes nothing
+#
+# @return nothing
+proc cs3718_name_without_value_refused {} {
+   if {![cs3718_qconf "-rattr queue load_thresholds np_load_avg=11.00 all.q"]} {
+      return
+   }
+   foreach switch {-aattr -mattr -rattr} {
+      set qconf_args "$switch queue load_thresholds mem_used all.q"
+      if {[cs3718_qconf $qconf_args 0]} {
+         cs3718_expect "load_thresholds" "np_load_avg=11.00" "qconf $qconf_args"
+      }
+   }
+}
