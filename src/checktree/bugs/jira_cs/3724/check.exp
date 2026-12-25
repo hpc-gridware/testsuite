@@ -1,0 +1,139 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3724: a cluster queue change of processors is dropped silently when the answer list already holds an entry.
+#
+# cqueue_verify_processors() refused the value whenever the caller's answer list was not empty. An -Aattr file
+# naming an access list the queue already holds and a new processors value got the info about the held entry
+# first, then the processors value was refused without a message and qconf exited with 0. The value is now
+# judged by its own parse only.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3724"
+set check_category        "BUG QCONF VERIFIED"
+set check_description(0)  "a processors change next to an info about a held list entry is applied"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3724_setup
+set check_cleanup_function cs3724_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3724_held_entry"
+lappend check_functions "cs3724_bad_value"
+
+## @brief Create an access list and a queue holding it in user_lists
+#
+# @return nothing
+proc cs3724_setup {} {
+   add_access_list [list root] "cs3724_ul"
+   set q_conf(user_lists) "cs3724_ul"
+   set q_conf(processors) "UNDEFINED"
+   add_queue "cs3724.q" "NONE" q_conf
+}
+
+## @brief Remove the queue and the access list
+#
+# @return nothing
+proc cs3724_cleanup {} {
+   del_queue "cs3724.q" "" 1 1
+   del_access_list "cs3724_ul"
+}
+
+## @brief The value of a queue attribute as qconf -sq shows it, blanks removed
+#
+# @param attr the attribute
+# @return the value, "" when the attribute is not shown
+proc cs3724_value {attr} {
+   set output [string map {"\r" "" "\\\n" ""} [start_sge_bin "qconf" "-sq cs3724.q"]]
+   foreach line [split $output "\n"] {
+      if {[regexp "^$attr\\s+(.*)\$" $line -> value]} {
+         return [string map {" " ""} $value]
+      }
+   }
+   return ""
+}
+
+## @brief Run qconf -Aattr queue with a file of attribute lines
+#
+# @param lines the lines of the file
+# @param exit_var name of the caller's variable receiving the exit status
+# @return the output of qconf
+proc cs3724_aattr {lines exit_var} {
+   upvar $exit_var exit_state
+
+   set file [get_tmp_file_name]
+   set fd [open $file "w"]
+   foreach line $lines {
+      puts $fd $line
+   }
+   close $fd
+   set output [start_sge_bin "qconf" "-Aattr queue $file cs3724.q"]
+   set exit_state $prg_exit_state
+   return $output
+}
+
+## @brief A processors value next to a held access list is applied
+#
+# @return nothing
+proc cs3724_held_entry {} {
+   set output [cs3724_aattr [list "user_lists cs3724_ul" "processors 0-1"] exit_state]
+   if {$exit_state != 0} {
+      ts_log_severe "qconf -Aattr exited with $exit_state:\n$output"
+      return
+   }
+   set value [cs3724_value "processors"]
+   if {$value ne "0-1"} {
+      ts_log_severe "processors is \"$value\" after -Aattr with a held access list, expected \"0-1\" (CS-3724):\n$output"
+   }
+   if {[cs3724_value "user_lists"] ne "cs3724_ul"} {
+      ts_log_severe "user_lists changed by -Aattr of a held entry:\n[cs3724_value user_lists]"
+   }
+   start_sge_bin "qconf" "-mattr queue processors UNDEFINED cs3724.q"
+}
+
+## @brief A bad processors value next to a held access list is still refused, with a reason
+#
+# @return nothing
+proc cs3724_bad_value {} {
+   set output [cs3724_aattr [list "user_lists cs3724_ul" "processors 1-x"] exit_state]
+   if {$exit_state == 0 && [string first "error" $output] < 0} {
+      ts_log_severe "qconf -Aattr with processors \"1-x\" neither failed nor gave a reason:\n$output"
+   }
+   set value [cs3724_value "processors"]
+   if {$value ne "UNDEFINED"} {
+      ts_log_severe "processors is \"$value\" after -Aattr with the bad value \"1-x\", expected \"UNDEFINED\""
+   }
+}
