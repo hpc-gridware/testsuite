@@ -25,6 +25,10 @@
 #
 # A share tree node refers to a project when a project of its name exists, otherwise to a user
 # (ocs::ShareTree::set_node_project_flag()).
+#
+# Since CS-3716 qmaster refuses a user named like a project and the other way round, so the user
+# "foo" of the original case can no longer be created next to the project "foo". The check
+# verifies that it is refused and that the project node still protects its project.
 
 # define global variable in this namespace
 global check_name
@@ -56,8 +60,8 @@ lappend check_functions "issue_3516_user_leaf_in_project"
 
 ## @brief create the users and projects and a share tree referencing some of them
 #
-# Share tree: project node "cs3516foo" (a leaf, the user of the same name is not referenced)
-# and project node "cs3516prj" with the user leaf "cs3516usr".
+# Share tree: project node "cs3516foo" (a leaf) and project node "cs3516prj" with the user leaf
+# "cs3516usr". A user "cs3516foo" cannot exist next to the project since CS-3716.
 #
 # @return 0 on success, 99 if the cluster runs without share tree support, -1 if the share tree
 #         could not be created
@@ -70,7 +74,7 @@ proc issue_3516_setup {} {
       return 99
    }
 
-   set issue_3516_users {cs3516foo cs3516usr}
+   set issue_3516_users {cs3516usr}
    set issue_3516_projects {cs3516foo cs3516prj}
 
    foreach user $issue_3516_users {
@@ -188,14 +192,25 @@ proc issue_3516_delete {type name {expect_ok -1}} {
 # checks
 # ---------------------------------------------------------------------------
 
-## @brief a project node "foo" references project "foo", not user "foo"
+## @brief a project node "foo" protects project "foo"; a user "foo" cannot be added next to it
 #
-# The user can be deleted, the project is refused.
+# The delete of the project is refused because of the share tree. Adding a user of the project's
+# name is refused since CS-3716, so the user of the original case does not exist.
+#
+# @return nothing
 proc issue_3516_project_node_same_name {} {
    if {[issue_3516_delete "project" "cs3516foo" 0] != 0} {
       return
    }
-   issue_3516_delete "user" "cs3516foo" 1
+   set user_file [get_tmp_file_name]
+   set f [open $user_file "w"]
+   puts $f "name cs3516foo\noticket 0\nfshare 0\ndelete_time 0\ndefault_project NONE"
+   close $f
+   set output [start_sge_bin "qconf" "-Auser $user_file"]
+   if {$prg_exit_state == 0 || [issue_3516_exists "user" "cs3516foo"]} {
+      ts_log_severe "qconf -Auser cs3516foo succeeded next to the project cs3516foo, CS-3716:\n$output"
+      issue_3516_delete "user" "cs3516foo"
+   }
 }
 
 ## @brief a user leaf below a project node references that user, the project node its project
