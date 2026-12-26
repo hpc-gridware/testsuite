@@ -61,8 +61,10 @@ lappend check_functions "cs3712_relaxed"
 lappend check_functions "cs3712_unchanged"
 lappend check_functions "cs3712_restricted"
 lappend check_functions "cs3712_removed"
+lappend check_functions "cs3712_ge_relaxed"
+lappend check_functions "cs3712_ge_restricted"
 
-## @brief Add a fixed complex entry and run the scheduler only on request, with a delay before each run
+## @brief Add two fixed complex entries, compared with <= and >=, and run the scheduler only on request, with a delay before each run
 #
 # @return nothing
 proc cs3712_setup {} {
@@ -73,6 +75,7 @@ proc cs3712_setup {} {
    get_exechost cs3712_host_backup $cs3712_host
 
    set test_complex(cs3712_f) "cs3712_f INT <= YES NO 0 0"
+   set test_complex(cs3712_g) "cs3712_g INT >= YES NO 0 0"
    set_complex test_complex
 
    set schedd_config(schedule_interval) "0:10:0"
@@ -104,20 +107,22 @@ proc cs3712_cleanup {} {
    unset -nocomplain cs3712_host cs3712_complex_backup cs3712_host_backup
 }
 
-## @brief Change the host value while an order for a job requesting cs3712_f=8 is on its way
+## @brief Change the host value while an order for a job requesting the attribute is on its way
 #
-# The host offers cs3712_f=10, a job requests 8 on that host, a scheduling run is triggered and the value is
-# changed during the delay of the run.
+# The host offers attr=10, a job requests the attribute on that host, a scheduling run is triggered and the
+# value is changed during the delay of the run.
 #
 # @param change the qconf arguments that change the value of the host, without the host
 # @param expect_running 1 if the job has to start, 0 if it must stay pending
 # @param what what the change is, for the messages
+# @param attr the complex entry, cs3712_f (<=) or cs3712_g (>=)
+# @param request the value the job requests, fitting the offered 10
 # @return nothing
-proc cs3712_run {change expect_running what} {
+proc cs3712_run {change expect_running what {attr cs3712_f} {request 8}} {
    global cs3712_host
 
-   mod_attr exechost complex_values "cs3712_f=10" $cs3712_host
-   set job_id [submit_job "-l h=$cs3712_host,cs3712_f=8 -b y -o /dev/null -j y sleep 1000"]
+   mod_attr exechost complex_values "$attr=10" $cs3712_host
+   set job_id [submit_job "-l h=$cs3712_host,$attr=$request -b y -o /dev/null -j y sleep 1000"]
    if {$job_id <= 0} {
       return
    }
@@ -173,4 +178,18 @@ proc cs3712_restricted {} {
 # @return nothing
 proc cs3712_removed {} {
    cs3712_run "-dattr exechost complex_values cs3712_f" 0 "removing cs3712_f"
+}
+
+## @brief Lowering a value compared with >= keeps the order: the job starts
+#
+# @return nothing
+proc cs3712_ge_relaxed {} {
+   cs3712_run "-mattr exechost complex_values cs3712_g=5" 1 "lowering cs3712_g to 5" cs3712_g 12
+}
+
+## @brief Raising a value compared with >= above the request refuses the order: the job stays pending
+#
+# @return nothing
+proc cs3712_ge_restricted {} {
+   cs3712_run "-mattr exechost complex_values cs3712_g=15" 0 "raising cs3712_g to 15" cs3712_g 12
 }
