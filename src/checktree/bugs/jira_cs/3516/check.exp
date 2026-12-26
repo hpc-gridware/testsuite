@@ -210,6 +210,8 @@ proc issue_3516_project_node_same_name {} {
    if {$prg_exit_state == 0 || [issue_3516_exists "user" "cs3516foo"]} {
       ts_log_severe "qconf -Auser cs3516foo succeeded next to the project cs3516foo, CS-3716:\n$output"
       issue_3516_delete "user" "cs3516foo"
+   } elseif {![string match "*shared namespace*" $output]} {
+      ts_log_severe "qconf -Auser cs3516foo was refused, but not because of the project of that name:\n$output"
    }
 }
 
