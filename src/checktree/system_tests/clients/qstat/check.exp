@@ -454,6 +454,15 @@ proc qstat_option_U {} {
    del_queue "test.q" 1 1
 }
 
+## @brief Checks the job state filters of qstat -s.
+#
+# Submits running, suspended, held (user, system, operator, dependency) and
+# date-held jobs and compares the job count reported for each -s filter.
+# The due time of the date-held job carries a four-digit year: a time
+# without year is taken as the current year and falls into the past when
+# "next week" crosses the turn of the year (CS-3725).
+#
+# @return nothing, errors are reported via qstat_count_jobs
 proc qstat_option_s {} {
   global ts_config
 
@@ -527,7 +536,7 @@ proc qstat_option_s {} {
   #
   # Set duetime well in the future. No hard coded values, please.
   #
-  set duetime [clock format [clock scan "next week"] -format "%m%d%H%M"]
+  set duetime [clock format [clock scan "next week"] -format "%Y%m%d%H%M"]
   set arguments "-a $duetime -o /dev/null -e /dev/null"
   submit_job "$arguments $ts_config(product_root)/examples/jobs/sleeper.sh 1000"
   qstat_count_jobs "qstat_option_s" "-s ha" 1

@@ -200,11 +200,18 @@ proc deadline_jobs_test {} {
    wait_for_end_of_all_jobs 60
 }
 
+## @brief Calculates a qsub -dl deadline a number of minutes from now.
+#
+# The result carries a four-digit year, so a deadline beyond midnight on
+# New Year's Eve is not taken as a date of the current year (CS-3725).
+#
+# @param deadline minutes from now
+# @return the deadline in the format CCYYMMDDhhmm
 proc deadline_calc_deadline { deadline } {
    set now [clock seconds]
    set deadline_time [expr $now + ($deadline * 60)]
    
-   set result [clock format $deadline_time -format "%m%d%H%M"] 
+   set result [clock format $deadline_time -format "%Y%m%d%H%M"] 
    
    ts_log_fine "Deadline now + $deadline minutes = $result"
    return $result
