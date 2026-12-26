@@ -1,0 +1,176 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3712: changing a fixed value in the complex_values of an exec host raises the version of its queue
+# instances only when the change can make a scheduled job unfit for the host.
+#
+# An order the scheduler computed against the old values carries the old version of the queue instances, and
+# qmaster refuses it when the version was raised meanwhile. A fixed (not consumable) value is not checked again
+# when the job is delivered, so a change that restricts it has to raise the version, or the job starts on a host
+# that no longer offers what it requested. A change in the other direction, or a value written back unchanged,
+# must not raise it: the order would be refused although the job still fits (GE-3306, bugs/jira/3306 covers the
+# consumables, which are checked at delivery).
+#
+# As in bugs/jira/3306 the scheduler runs only when triggered and qmaster delays each run by five seconds
+# (SGE_TEST_DELAY_SCHEDULING), so the change always falls between the computation of an order and its delivery.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3712"
+set check_category        "BUG SCHEDULER VERIFIED"
+set check_description(0)  "a change of a fixed host value refuses orders only when it restricts the value"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3712_setup
+set check_cleanup_function cs3712_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3712_relaxed"
+lappend check_functions "cs3712_unchanged"
+lappend check_functions "cs3712_restricted"
+lappend check_functions "cs3712_removed"
+
+## @brief Add a fixed complex entry and run the scheduler only on request, with a delay before each run
+#
+# @return nothing
+proc cs3712_setup {} {
+   global cs3712_host cs3712_complex_backup cs3712_host_backup
+
+   set cs3712_host [host_conf_get_suited_hosts]
+   get_complex cs3712_complex_backup
+   get_exechost cs3712_host_backup $cs3712_host
+
+   set test_complex(cs3712_f) "cs3712_f INT <= YES NO 0 0"
+   set_complex test_complex
+
+   set schedd_config(schedule_interval) "0:10:0"
+   set schedd_config(flush_submit_sec) "0"
+   set schedd_config(flush_finish_sec) "0"
+   set_schedd_config schedd_config
+
+   shutdown_qmaster
+   # avoid socket reuse issue
+   sleep_for_seconds 2
+   set myenv(SGE_TEST_DELAY_SCHEDULING) 5
+   startup_qmaster 1 myenv
+}
+
+## @brief Restore the qmaster, the scheduler configuration, the host and the complex
+#
+# @return nothing
+proc cs3712_cleanup {} {
+   global cs3712_host cs3712_complex_backup cs3712_host_backup
+
+   shutdown_and_restart_qmaster
+   reset_schedd_config
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   set_exechost cs3712_host_backup $cs3712_host
+   # after the host: a complex entry still used by a host cannot be removed
+   reset_complex cs3712_complex_backup
+
+   unset -nocomplain cs3712_host cs3712_complex_backup cs3712_host_backup
+}
+
+## @brief Change the host value while an order for a job requesting cs3712_f=8 is on its way
+#
+# The host offers cs3712_f=10, a job requests 8 on that host, a scheduling run is triggered and the value is
+# changed during the delay of the run.
+#
+# @param change the qconf arguments that change the value of the host, without the host
+# @param expect_running 1 if the job has to start, 0 if it must stay pending
+# @param what what the change is, for the messages
+# @return nothing
+proc cs3712_run {change expect_running what} {
+   global cs3712_host
+
+   mod_attr exechost complex_values "cs3712_f=10" $cs3712_host
+   set job_id [submit_job "-l h=$cs3712_host,cs3712_f=8 -b y -o /dev/null -j y sleep 1000"]
+   if {$job_id <= 0} {
+      return
+   }
+   trigger_scheduling
+   after 1000
+   set output [start_sge_bin "qconf" "$change $cs3712_host"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qconf $change $cs3712_host failed:\n$output"
+      delete_job $job_id 1
+      return
+   }
+
+   set running [expr {[wait_for_jobstart $job_id "" 20 0] == 0}]
+   if {$expect_running && !$running} {
+      ts_log_severe "job $job_id did not start after $what - the change refused an order that still fits, CS-3712"
+   }
+   if {!$expect_running} {
+      if {!$running} {
+         # a second run must not find the host either
+         trigger_scheduling
+         set running [expr {[wait_for_jobstart $job_id "" 15 0] == 0}]
+      }
+      if {$running} {
+         ts_log_severe "job $job_id started after $what - an order computed against the old value was delivered, CS-3712"
+      }
+   }
+   delete_job $job_id 1
+}
+
+## @brief Raising a value compared with <= keeps the order: the job starts
+#
+# @return nothing
+proc cs3712_relaxed {} {
+   cs3712_run "-mattr exechost complex_values cs3712_f=20" 1 "raising cs3712_f to 20"
+}
+
+## @brief Writing the value back unchanged keeps the order: the job starts
+#
+# @return nothing
+proc cs3712_unchanged {} {
+   cs3712_run "-mattr exechost complex_values cs3712_f=10" 1 "writing cs3712_f=10 back"
+}
+
+## @brief Lowering a value compared with <= below the request refuses the order: the job stays pending
+#
+# @return nothing
+proc cs3712_restricted {} {
+   cs3712_run "-mattr exechost complex_values cs3712_f=5" 0 "lowering cs3712_f to 5"
+}
+
+## @brief Removing the value refuses the order: the job stays pending
+#
+# @return nothing
+proc cs3712_removed {} {
+   cs3712_run "-dattr exechost complex_values cs3712_f" 0 "removing cs3712_f"
+}
