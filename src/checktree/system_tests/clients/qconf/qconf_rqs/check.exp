@@ -1,0 +1,484 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# Split by object type from the former single check system_tests/clients/qconf, so that qconf
+# can be tested for one kind of object. Setup and cleanup are shared with the other qconf
+# sub-tests: testsuite/src/tcl_files/ocs_qconf_test_helpers.tcl.
+
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_test_cases
+
+set check_name             "qconf_rqs"
+set check_category         "QCONF RQS VERIFIED"
+set check_description(0)   "qconf for resource quota sets"
+
+set check_needs            "init_core_system"
+set check_root_access_needs "yes"
+
+set check_setup_function   "qconf_rqs_setup"
+set check_cleanup_function "qconf_test_cleanup"
+
+set check_functions {}
+lappend check_functions "qconf_add_rqs"                 ;# add resource quota set
+lappend check_functions "qconf_modify_rqs"              ;# modify resource quota set
+lappend check_functions "qconf_modifyreplace_rqs"       ;# modify/replace resource quota set
+lappend check_functions "qconf_remove_rqs"              ;# delete resource quota set
+lappend check_functions "qconf_dynamic_limit"           ;# add a dynamic limit
+lappend check_functions "qconf_rqs_Xattr"               ;# resource quota set Xattr
+lappend check_functions "qconf_rqs_rattr_qmaster_dump"  ;# verify error handling
+
+# the test cases of the RBAC specification each function performs (covers)
+# or verifies a precondition of (prepares), see doc/reports/format.md
+set check_test_cases(qconf_add_rqs)                        {{PRC-06 covers}}
+set check_test_cases(qconf_modify_rqs)                     {{PRC-06 covers}}
+set check_test_cases(qconf_modifyreplace_rqs)              {{PRC-06 covers}}
+set check_test_cases(qconf_remove_rqs)                     {{PRC-06 covers}}
+set check_test_cases(qconf_dynamic_limit)                  {{PRC-06 covers}}
+set check_test_cases(qconf_rqs_Xattr)                      {{PRC-06 covers}}
+set check_test_cases(qconf_rqs_rattr_qmaster_dump)         {{PRC-07 covers}}
+
+## @brief Prepare the cluster for the qconf_rqs scenarios
+#
+# @return 0 on success, 99 if the cluster does not fit the test
+proc qconf_rqs_setup {} {
+   return [qconf_test_setup {queues}]
+}
+
+proc qconf_add_rqs {} {
+   global ts_config env rqs_name_fast rqs_name_cli
+   global CHECK_FIRST_FOREIGN_SYSTEM_USER
+
+   set rqs_name_fast "qconf_rqs_fast"
+   set rqs_name_cli "qconf_rqs_cli"
+   set rqs_name_invalid "qconf_rqs_invalid"
+
+   set rules {}
+   lappend rules "to slots=10"
+
+   # Add resource quota sets fast
+   set rqs_charray($rqs_name_fast,limit) $rules
+   set result [add_rqs rqs_charray]
+
+   # Add resource quota set from CLI
+   unset rqs_charray
+   set rqs_charray($rqs_name_cli,limit) $rules
+   set result [add_rqs rqs_charray 0]
+
+   # Try to add invalid fast
+   set rules {}
+   lappend rules "user bla to slots=10"; # user instead of users
+   unset rqs_charray
+   set rqs_charray($rqs_name_invalid,limit) $rules
+   set result [add_rqs rqs_charray 1 "" "" 0]
+   if { $result != -2 } {
+      ts_log_severe "qconf -Arqs with invalid RQS returned wrong message"
+   }
+   if { [get_rqs tmp_rqs_charray $rqs_name_invalid  "" "" 0] == 0} {
+      ts_log_severe "qconf -Arqs added invalid RQS"
+      del_rqs $rqs_name_invalid
+   }
+
+   # Try to add invalid CLI
+   set result [add_rqs rqs_charray 0 "" "" 0]
+   if {[get_rqs tmp_rqs_charray $rqs_name_invalid "" "" 0] == 0} {
+      ts_log_severe "qconf -arqs added invalid RQS"
+      del_rqs $rqs_name_invalid
+   }
+
+   # Try to create resource quota set with insufficient permissions
+   # - as non admin user
+   # - from non admin host
+   set rqs_name "non_admin_user_rqs"
+   set rules {}
+   lappend rules "to slots=10"
+
+   set ret [add_rqs rqs_charray  1 "" $CHECK_FIRST_FOREIGN_SYSTEM_USER 0]
+   if {$ret != -210 && $ret != -214} {
+      ts_log_severe "qconf -Arqs should have failed for user $CHECK_FIRST_FOREIGN_SYSTEM_USER"
+      del_rqs $rqs_name
+   }
+
+   set non_cluster_host [host_conf_get_non_cluster_host]
+   if {$non_cluster_host != ""} {
+      set ret [add_rqs rqs_charray  1 $non_cluster_host "" 0]
+      if {![check_for_non_cluster_host_error $ret "admin"]} {
+         ts_log_severe "qconf -Arqs should have failed on host $non_cluster_host"
+      }
+   }
+
+   # Try to add a rqs with invalid filter rule
+   # This was CR 6810411, IZ 2899: bad RQS syntax can crash/hang qmaster process
+   # we'll use ts_log_warning in the following, as it will crash qmaster if the
+   set rules {}
+   lappend rules "projects !{testProject,testProject2} queues * hosts * to slots=10"
+   if {[info exists rqs_charray]} {
+      unset rqs_charray
+   }
+   set rqs_charray($rqs_name_invalid,limit) $rules
+   set result [string trim [add_rqs rqs_charray 1 "" "" 0]]
+   # The two lines refuse the same rule and both name the reason, but not at the
+   # same point: up to 9.1 the client parsed and the qmaster's modifier found an
+   # unusable project filter, so the answer is the filter's type. From 9.2 on the
+   # parse itself happens in qmaster, so the "!" that prefixes no name is caught
+   # while the text is still there and the answer quotes the filter.
+   if {[is_version_in_range "9.2.0"]} {
+      set expected -6
+   } else {
+      set expected -4
+   }
+   if {$result != $expected} {
+      ts_log_severe "adding a rqs with invalid filter rule should have failed with $expected, got $result"
+   }
+
+   # handle case where qmaster crashed - try to restart qmaster
+   # detect gdi error
+   if {$result == -120 || $result == -121} {
+      ts_log_warning "adding a rqs with invalid filter rule probably crashed qmaster - stopping qconf test"
+      # try to repair things
+      shutdown_and_restart_qmaster
+   }
+   # in case the invalid rqs has been created - delete it
+   del_rqs $rqs_name_invalid "" "" 0
+}
+
+proc qconf_modify_rqs {} {
+   global ts_config env rqs_name_fast rqs_name_cli
+   global CHECK_FIRST_FOREIGN_SYSTEM_USER
+
+   get_rqs_list old_rqs
+   set old_rqs_count [llength $old_rqs]
+
+   # Modify resource quota sets fast
+   set rules     ""
+   lappend rules "users * projects * hosts * pes * queues * to arch=sol-sparc64"
+   lappend rules "users * projects * hosts * pes * queues * to arch=sol-amd64"
+   lappend rules "users * projects * hosts * pes * to arch=sol-amd64"
+   lappend rules "users * projects * hosts * to arch=sol-amd64"
+   lappend rules "users * projects * to arch=sol-amd64"
+   lappend rules "users * to arch=sol-amd64"
+   lappend rules "to arch=sol-amd64"
+
+   set new_rqs_charray($rqs_name_fast,limit) "$rules"
+   set result [mod_rqs new_rqs_charray "$rqs_name_fast"]
+
+   get_rqs_list result
+   set new_rqs_count [llength $result]
+
+   if { $old_rqs_count != $new_rqs_count } {
+      ts_log_severe "modify fast replaced wrongly all resource quota sets"
+   }
+
+   # Modify from CLI
+   unset new_rqs_charray
+   set new_rqs_charray($rqs_name_cli,limit) "$rules"
+   set result [mod_rqs new_rqs_charray "$rqs_name_cli" 0]
+
+   get_rqs_list result
+   set new_rqs_count [llength $result]
+
+   if { $old_rqs_count != $new_rqs_count } {
+      ts_log_severe "modify cli replaced wrongly all resource quota sets"
+   }
+
+   # Modify unknown rqs
+   unset new_rqs_charray
+   set new_rqs_charray("unknown_rqs",limit) "$rules"
+   set result [mod_rqs new_rqs_charray "unknown_rqs" 1 "" "" 0]
+   if { $result == 0 } {
+      ts_log_severe "no error was reported for modifing unknown rqs"
+   }
+
+   # try to modify resource quota set with insufficient permissions
+   # - as non admin user
+   # - from non admin host
+   unset new_rqs_charray
+   set rules ""
+   lappend rules "to slots=10"
+   set new_rqs_charray($rqs_name_fast,limit) "$rules"
+   set ret [mod_rqs new_rqs_charray "$rqs_name_fast" 1 "" $CHECK_FIRST_FOREIGN_SYSTEM_USER 0]
+   if {$ret != -210 && $ret != -212 && $ret != -214} {
+      ts_log_severe "qconf -Mrqs should have failed for user $CHECK_FIRST_FOREIGN_SYSTEM_USER"
+   }
+   set non_cluster_host [host_conf_get_non_cluster_host]
+   if {$non_cluster_host != ""} {
+      set ret [mod_rqs new_rqs_charray "$rqs_name_fast" 1 $non_cluster_host "" 0]
+      if {![check_for_non_cluster_host_error $ret "admin"]} {
+         ts_log_severe "qconf -Mrqs should have failed on host $non_cluster_host"
+      }
+   }
+
+   # try to enter duplicate rqs names - they have to be rejected
+   set filename [get_tmp_file_name]
+   set fd [open $filename "w"]
+   puts $fd "{"
+   puts $fd "name $rqs_name_fast"
+   puts $fd "description first instance of $rqs_name_fast"
+   puts $fd "enabled true"
+   puts $fd "limit to slots=10"
+   puts $fd "}"
+   puts $fd "{"
+   puts $fd "name $rqs_name_fast"
+   puts $fd "description second instance of $rqs_name_fast"
+   puts $fd "enabled true"
+   puts $fd "limit to slots=20"
+   puts $fd "}"
+   close $fd
+   set result [start_sge_bin "qconf" "-Mrqs $filename" $ts_config(master_host)]
+
+   if {$prg_exit_state == 0} {
+      ts_log_severe "qconf should have failed:\n$result"
+   } else {
+      set expected_message [translate_macro MSG_RQS_REQUEST_DUPLICATE_NAME_S $rqs_name_fast]
+      if {[string match "*$expected_message*" $result] == 0} {
+         ts_log_severe "qconf should have failed with the error message\n$expected_message\nbut returned\n$result"
+      }
+   }
+}
+
+proc qconf_modifyreplace_rqs {} {
+   global ts_config env
+   global CHECK_FIRST_FOREIGN_SYSTEM_USER
+
+   get_rqs old_rqs_config
+
+   # CS-2307 (9.2.0+): -Mrqs/-mrqs upsert (modify-or-add the file's rqs, preserve the
+   # rest) instead of replacing the whole rqs list, so the "replace all" count checks
+   # below no longer hold. The upsert behavior is verified by rqs_qconf_enhancements;
+   # run the legacy replace-all assertions only for pre-9.2.0 versions.
+   if {![is_version_in_range "9.2.0"]} {
+      get_rqs_list result
+      set old_rqs_count [llength $result]
+
+      set rqs_name "qconf_modifyreplace_rqs"
+
+      set rules     ""
+      lappend rules "to arch=sol-amd64"
+      set new_rqs_charray($rqs_name,limit) "$rules"
+
+      # Replace from CLI
+      set result [mod_rqs new_rqs_charray "" 0]
+
+      get_rqs_list result
+      set new_rqs_count [llength $result]
+
+      if { $old_rqs_count == $new_rqs_count } {
+         ts_log_severe "modify replace fast doesn't replaced all resource quota sets"
+      }
+
+      # Replace resource quota sets fast
+      set result [mod_rqs old_rqs_config ""]
+
+      get_rqs_list result
+      set new_rqs_count [llength $result]
+
+      if { $old_rqs_count != $new_rqs_count } {
+         ts_log_severe "modify replace cli doesn't replaced all resource quota sets"
+      }
+   }
+
+   # try to replace resource quota set with insufficient permissions
+   # - as non admin user
+   # - from non admin host
+   set ret [mod_rqs old_rqs_config "" 1 "" $CHECK_FIRST_FOREIGN_SYSTEM_USER 0]
+   if {$ret != -210 && $ret != -212 && $ret != -214} {
+      ts_log_severe "qconf -Mrqs should have failed for user $CHECK_FIRST_FOREIGN_SYSTEM_USER"
+   }
+   set non_cluster_host [host_conf_get_non_cluster_host]
+   if {$non_cluster_host != ""} {
+      set ret [mod_rqs old_rqs_config "" 1 $non_cluster_host "" 0]
+      if {![check_for_non_cluster_host_error $ret "admin"]} {
+         ts_log_severe "qconf -Mrqs should have failed on host $non_cluster_host"
+      }
+   }
+}
+
+proc qconf_remove_rqs {} {
+   global ts_config env rqs_name_fast rqs_name_cli
+   global CHECK_FIRST_FOREIGN_SYSTEM_USER
+
+   # try to delete resource quota set with insufficient permissions
+   # - as non admin user
+   # - from non admin host
+   set ret [del_rqs $rqs_name_fast "" $CHECK_FIRST_FOREIGN_SYSTEM_USER 0]
+   if {$ret != -210 && $ret != -214} {
+      ts_log_severe "qconf -drqs should have failed for user $CHECK_FIRST_FOREIGN_SYSTEM_USER"
+   }
+   set non_cluster_host [host_conf_get_non_cluster_host]
+   if {$non_cluster_host != ""} {
+      set ret [del_rqs $rqs_name_fast $non_cluster_host "" 0]
+      if {![check_for_non_cluster_host_error $ret "admin"]} {
+         ts_log_severe "qconf -drqs should have failed on host $non_cluster_host"
+      }
+   }
+
+   # delete rqs the first time, should be OK
+   ts_log_fine "deleting resource quota set \"$rqs_name_fast\""
+   del_rqs $rqs_name_fast
+   ts_log_fine "deleting resource quota set \"$rqs_name_cli\""
+   del_rqs $rqs_name_cli
+
+   # delete rqs the second time, should be not OK
+   ts_log_fine "deleting resource quota set \"$rqs_name_fast\" the second time"
+   set result [del_rqs $rqs_name_fast "" "" 0]
+   if {$result == 0} {
+      ts_log_severe "qconf -drqs shows no error for invalid rule set"
+   }
+}
+
+proc qconf_dynamic_limit {} {
+   global ts_config env
+
+   set rqs_name "dynamic_rqs"
+
+   set rules {}
+   lappend rules "hosts {*} to slots=\$num_proc*2"
+
+   # Add resource quota sets with dynamic limit
+   set rqs_charray($rqs_name,limit) $rules
+   set result [add_rqs rqs_charray]
+
+   # Try to add invalid dynamic limit (1)
+   set rules ""
+   lappend rules "hosts * to slots=\$num_proc*2"
+
+   unset rqs_charray
+   set rqs_charray($rqs_name,limit) "$rules"
+   set ret [mod_rqs rqs_charray "$rqs_name" 1 "" "" 0]
+   if { $ret == 0 } {
+      ts_log_severe "invalid dynamic limit was accepted (1)"
+   }
+
+   # Try to add invalid dynamic limit (2)
+   set rules ""
+   lappend rules "hosts {*} to slots=\$arch*2"
+
+   unset rqs_charray
+   set rqs_charray($rqs_name,limit) "$rules"
+   set ret [mod_rqs rqs_charray "$rqs_name" 1 "" "" 0]
+   if { $ret == 0 } {
+      ts_log_severe "invalid dynamic limit was accepted (2)"
+   }
+
+   del_rqs $rqs_name
+}
+
+proc qconf_rqs_Xattr {} {
+   global ts_config CHECK_USER CHECK_FIRST_FOREIGN_SYSTEM_USER
+
+   # setup two resource quota sets
+   set rqs_name1 "qconf_rqs_Xattr1"
+   set rqs_name2 "qconf_rqs_Xattr2"
+   set object_name "resource_quota"
+   set rules {}
+   lappend rules "name rule_1 users $CHECK_USER to slots=0"
+   lappend rules "name rule_2 users $CHECK_FIRST_FOREIGN_SYSTEM_USER to slots=0"
+   lappend rules "name rule_3 to slots=0"
+
+   set rqs_charray($rqs_name1,description) "none"
+   set rqs_charray($rqs_name1,enabled) "false"
+   set rqs_charray($rqs_name1,limit) $rules
+   set rqs_charray($rqs_name2,description) "none"
+   set rqs_charray($rqs_name2,enabled) "false"
+   set rqs_charray($rqs_name2,limit) $rules
+
+   set result [add_rqs rqs_charray]
+
+   # test mattr for name
+   set result [mod_attr "$object_name" "name" "bla" "$rqs_name1" 0 "" "" 0]
+   if { $result != -2 } {
+      ts_log_severe "qconf -mattr $object_name name bla $rqs_name1 should have failed"
+   }
+
+   # test mattr for enabled
+   set result [mod_attr "$object_name" "enabled" "true" "$rqs_name1" 0]
+   get_rqs modified_rqs
+   if { $modified_rqs($rqs_name1,enabled) == "FALSE" || $modified_rqs($rqs_name2,enabled) == "TRUE" } {
+      ts_log_severe "qconf -mattr $object_name enabled true $rqs_name1 failed"
+   }
+
+   # test mattr for description
+   set descr "qconf xattr test description"
+   set result [mod_attr "$object_name" "description" "\"$descr\"" "$rqs_name2" 0]
+   get_rqs modified_rqs
+   if { $modified_rqs($rqs_name1,description) == $descr || $modified_rqs($rqs_name2,description) != $descr } {
+      ts_log_severe "qconf -mattr $object_name description \"$descr\" $rqs_name1 failed"
+   }
+
+   # test mattr for limit
+   set result [mod_attr "$object_name" "limit" "slots=100" "$rqs_name2/3" 0]
+   get_rqs modified_rqs
+   set org_value [lindex $rqs_charray($rqs_name2,limit) 2]
+   set new_value [lindex $modified_rqs($rqs_name2,limit) 2]
+   if { $org_value == $new_value } {
+      ts_log_severe "qconf -mattr $object_name limit slots=3 $rqs_name1/3 failed"
+   }
+
+   # test aattr for limit
+   set result [add_attr "$object_name" "limit" "arch=bla" "$rqs_name1/rule_2" 0]
+   get_rqs modified_rqs
+   set org_value [lindex $rqs_charray($rqs_name1,limit) 1]
+   set new_value [lindex $modified_rqs($rqs_name1,limit) 1]
+   if { $org_value == $new_value } {
+      ts_log_severe "qconf -aattr $object_name limit arch=bla $rqs_name1/rule_2 failed"
+   }
+
+   # rattr/dattr are not rqs specific and need to be tested generally for all objects
+
+   # cleanup
+   del_rqs $rqs_name1
+   del_rqs $rqs_name2
+}
+
+proc qconf_rqs_rattr_qmaster_dump {} {
+   global ts_config env
+
+   set object_name "resource_quota"
+
+   set rqs_name "qconf_rqs_Xattr_qmaster_dump"
+   set rules {}
+   lappend rules "hosts {*} to slots=\$num_proc*2"
+
+   set rqs_charray($rqs_name,enabled) "true"
+   set rqs_charray($rqs_name,limit) $rules
+
+   set result [add_rqs rqs_charray]
+
+   set job_options "-o /dev/null -j y -t 1-10 $ts_config(product_root)/examples/jobs/sleeper.sh 10000"
+   set job_id [submit_job "$job_options"]
+   trigger_scheduling
+   wait_for_jobstart $job_id "leeper" 20
+
+   after 2000
+   set result [mod_attr "$object_name" "limit" "slots=\$num_proc" "$rqs_name" 0 "" "" 0]
+   after 2000
+   if {[is_qmaster_alive $ts_config(master_host) [get_qmaster_spool_dir]] == 0} {
+      ts_log_severe "modattr with invalid rule name crashed qmaster"
+      startup_qmaster 0
+   }
+
+   delete_job $job_id
+
+   del_rqs $rqs_name
+}

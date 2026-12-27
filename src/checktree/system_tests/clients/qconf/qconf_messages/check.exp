@@ -1,0 +1,450 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# Split by object type from the former single check system_tests/clients/qconf, so that qconf
+# can be tested for one kind of object. Setup and cleanup are shared with the other qconf
+# sub-tests: testsuite/src/tcl_files/ocs_qconf_test_helpers.tcl.
+
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_test_cases
+
+set check_name             "qconf_messages"
+set check_category         "QCONF VERIFIED"
+set check_description(0)   "qconf -help output messages and the answers to wrong parameters (qconf_brief_exercise)"
+
+set check_needs            "init_core_system"
+set check_root_access_needs "yes"
+
+set check_setup_function   "qconf_messages_setup"
+set check_cleanup_function "qconf_test_cleanup"
+
+set check_functions {}
+lappend check_functions "qconf_brief_exercise" ;# check the output messages
+
+# the test cases of the RBAC specification each function performs (covers)
+# or verifies a precondition of (prepares), see doc/reports/format.md
+set check_test_cases(qconf_brief_exercise)                 {{PRC-06 covers}}
+
+## @brief Prepare the cluster for the qconf_messages scenarios
+#
+# @return 0 on success, 99 if the cluster does not fit the test
+proc qconf_messages_setup {} {
+   return [qconf_test_setup {complex queues hostgroups usersets}]
+}
+
+proc qconf_brief_exercise {} {
+   global ts_config
+
+   ts_log_fine "* * * PROJECT * * *"
+   set right_param(oticket) "10"
+   qconf_messages_basic_check project right_param
+   unset right_param
+
+   ts_log_fine "* * * USERSET * * *"
+   set right_param(type) "ACL DEPT"
+   qconf_messages_basic_check userset right_param
+   unset right_param
+   # aja: TODO: adjust the functional tests
+   add_access_list "user1 user2 user3" "set1,set2"
+   del_user_from_access_list "user4" "set1" "" "" 0                             ;# del user nonex. user err
+   del_user_from_access_list "user1" "set3" "" "" 0                             ;# del user nonex. acl err
+   del_user_from_access_list "user1" "set1" "" "" 0                             ;# del user nonex. acl ok
+   del_user_from_access_list "user1 user2" "set2" "" "" 0                       ;# del user mix error
+   del_access_list "set1,set2" "" "" 0                                          ;# del acl ok
+
+   ts_log_fine "* * * PARALLEL ENVIRONMENT * * *"
+   set right_param(slots) "10"
+   qconf_messages_basic_check pe right_param
+   unset right_param
+
+   ts_log_fine "* * * CALENDAR * * *"
+   set right_param(week) "mon-sun=0-24=off"
+   qconf_messages_basic_check calendar right_param
+   unset right_param
+
+   ts_log_fine "* * * HOSTGROUP * * *"
+   set right_param(hostlist)       [get_all_hosts_hostgroup]
+   set args(name_prefix) "@"
+   qconf_messages_basic_check hostgroup right_param args
+   unset right_param
+   unset args
+
+   ts_log_fine "* * * USER * * *"
+   set right_param(oticket) "10"
+   qconf_messages_basic_check user right_param
+   unset right_param
+   # aja: TODO: test the rest functionality
+
+   ts_log_fine "* * * QUEUE * * *"
+   set right_param(load_thresholds)       "np_load_avg=7.0"
+   set args(hostlist) $ts_config(master_host)
+   set args(ignore_hostlist) 1
+   set args(del_cqueue) 1
+   qconf_messages_basic_check queue right_param args
+   unset right_param
+   unset args
+
+}
+
+#****** check.exp/qconf_messages_basic_check() *********************************
+#
+#  NAME
+#     qconf_messages_basic_check - basic test of qconf interfaces and the
+#                                  messages returned by the qconf client.
+#
+#  SYNOPSIS
+#     qconf_messages_basic_check { object valid_object_params args }
+#
+#  FUNCTION
+#     check the basic functionality of qconf command, play with the objects and
+#     the returned messages from qconf client.
+#
+#  INPUTS
+#     object              - the name of the object
+#                           [ex.: project, user, hostgroup, queue, ...]
+#     valid_object_params - the array with the valid attributes to check the
+#                           successfull add/mod functions
+#                           object <name> parameter is ignored for this test, but
+#                           can be set to check the name validation (not yet
+#                           implemented)
+#     {arguments ""}      - array with additional arguments
+#                           expected:
+#                               o name_prefix - i.e. @ for hostgroups
+#                               o hostlist - i.e. for queues
+#
+#*******************************************************************************
+proc qconf_messages_basic_check {object valid_object_params {arguments ""}} {
+   upvar $valid_object_params ok_param
+   upvar $arguments args
+
+   explore_expected_arguments args name_prefix hostlist ignore_hostlist del_cqueue
+
+   set obj_name_attr [get_object_name_attribute $object]
+   # set the valid name for the object
+   set object_name fake_${object}
+   if {![string match "$name_prefix*" $object_name]} {
+         set object_name ${name_prefix}${object_name}
+   }
+
+   set param($obj_name_attr) $object_name
+   # required attributes - set the default value
+   set_${object}_defaults object_defaults
+   if {[info exist object_defaults(hostlist)]} {
+      set param(hostlist) "NONE"
+   }
+
+   # check the get_$object_list function
+ #  qconf_check_list $object param args
+   # check invalid name for the object
+   # aja: TODO: other name validation
+   if {[string compare $name_prefix ""] != 0} {
+      eval add_${object} test_${object} $hostlist param 0 "\"\"" "\"\"" 0       ;# add $object wrong name slow err
+      eval add_${object} test_${object} $hostlist param 1 "\"\"" "\"\"" 0       ;# add $object wrong name fast err
+   }
+   # add/mod/del/get object game
+   eval del_${object} $object_name $hostlist $ignore_hostlist $del_cqueue "\"\"" "\"\"" 0 ;# del nonex. $object err
+   eval get_${object} $object_name out "\"\"" "\"\"" 0                          ;# get nonex. $object err
+   eval mod_${object} ${object_name} $hostlist param 0 "\"\"" "\"\"" 0          ;# mod nonex. $object slow err
+   eval mod_${object} $object_name $hostlist param 1 "\"\"" "\"\"" 0            ;# mod nonex. $object fast err
+   eval add_${object} $object_name $hostlist param 0                            ;# add $object slow ok
+   eval add_${object} $object_name $hostlist param 0 "\"\"" "\"\"" 0            ;# add already exists $object slow err
+   eval mod_${object} $object_name $hostlist param 0 "\"\"" "\"\"" 0            ;# mod file unchanged slow err
+   eval mod_${object} $object_name $hostlist param 1 "\"\"" "\"\"" 0            ;# mod file unchanged fast err
+   # now we use the array with the valid attributes and parameters
+   foreach elem [array names ok_param] {
+      # we don't want to check the object name change
+      if {[string compare $elem $obj_name_attr] != 0} {
+         if {[info exists param($elem)]} {
+            set bckp_param($elem) $param($elem)
+         }
+         set param($elem) $ok_param($elem)
+      }
+   }
+   eval mod_${object} $object_name $hostlist param 0                            ;# mod $object slow ok
+   eval del_${object} $object_name $hostlist $ignore_hostlist $del_cqueue       ;# del $object ok
+   eval add_${object} $object_name $hostlist param                              ;# add $object fast ok
+   # for the test of successfull modification change back the parameters
+   foreach elem [array names bckp_param] {
+      set param($elem) $bckp_param($elem)
+   }
+   eval mod_${object} $object_name $hostlist param 1                            ;# mod $object fast ok
+   eval add_${object} $object_name $hostlist param 1 "\"\"" "\"\"" 0            ;# add already exists $object fast err
+   eval del_${object} $object_name $hostlist $ignore_hostlist $del_cqueue       ;# del $object ok
+   # let's test the wrong parameters
+   set test_attributes ""
+   # ulong attributes
+   lappend test_attributes "oticket"
+   lappend test_attributes "fshare"
+   lappend test_attributes "slots"
+   lappend test_attributes "delete_time"
+   # userset dependent attributes
+   lappend test_attributes "acl"
+   lappend test_attributes "xacl"
+   lappend test_attributes "user_lists"
+   lappend test_attributes "xuser_lists"
+   # project dependent attributes
+   lappend test_attributes "default_project"
+   # calendar attributes
+   lappend test_attributes "year"
+   lappend test_attributes "week"
+   # host attributes
+   lappend test_attributes "hostlist"
+   # directory attributes
+   lappend test_attributes "start_proc_args"
+   lappend test_attributes "stop_proc_args"
+   # complex attributes
+   lappend test_attributes "load_thresholds"
+   # aja: TODO: add attributes for testing (queue, pe,...)
+
+   foreach attr $test_attributes {
+      if {[info exists object_defaults($attr)]} {
+         qconf_check_wrong_parameter $object param "$attr" args
+      }
+   }
+
+   # aja: TODO: test missing required attribute
+   # aja: TODO: test non-existing attribute
+}
+
+#****** check.exp/qconf_check_list() *******************************************
+#
+#  NAME
+#     qconf_check_list - basic test of qconf get <object> list function.
+#
+#  SYNOPSIS
+#     qconf_check_list { object valid_object_params args }
+#
+#  FUNCTION
+#     basic test of qconf get <object> list function - either when any object
+#     exists, or when no object exists
+#
+#  INPUTS
+#     object              - the name of the object
+#                           [ex.: project, user, hostgroup, queue, ...]
+#     valid_object_params - the array with the valid attributes to check the
+#                           successfull add/mod functions
+#                           object <name> parameter is ignored for this test, but
+#                           can be set to check the name validation (not yet
+#                           implemented)
+#     {arguments ""}      - array with additional arguments
+#                           expected:
+#                               o name_prefix - i.e. @ for hostgroups
+#                               o hostlist - i.e. for queues
+#     {referencies ""}    - ...
+#
+#  SEE ALSO
+#      check.exp/qconf_messages_basic_check
+#      check.exp/explore_expected_arguments
+#*******************************************************************************
+proc qconf_check_list {object valid_object_params {arguments ""} {referencies ""}} {
+   upvar $valid_object_params valid_object
+   set obj_name_attr [get_object_name_attribute $object]
+   upvar $arguments args
+
+   ts_log_fine "Basic test of get_${object}_list function"
+
+   explore_expected_arguments args name_prefix hostlist ignore_hostlist del_cqueue
+
+   # check if any object exist
+   if {[eval get_${object}_list bckp "\"\"" "\"\"" 0] == 0} {
+      # object exists
+      if {[info exists bckp]} {
+         set ind 0
+         set all_count 0
+         # Back up the existing objects
+         foreach obj $bckp {
+            incr all_count
+            if { [eval get_${object} "$obj" "out$ind" "\"\"" "\"\"" 1] == 0 } { ;# get $object ok
+                if {[eval del_${object} "$obj" $hostlist $ignore_hostlist $del_cqueue "\"\"" "\"\"" 0] == 0} {;# del $object ok
+                  incr ind
+               } else {
+                  unset out$ind
+                  # aja: TODO: referencies
+               }
+            } else {
+            }
+         }
+         # test the nonex. object if the list is empty
+         if {$ind == $all_count} {
+            eval get_${object}_list out "\"\"" "\"\"" 0                         ;# get $object list err
+         } else {
+            ts_log_fine "get_${object}_list with nonex. $object not tested"
+         }
+         # Restore the objects
+         for {set i 0} {$i < $ind} {incr i} {
+            unset obj
+            array set obj [array get out$i]
+            if {[info exists obj(hostlist)]} {
+               set hostlist $obj(hostlist)
+            }
+            eval add_${object} $obj($obj_name_attr) $hostlist obj               ;# add $object fast ok
+            unset out$i
+         }
+         unset bckp
+      }
+   } else {
+      # no object exists
+      eval get_${object}_list out "\"\"" "\"\"" 0                               ;# get $object list err
+      set oname "$valid_object($obj_name_attr)"
+      if {![string match "$name_prefix*" $oname]} {
+         set object_name ${name_prefix}${object_name}
+      }
+      eval add_${object} "$oname" $hostlist valid_object                        ;# add $object fast ok
+      eval get_${object}_list                                                   ;# get $object list ok
+      eval del_${object} "$oname" $hostlist $ignore_hostlist $del_cqueue        ;# del $object ok
+   }
+
+}
+
+#****** check.exp/qconf_check_wrong_parameter() ********************************
+#
+#  NAME
+#     qconf_check_wrong_parameter - basic test of qconf mod/add functions
+#                                   with the wrong parameter
+#
+#  SYNOPSIS
+#     qconf_check_wrong_parameter { object valid_object_params {arguments ""} }
+#
+#  FUNCTION
+#     basic test of qconf get <object> list function - either when any object
+#     exists, or when no object exists
+#
+#  INPUTS
+#     object              - the name of the object
+#                           [ex.: project, user, hostgroup, queue, ...]
+#     valid_object_params - the array with the valid attributes to check the
+#                           successfull add/mod functions
+#                           object <name> parameter is ignored for this test, but
+#                           can be set to check the name validation (not yet
+#                           implemented)
+#     attribute           - attribute to change to invoke the wrong parameter
+#                           error
+#     {arguments ""}      - array with additional arguments
+#                           expected:
+#                               o name_prefix - i.e. @ for hostgroups
+#                               o hostlist - i.e. for queues
+#     {value "universalNOTVALIDvalue"} - the wrong value for the attribute
+#
+#  SEE ALSO
+#      check.exp/qconf_messages_basic_check
+#*******************************************************************************
+proc qconf_check_wrong_parameter {object valid_object_params attribute {arguments ""} {value "universalNOTVALIDvalue"}} {
+   upvar $arguments args
+
+   ts_log_fine "Check the add/mod $object functionality with the wrong parameter \"$attribute\""
+
+   explore_expected_arguments args name_prefix hostlist ignore_hostlist del_cqueue
+
+   set obj_name_attr [get_object_name_attribute $object]
+
+   foreach elem [array names valid_object_param] {
+      set param($elem) $valid_object_param($elem)
+   }
+
+   if {[info exists param($obj_name_attr)]} {
+      set object_name param($obj_name_attr)
+   } else {
+      set object_name wrong_${object}
+   }
+
+   if {![string match "$name_prefix*" $object_name]} {
+         set object_name ${name_prefix}${object_name}
+   }
+
+   eval add_${object} $object_name $hostlist param                              ;# add $object fast ok
+   set param($attribute) $value
+   if {[string compare $object "queue"] == 0 && [string compare $attribute "hostlist"] == 0} {
+       set hostlist $value
+   }
+   eval mod_${object} $object_name $hostlist param 0 "\"\"" "\"\"" 0            ;# mod wrong param slow err
+   eval mod_${object} $object_name $hostlist param 1 "\"\"" "\"\"" 0            ;# mod wrong param fast err
+   eval del_${object} $object_name $hostlist $ignore_hostlist $del_cqueue       ;# del $object ok
+   eval add_${object} $object_name $hostlist param 1 "\"\"" "\"\"" 0            ;# add wrong param fast err
+   eval add_${object} $object_name $hostlist param 0 "\"\"" "\"\"" 0            ;# wrong param slow err
+
+}
+
+#****** check.exp/explore_expected_arguments() *********************************
+#
+#  NAME
+#     explore_expected_arguments - set the expected arguments
+#
+#  SYNOPSIS
+#     explore_expected_arguments { arguments name_prefix hostlist }
+#
+#  FUNCTION
+#     basic test of qconf get <object> list function - either when any object
+#     exists, or when no object exists
+#
+#  INPUTS
+#     arguments          - array with additional arguments
+#                           expected:
+#                               o name_prefix - i.e. @ for hostgroups
+#                               o hostlist - i.e. for queues
+#     name_prefix         - variable for name_prefix argument
+#     hostlist            - variable for hostlist argument
+#     ignore_hostlist     - variable for del_queue function
+#     del_cqueue          - variable for del_queue function
+#
+#*******************************************************************************
+proc explore_expected_arguments {arguments name_prefix hostlist ignore_hostlist del_cqueue} {
+   upvar $arguments args
+   upvar $name_prefix nm
+   upvar $hostlist hst
+   upvar $ignore_hostlist ign
+   upvar $del_cqueue dcq
+
+   set hst ""
+   set nm ""
+   set ign ""
+   set dcq ""
+   foreach arg [array names args] {
+      if {[string compare $arg "name_prefix"] == 0} {
+         set nm $args($arg)
+      }
+      if {[string compare $arg "hostlist"] == 0} {
+         set hst $args($arg)
+      }
+      if {[string compare $arg "ignore_hostlist"] == 0} {
+         set ign $args($arg)
+      }
+      if {[string compare $arg "del_cqueue"] == 0} {
+         set dcq $args($arg)
+      }
+   }
+}
+
+# set the attribure which holds the name of the object
+proc get_object_name_attribute {object} {
+   set obj_name_attr "name"
+   set_${object}_defaults chgar
+   foreach elem [array names chgar] {
+      if {[string first "name" "$elem"] != -1} {
+         set obj_name_attr "$elem"
+         break
+      }
+   }
+   return $obj_name_attr
+}

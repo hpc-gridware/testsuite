@@ -1,0 +1,653 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# Split by object type from the former single check system_tests/clients/qconf, so that qconf
+# can be tested for one kind of object. Setup and cleanup are shared with the other qconf
+# sub-tests: testsuite/src/tcl_files/ocs_qconf_test_helpers.tcl.
+
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_test_cases
+
+set check_name             "qconf_config"
+set check_category         "EVENTCLIENT QCONF VERIFIED"
+set check_description(0)   "qconf for the cluster and scheduler configuration, parallel environments, checkpointing, complexes, event clients and the help output"
+
+set check_needs            "init_core_system"
+set check_root_access_needs "yes"
+
+set check_setup_function   "qconf_config_setup"
+set check_cleanup_function "qconf_test_cleanup"
+
+set check_functions {}
+lappend check_functions "qconf_sconfl_check" ;# List all hosts with configurations
+lappend check_functions "qconf_secl_check" 	 ;# List event client list
+lappend check_functions "qconf_sss_check"	 ;# Show scheduler status
+lappend check_functions "qconf_event_client"                    ;# Create, show and delete event clients
+lappend check_functions "qconf_modify_checkpoint"               ;# Create, modify and delete checkpoint
+lappend check_functions "qconf_modify_sched_conf"               ;# Modify scheduler config
+lappend check_functions "qconf_issue1767"
+lappend check_functions "qconf_issue_2383"              ;# TS case for IZ 2383
+lappend check_functions "qconf_help"                    ;# TS case for qconf [-help] return values
+lappend check_functions "qconf_Aconf"                   ;# TS case for qconf -Aconf with already existing configuration
+lappend check_functions "qconf_issue_2960"
+
+# the test cases of the RBAC specification each function performs (covers)
+# or verifies a precondition of (prepares), see doc/reports/format.md
+set check_test_cases(qconf_sconfl_check)                   {{PRC-05 covers}}
+set check_test_cases(qconf_secl_check)                     {{PRC-05 covers}}
+set check_test_cases(qconf_sss_check)                      {{PRC-05 covers}}
+set check_test_cases(qconf_event_client)                   {{PRC-07 covers}}
+set check_test_cases(qconf_modify_checkpoint)              {{PRC-06 covers}}
+set check_test_cases(qconf_modify_sched_conf)              {{PRC-06 covers}}
+set check_test_cases(qconf_issue1767)                      {{PRC-06 covers}}
+set check_test_cases(qconf_issue_2383)                     {{PRC-06 covers}}
+
+## @brief Prepare the cluster for the qconf_config scenarios
+#
+# @return 0 on success, 99 if the cluster does not fit the test
+proc qconf_config_setup {} {
+   return [qconf_test_setup {testhostgroup queues schedconf complex}]
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_sconfl_check() ******
+#
+#  NAME
+#     qconf_sconfl_check - Display a list of hosts  for  which  configurations
+#                          are  available.
+#
+#  SYNOPSIS
+#     qconf_sconfl_check { } - Call get_config_list
+#
+#  FUNCTION
+#     Check basic functionality of qconf
+#
+#  SEE ALSO
+# sge_host/get_config_list()
+#*******************************
+
+proc qconf_sconfl_check {} {
+
+   global ts_config env
+   global CHECK_USER
+
+   # Do a positive test
+    ts_log_fine "Positive test for qconf -sconfl ...\n"
+
+   set result0 [get_queue_config_list ]
+
+   if { ( $result0 == 0 ) } {
+      ts_log_fine "qconf -sconfl succeded"
+   } else {
+      ts_log_fine "result is $result0"
+   }
+}
+
+proc qconf_secl_check {} {
+   global CHECK_USER
+
+   # get_event_client_list() takes its output variable as the FOURTH argument,
+   # unlike its four siblings below, which take it as the first
+   set evc {}
+   set ret [get_event_client_list "" "" 0 evc]
+
+   # header, separator and at least the scheduler
+   if {![qconf_show_expect "-secl" $ret $evc 3]} {
+      return
+   }
+
+   set header [lindex $evc 0]
+   foreach column {ID NAME HOST} {
+      if {![string match -nocase "*$column*" $header]} {
+         ts_log_severe "qconf -secl header is missing the $column column: $header"
+      }
+   }
+
+   # the scheduler is an event client of every running cluster, so its absence
+   # means the answer is not the event client list
+   if {![string match "*scheduler*" $evc]} {
+      ts_log_severe "qconf -secl does not list the scheduler: $evc"
+   } else {
+      ts_log_fine "qconf -secl lists the scheduler, as expected"
+   }
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_sss_check() ******
+#
+#  NAME
+#     qconf_sss_check - Display scheduler status
+#
+#  SYNOPSIS
+#     qconf_sss_check { } - Call "qconf -sss "
+#
+#  FUNCTION
+#     Check basic functionality of qconf
+#
+#  SEE ALSO
+# sge_procedures/get_scheduler_status()
+#*******************************
+proc qconf_sss_check {} {
+   global ts_config env
+   global CHECK_USER
+
+   # Do a positive tests
+   ts_log_fine "Positive test for qconf -sss ...\n"
+   set result0 [get_scheduler_status]
+
+   if { ( $result0 == 0 ) } {
+      ts_log_fine "qconf -sss succeded"
+   } else {
+      ts_log_fine "result is $result0"
+   }
+}
+
+## @brief Get the id of a registered event client
+#
+# Waits until an event client matching the name is registered, then reads
+# its id from qconf -secl.
+#
+# @param evc_name name of the event client, glob syntax is allowed
+# @return the event client id, or "" (with an error raised) if none was found
+proc qconf_event_client_id {evc_name} {
+   wait_for_event_client $evc_name
+   if {[get_event_client_list "" "" 1 evc_list] == 0} {
+      foreach elem $evc_list {
+         set id [string trim [lindex $elem 0]]
+         set name [string trim [lindex $elem 1]]
+         if {[string is integer -strict $id] && [string match $evc_name $name]} {
+            ts_log_fine "event client \"$name\" has id $id"
+            return $id
+         }
+      }
+   }
+   ts_log_severe "found no id of event client \"$evc_name\""
+   return ""
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_event_client() ******
+#
+#  NAME
+#     qconf_event_client - Create and then destroy an event client
+#
+#  SYNOPSIS
+#     qconf_event_client { } - First create an INTERACTIVE only queue
+#                             Then start qevent -ts as CHECK_USER
+#                             Check event client list with qconf -secl
+#			                     Then kill event client with qconf -kec
+#
+#  FUNCTION
+#     Check basic functionality of qconf
+#
+#  SEE ALSO
+# performance/throughput/run_throughput_test()
+# sge_procedures/get_qconf_show_list()
+# sge_procedures/get_qconf_show_list_error()
+#*******************************
+proc qconf_event_client {} {
+   global ts_config env
+   global CHECK_USER
+
+   set event_client_bin [get_test_or_source_path "qevent" $ts_config(master_host)]
+
+   if { [file isfile $event_client_bin] != 1 } {
+      ts_log_config "could not open event client binary: $event_client_bin"
+      return -3
+   }
+   ts_log_fine "using event client: $event_client_bin"
+
+   # start event client on master host
+   ts_log_fine "starting event client with -ts option ..."
+   set event_client_sid [ open_remote_spawn_process $ts_config(master_host) $CHECK_USER $event_client_bin "-ts"]
+   # the spawn id (exp<n>) is no event client id: qconf -kec needs the id that qconf -secl shows
+   set event_client_id [qconf_event_client_id "qevent*"]
+
+   # First do a list of event clients
+   ts_log_fine "Show event client with -secl option ..."
+   set result0 [get_event_client_list ]
+
+   if {$result0 == 0} {
+      ts_log_fine "qconf -secl succeded"
+   } else {
+      ts_log_fine "result is $result0"
+   }
+
+   # Kill now event clients
+
+   set result1 [del_event_client_list "" $event_client_id]
+
+   if {$result1 == 0} {
+      ts_log_fine "qconf -kec $event_client_id succeded"
+   } else {
+      ts_log_fine "result is $result1"
+   }
+
+   close_spawn_process $event_client_sid
+
+   # Restart event client to do a -kec all
+
+   # start event client on master host
+   ts_log_fine "Re-starting event client with -ts option ..."
+   set event_client_sid1 [ open_remote_spawn_process $ts_config(master_host) $CHECK_USER $event_client_bin "-ts"]
+   wait_for_event_client "qevent*"
+
+   set result2 [del_event_client_list "all" ""]
+
+   if {$result2 == 0} {
+      ts_log_fine "qconf -kec all succeded"
+   } else {
+      ts_log_fine "result is $result2"
+   }
+
+   close_spawn_process $event_client_sid1
+}
+
+###
+# @brief qconf -Mckpt / -mckpt: modify a checkpointing environment
+#
+# Four writes, each asserted by reading the object back: the file form and the
+# editor form have to apply what they were given, and a name that does not exist
+# has to behave the way the line it runs on promises.
+#
+# That last case is why the check carries a version switch. Up to 9.1 a modify
+# of a missing object failed; since 9.2 (CS-2300 for checkpoints, CS-2299 for
+# calendars, CS-2302 for roles) "-m<obj>" and "-a<obj>" are interchangeable and
+# a missing name is created from a template. The testsuite serves both lines, so
+# the expectation is asked of the version rather than written for one of them.
+# Before CS-2585 this was an expectation of "-1" that no branch enforced and
+# that had been wrong since 9.2 shipped - the object it created was left behind
+# in the cluster.
+#
+# @return none
+##
+proc qconf_modify_checkpoint {} {
+   global ts_config env
+   global CHECK_USER
+
+   # a checkpointing environment is only meaningful with a queue, and the queue
+   # is removed again at the end
+   set queue_name "qconf_queue.q"
+   set host [host_conf_get_suited_hosts]
+   if {[add_queue $queue_name $host new_queue] != 0} {
+      ts_log_severe "could not create queue $queue_name"
+      return
+   }
+
+   set ckpt_name "qconf_ckpt_name"
+   if {[add_ckpt $ckpt_name] != 0} {
+      ts_log_severe "qconf -ackpt $ckpt_name failed"
+      del_queue $queue_name $host 1
+      return
+   }
+
+   # 1 - the file form
+   set myarray(clean_command) "ls"
+   if {[mod_ckpt $ckpt_name myarray 1] != 0} {
+      ts_log_severe "qconf -Mckpt $ckpt_name failed for clean_command=ls"
+   }
+   if {[get_ckpt $ckpt_name current] == 0} {
+      qconf_assert_attr_value "qconf -Mckpt" $ckpt_name current clean_command "ls"
+   }
+   unset -nocomplain current
+
+   # 2 - the editor form, writing a different value so that the read back can
+   #     tell an applied write from one that was refused
+   set myarray(clean_command) "none"
+   if {[mod_ckpt $ckpt_name myarray 0] != 0} {
+      ts_log_severe "qconf -mckpt $ckpt_name failed for clean_command=none"
+   }
+   if {[get_ckpt $ckpt_name current] == 0} {
+      qconf_assert_attr_value "qconf -mckpt" $ckpt_name current clean_command "none"
+   }
+   unset -nocomplain current
+
+   # 3 - a name that does not exist
+   set missing "qconf_ckpt_wrong"
+   set result [mod_ckpt $missing myarray 1 "" "" 0]
+   if {[is_version_in_range "9.2.0"]} {
+      # A positive code is a success too, and here it is the expected one: the
+      # qmaster answers the upsert with its "added" message, which
+      # sge_client_messages maps to 1 for exactly this case (CS-2309+). Only a
+      # negative code is an error, so that is what is asserted - the object is
+      # then read back below, which is the real proof that the write landed.
+      if {$result < 0} {
+         ts_log_severe "qconf -Mckpt $missing returned $result - since 9.2 a modify of a name that does not exist adds the object"
+      }
+      if {[get_ckpt $missing created "" "" 0] != 0} {
+         ts_log_severe "qconf -Mckpt $missing reported success but did not create the object"
+      }
+      unset -nocomplain created
+      # created by the assertion above, so it does not outlive the check
+      del_ckpt $missing "" "" 0
+   } else {
+      if {$result == 0} {
+         ts_log_severe "qconf -Mckpt $missing succeeded - before 9.2 a modify of a name that does not exist fails"
+      }
+      if {[get_ckpt $missing created "" "" 0] == 0} {
+         ts_log_severe "qconf -Mckpt $missing created \"$missing\" although the modify failed"
+         unset -nocomplain created
+         del_ckpt $missing "" "" 0
+      }
+   }
+
+   # 4 - teardown, asserted: a delete that silently fails leaves the cluster
+   #     changed for every check that runs after this one
+   if {[del_ckpt $ckpt_name] != 0} {
+      ts_log_severe "qconf -dckpt $ckpt_name failed"
+   }
+   if {[del_queue $queue_name $host 1] != 0} {
+      ts_log_severe "qconf -dq $queue_name failed"
+   }
+}
+
+#****** qconf/qconf_modify_sched_conf() ******
+#
+#  NAME
+#     qconf_modify_sched_conf - Modify scheduler config
+#
+#  SYNOPSIS
+#     qconf_modify_sched_conf { } - Call mod_schedd_config
+#
+#  FUNCTION
+#     Check basic functionality of qconf
+#
+#  SEE ALSO
+# sge_project/get_project_list()
+#*******************************
+proc qconf_modify_sched_conf {} {
+   global ts_config env
+   global CHECK_USER
+
+   set host [host_conf_get_suited_hosts]
+
+   # Next modify fast
+   set mysched_config(maxujobs) "10"
+
+   ts_log_fine "Modify schedd fast ...\n"
+   set result1 [mod_schedd_config mysched_config ]
+
+   if { ( $result1 == 0 ) } {
+      ts_log_fine "qconf -Msconf succeded"
+   } else {
+      ts_log_fine "result is $result1"
+   }
+
+   # Next modify slow
+   set mysched_config(maxujobs) "5"
+   ts_log_fine "Modify schedd slow ...\n"
+   set result2 [mod_schedd_config mysched_config 0]
+
+   if { ( $result2 == 0 ) } {
+      ts_log_fine "qconf -msconf succeded"
+   } else {
+      ts_log_fine "result is $result2"
+   }
+
+   # Next modify slow with wrong values
+   set mysched_config(maxujobs) "-1"
+   ts_log_fine "Modify schedd slow ...\n"
+   set result3 [mod_schedd_config mysched_config 0 $host $CHECK_USER 0]
+
+   if { ( $result3 == -2 ) } {
+      ts_log_fine "qconf -msconf failed successfully"
+   } else {
+      ts_log_fine "result is $result3"
+   }
+
+   # Next modify fast with wrong values
+   ts_log_fine "Modify schedd fast ...\n"
+   set result4 [mod_schedd_config mysched_config 1 $host $CHECK_USER 0]
+
+   if { ( $result4 == -1 ) } {
+      ts_log_fine "qconf -Msconf failed successfully"
+   } else {
+      # See IZ 1975 on why this does not fail as expected
+      ts_log_fine "result is $result4"
+   }
+}
+
+#****** check.60/check_double_output() *****************************************
+#  NAME
+#     check_double_output()
+#
+#  SYNOPSIS
+#     check_double_output { string1 string2 }
+#
+#  FUNCTION
+#     Search in string2 for a sequence of characters that exactly match multiple
+#     times the characters in string1.
+#
+#     The function raises an error if no string was found and if
+#     the string was found 2 times.
+#
+#  INPUTS
+#     string1 - string which could be 2 time in string1
+#     string2 - string to search in
+#
+#*******************************************************************************
+proc check_double_output { string1 string2 } {
+   set index [ string last "$string1" "$string2" ]
+   if { $index > 0 } {
+      set string2 [ string range "$string2" 0 $index ]
+      if { [ string first "$string1" "$string2" ] >= 0 } {
+         ts_log_severe "detected issue 1767\n$string1 printed 2 or more times"
+      }
+   } elseif { $index < 0 } {
+      ts_log_severe "qconf doesn't reject invalid values"
+   }
+}
+
+#****** check.60/qconf_issue1767() *********************************************
+#  NAME
+#     qconf_issue1767()
+#
+#  SYNOPSIS
+#     qconf_issue1767 { }
+#
+#  FUNCTION
+#     Tests for Issue 1767
+#
+#     Some error messages were printed 2 times because a library function was
+#     called which called the ERROR macro and returned an answer_list.
+#
+#  SEE ALSO
+#     check_double_output
+#*******************************************************************************
+proc qconf_issue1767 {} {
+   global ts_config CHECK_USER
+
+   set master_host [resolve_host $ts_config(master_host)]
+
+   set tmp_file1 [ get_tmp_file_name ]
+   set tmp_file2 [ get_tmp_file_name ]
+
+   #invalid urgency_slots setting
+   set REJECTED [translate $master_host 1 0 0 [ sge_macro MSG_PE_REJECTINGURGENCYSLOTS_S ] "invalid" ]
+   set result [start_sge_bin "qconf" "-sp mytestpe > $tmp_file1" $master_host $CHECK_USER]
+   set result [start_remote_prog $master_host $CHECK_USER "sed" "\"s/min/invalid/\" $tmp_file1 > $tmp_file2"]
+   ts_log_fine $result
+   set result [start_sge_bin "qconf" "-Mp $tmp_file2" $master_host $CHECK_USER]
+   check_double_output $REJECTED $result
+
+   #invalid pe name
+   set REJECTED [translate $master_host 1 0 0 [ sge_macro MSG_PE_INVALIDCHARACTERINPE_S ] ".mytestpe" ]
+   set result [start_sge_bin "qconf" "-sp mytestpe > $tmp_file1" $master_host $CHECK_USER]
+   set result [start_remote_prog $master_host $CHECK_USER "sed" "\"s/mytestpe/.mytestpe/\" $tmp_file1 > $tmp_file2"]
+   set result [start_sge_bin "qconf" "-Ap $tmp_file2" $master_host $CHECK_USER]
+   check_double_output $REJECTED $result
+
+   #invalid startprocargs
+   set REJECTED [translate $master_host 1 0 0 [ sge_macro  MSG_PE_STARTPROCARGS_SS ] "mytestpe" "unknown variable \"invalid\"" ]
+   set result [start_sge_bin "qconf" "-sp mytestpe | sed /start_proc_args/d > $tmp_file1" $master_host $CHECK_USER]
+   set result [start_remote_prog $master_host $CHECK_USER "echo" "start_proc_args '\$invalid' >> $tmp_file1"]
+   ts_log_fine $result
+   set result [start_sge_bin "qconf" "-Mp $tmp_file1" $master_host $CHECK_USER]
+   check_double_output $REJECTED $result
+
+   #invalid stopprocargs
+   set REJECTED [translate $master_host 1 0 0 [ sge_macro MSG_PE_STOPPROCARGS_SS ] "mytestpe" "unknown variable \"invalid\"" ]
+   set result [start_sge_bin "qconf" "-sp mytestpe | sed /stop_proc_args/d > $tmp_file1" $master_host $CHECK_USER]
+   set result [start_remote_prog $master_host $CHECK_USER "echo" "stop_proc_args '\$invalid' >> $tmp_file1"]
+   ts_log_fine $result
+   set result [start_sge_bin "qconf" "-Mp $tmp_file1" $master_host $CHECK_USER]
+
+   check_double_output $REJECTED $result
+}
+
+#****** clients/qconf/qconf_help() **************************************************
+#  NAME
+#     qconf_help() -- Checks return value of qconf -help and qconf with no option
+#
+#  SYNOPSIS
+#     qconf_help { }
+#
+#  FUNCTION
+#      Performs a qconf -help and checks if the return value is 0.
+#      Saves the help text and checks if the help text is contained
+#      in "qconf with no option" output. This can additionally contain
+#      an error message and it is written on stderr (but this is not
+#      checked).
+#
+#*******************************************************************************
+proc qconf_help {} {
+   test_help_and_usage "qconf"
+}
+
+############# qconf/qconf_issue_2383() *********************************************
+#  NAME
+#     issue_2383() -- test qconf -mc with incorrect complex
+#
+#  SYNOPSIS
+#     issue_2383 { }
+#
+#  FUNCTION
+#     Test adding incorrect complex with qconf -mc
+#
+#     The complex is defined as
+#     newone            new      STRING      ==    NO          NO         NONE
+#     so it is missing the urgency value. It is a negative test.
+#     The install should report message MSG_CENTRY_NULL_URGENCY
+#
+#*******************************************************************************
+proc qconf_issue_2383 {} {
+   global ts_config
+
+   # Create a faulty complex. note that there is NO urgency value
+
+   set wrong_complex(newone) "new STRING  ==  NO  NO NONE "
+   # Call set_complex with null_urgency set to "1", the last var
+   set result [set_complex wrong_complex 0]
+
+   # check that we get the correct error message MSG_CENTRY_NULL_URGENCY
+   if {$result != -6 } {
+      ts_log_severe "qconf -mc test for IZ 2383 failed"
+   }
+}
+
+############# qconf/qconf_Aconf() *********************************************
+#  NAME
+#     qconf_Aconf()
+#
+#  SYNOPSIS
+#     qconf_Aconf{} - tests if modification of already existing config is
+#                     possible through qconf -Aconf
+#
+#  FUNCTION
+#     Test adding already existing configuration through qconf -Aconf
+#
+#     After submitting a configuration from a file, we expect a warning
+#     message that the current configuration already exists. Furthermore,
+#     this configuration should not be modified
+#
+#*******************************************************************************
+proc qconf_Aconf {} {
+   global ts_config
+
+   # CS-2311 (9.2.0+): -Aconf/-Mconf take a file|directory (basename = host key) and
+   # upsert each config (add-or-modify) instead of taking a hostname and failing with
+   # "configuration already exists". The new upsert/directory interface is verified by
+   # the config_qconf_enhancements check (config_qconf_enh_c2_upsert), so the legacy
+   # "already exists, not modified" assertion only applies to pre-9.2.0 versions.
+   if {[is_version_in_range "9.2.0"]} {
+      ts_log_fine "qconf_Aconf: legacy -Aconf <host> behavior replaced by CS-2311 upsert; covered by config_qconf_enhancements"
+      return
+   }
+
+   # run qconf -Aconf with an already existing configuration
+   set result [string trim [start_sge_bin "qconf" "-Aconf $ts_config(master_host)"]]
+
+   # check that we get the correct error message MSG_ANSWER_CONFIGXALREADYEXISTS_S
+   set expected_message "[translate_macro MSG_ANSWER_CONFIGXALREADYEXISTS_S "*"]"
+   if {![string match $expected_message $result]} {
+      ts_log_severe "qconf_Aconf test failed.\nExpected qconf to fail with \"$expected_message\", but got result:\n\"$result\""
+   } else {
+      ts_log_fine "qconf_Aconf test passed"
+   }
+}
+
+proc qconf_issue_2960 {} {
+   global CHECK_USER
+
+   ts_log_fine "test writing into not writeable TMPDIR value ..."
+   set error_text ""
+   set host [host_conf_get_suited_hosts]
+   set user $CHECK_USER
+   set tmp_dir  [get_tmp_directory_name $host "default" "tmp" 1]
+   remote_file_mkdir $host $tmp_dir
+
+   set my_env(EDITOR) "echo"
+   set my_env(TMPDIR) $tmp_dir
+   ts_log_fine "tmp dir is set to: $tmp_dir"
+   set output [start_sge_bin "qconf" "-mc" $host $user prg_exit_state 15 "" "bin" output_lines my_env]
+   ts_log_fine $output
+
+   # Check if output contains correct tmpdir path
+   if {[string match "*$tmp_dir*" $output]} {
+      ts_log_fine "found directory output in qconf -mc command, good!"
+      foreach perm "{555 1} {000 1} {755 0}" {
+         set perms [lindex $perm 0]
+         set expected_exit_state [lindex $perm 1]
+         # Now set permissions not writeable
+         set output [start_remote_prog $host $user "chmod" "$perms $tmp_dir"]
+
+         # This call should produce timeout if issue is present
+         set output [start_sge_bin "qconf" "-mc" $host $user prg_exit_state 10 "" "bin" output_lines my_env]
+         ts_log_fine $output
+         ts_log_fine "exit status = $prg_exit_state"
+         if {$prg_exit_state != $expected_exit_state} {
+            append error_text "exit status (=$prg_exit_state) should be $expected_exit_state for dir permissions=$perms.\n"
+         }
+      }
+   } else {
+      append error_text "output of qconf -mc (env EDITOR=$my_env(EDITOR), env TMPDIR=$my_env(TMPDIR)\n"
+      append error_text "does not contain tmp directory path ($tmp_dir)!\n\n"
+   }
+
+   remote_delete_directory $host $tmp_dir
+   if {$error_text != ""} {
+      ts_log_severe $error_text
+   }
+}

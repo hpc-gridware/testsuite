@@ -1,0 +1,459 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# Split by object type from the former single check system_tests/clients/qconf, so that qconf
+# can be tested for one kind of object. Setup and cleanup are shared with the other qconf
+# sub-tests: testsuite/src/tcl_files/ocs_qconf_test_helpers.tcl.
+
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_test_cases
+
+set check_name             "qconf_sharetree"
+set check_category         "QCONF SHARETREE VERIFIED"
+set check_description(0)   "qconf for the share tree"
+
+set check_needs            "init_core_system"
+set check_root_access_needs "yes"
+
+set check_setup_function   "qconf_sharetree_setup"
+set check_cleanup_function "qconf_test_cleanup"
+
+set check_functions {}
+lappend check_functions "qconf_add_show_delete_stnode"          ;# Add, show and delete share tree nodes
+lappend check_functions "qconf_create_modify_sharetree"         ;# create and modify a sharetree (qconf -Mstree)
+lappend check_functions "qconf_sharetree_file_order"            ;# share tree file: nodes in any order, wrong ids
+lappend check_functions "qconf_del_sharetree"                   ;# delete the whole sharetree (qconf -dstree)
+
+# the test cases of the RBAC specification each function performs (covers)
+# or verifies a precondition of (prepares), see doc/reports/format.md
+set check_test_cases(qconf_add_show_delete_stnode)         {{PRC-06 covers}}
+set check_test_cases(qconf_create_modify_sharetree)        {{PRC-06 covers}}
+set check_test_cases(qconf_del_sharetree)                  {{PRC-06 covers}}
+
+## @brief Prepare the cluster for the qconf_sharetree scenarios
+#
+# @return 0 on success, 99 if the cluster does not fit the test
+proc qconf_sharetree_setup {} {
+   return [qconf_test_setup {}]
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_add_show_delete_stnode() ******
+#
+#  NAME
+#     qconf_add_show_delete_stnode - Add, show and delete sharetree
+#
+#  SYNOPSIS
+#     qconf_add_show_delete_stnode { } - Call "qconf -astnode ..."
+#                                Show it with "qconf -sstnode qconf_proj"
+#                                Then delete it with "qconf -dstnode qconf_proj"
+#
+#  FUNCTION
+#     Check basic functionality of qconf
+#
+#  SEE ALSO
+#
+# performance/large_cluster/check.exp/large_cluster_setup_sharetree()
+# sge_procedures/get_qconf_show_list()
+# sge_procedures/get_qconf_show_list_error()
+#*******************************
+proc qconf_add_show_delete_stnode {} {
+   global ts_config env
+   global CHECK_USER CHECK_FIRST_FOREIGN_SYSTEM_USER
+
+   set hosts [host_conf_get_suited_hosts 2]
+   set host       [lindex $hosts 0]
+   set other_host [lindex $hosts 1]
+
+   set project "mytestproject"
+
+   # Submit a dummy job to make sure we have a user list
+   # (user will be automatically created)
+   submit_job "-o /dev/null -j y $ts_config(product_root)/examples/jobs/sleeper.sh 1"
+
+   # Add users
+   # Some of them might already exist - in this case we call mod_user
+   get_user_list current_user_list
+   ts_log_fine "Adding  user $CHECK_USER to project $project ...\n"
+
+   foreach user "$CHECK_USER $CHECK_FIRST_FOREIGN_SYSTEM_USER" {
+      if {[info exists new_user]} {
+         unset new_user
+      }
+      ts_log_fine "Adding  user $user to project $project ...\n"
+      set new_user(default_project) $project
+      if {[lsearch -exact $current_user_list $user] < 0} {
+         add_user "$user" new_user 1
+      } else {
+         mod_user "$user" new_user 1
+      }
+   }
+
+   # Now add policies to the project $project
+   ts_log_fine "Adding  30 shares to $CHECK_USER to project $project and 70 shares to $CHECK_FIRST_FOREIGN_SYSTEM_USER...\n"
+   set result1 [add_sharetree_node $project $CHECK_USER 30 $CHECK_FIRST_FOREIGN_SYSTEM_USER 70]
+
+   if { ( $result1 == 0 ) } {
+      ts_log_fine "qconf -astnode /$project succeded"
+   } else {
+      ts_log_fine "result is $result1"
+   }
+
+   # Now do a negative test on -astnode, add users again
+   ts_log_fine "Adding  30 shares to $CHECK_USER to project $project and 70 shares to $CHECK_FIRST_FOREIGN_SYSTEM_USER again....n"
+   set result2 [add_sharetree_node $project $CHECK_USER 30 $CHECK_FIRST_FOREIGN_SYSTEM_USER 70 $host $CHECK_USER 0]
+
+   if { ( $result2 == 0 ) } {
+      ts_log_fine "qconf -astnode /$project again succeded"
+   } else {
+      ts_log_fine "result is $result2"
+   }
+
+   # Now show the sharetree list
+   ts_log_fine "Now show sharetree list for $project... \n"
+   set result3 [get_sharetree_list $project]
+
+   if { ( $result3 == 0 ) } {
+      ts_log_fine "qconf -sstnode /$project succeded"
+   } else {
+      ts_log_fine "result is $result3"
+   }
+
+   # Modify shares in project $project
+   ts_log_fine "Now modify shares for user $CHECK_USER, $CHECK_FIRST_FOREIGN_SYSTEM_USER for  $project... \n"
+   set result4 [mod_sharetree_node $project $CHECK_USER 50 $CHECK_FIRST_FOREIGN_SYSTEM_USER 50]
+
+   if { ( $result4 == 0 ) } {
+      ts_log_fine "qconf -mstnode /$project succeded"
+   } else {
+      ts_log_fine "result is $result4"
+   }
+
+   # Now show the sharetree list again
+   ts_log_fine "Now show sharetree list for $project again... \n"
+   set result5 [get_sharetree_list $project]
+   if  { ( $result5 == 0 ) } {
+      ts_log_fine "qconf -sstnode /$project again succeded"
+   } else {
+      ts_log_fine "result is $result5"
+   }
+
+
+   # Delete $project/$CHECK_USER
+   ts_log_fine "Now  delete user $CHECK_USER from  $project ... \n"
+   set result6 [del_sharetree_node $project  $CHECK_USER]
+
+   if { ( $result6 == 0 ) } {
+      ts_log_fine "qconf -dstnode /$project/$CHECK_USER succeded"
+   } else {
+      ts_log_fine "result is $result6"
+   }
+
+   # Delete $project/$CHECK_FIRST_FOREIGN_SYSTEM_USER
+   ts_log_fine "Now  delete user $CHECK_FIRST_FOREIGN_SYSTEM_USER from  $project ... \n"
+   set result6 [del_sharetree_node $project  $CHECK_FIRST_FOREIGN_SYSTEM_USER]
+
+   if { ( $result6 == 0 ) } {
+      ts_log_fine "qconf -dstnode /$project/$CHECK_FIRST_FOREIGN_SYSTEM_USER succeded"
+   } else {
+      ts_log_fine "result is $result6"
+   }
+
+   # Delete users CHECK_USER, CHECK_FIRST_FOREIGN_SYSTEM_USER from userlist
+   ts_log_fine "Now  delete user $CHECK_USER from  userlist ... \n"
+   del_user $CHECK_USER
+   ts_log_fine "Now  delete user $CHECK_FIRST_FOREIGN_SYSTEM_USER from  userlist ... \n"
+   del_user $CHECK_FIRST_FOREIGN_SYSTEM_USER
+}
+
+#****** check/qconf_create_modify_sharetree() **********************************
+#  NAME
+#     qconf_create_modify_sharetree() -- test qconf -Mstree
+#
+#  SYNOPSIS
+#     qconf_create_modify_sharetree { }
+#
+#  FUNCTION
+#     Tests qconf -Mstree option.
+#     Positive tests adding a new sharetree and modifying a sharetree.
+#
+#     Negative tests as non admin user and from a non admin host.
+#*******************************************************************************
+proc qconf_create_modify_sharetree {} {
+   global ts_config
+   global CHECK_FIRST_FOREIGN_SYSTEM_USER
+
+   # delete an already existing sharetree
+   del_sharetree
+
+   # create a sharetree
+   stree_buffer_init stree
+   stree_buffer_add_node stree "/default" 10
+   stree_buffer_add_node stree "/mytestproject" 20
+   stree_buffer_add_node stree "/mytestproject/default" 30
+   stree_buffer_commit stree
+
+   # modify the sharetree
+   stree_buffer_mod_node stree "/default" 20
+   stree_buffer_del_node stree "/mytestproject"
+   stree_buffer_commit stree
+
+   # read in the sharetree - it may only contain the / and the /default nodes
+   # with correct number of shares
+   stree_buffer_read stree2
+   if {[llength $stree2(index)] != 2 ||
+       [lindex $stree2(index) 0] != "/" ||
+       [lindex $stree2(index) 1] != "/default"} {
+      ts_log_severe "sharetree should only contain the nodes / and /default, but contains\n$stree2(index)"
+   }
+
+   # delete the sharetree
+   del_sharetree
+
+   # try to create/modify a sharetree with insufficient permissions
+   # - as non admin user
+   # - from non admin host
+   set ret [stree_buffer_commit stree "" $CHECK_FIRST_FOREIGN_SYSTEM_USER 0]
+   if {$ret != -210 && $ret != -214} {
+      ts_log_severe "qconf -Mstree should have failed for user $CHECK_FIRST_FOREIGN_SYSTEM_USER"
+   }
+   set non_cluster_host [host_conf_get_non_cluster_host]
+   if {$non_cluster_host != ""} {
+      set ret [stree_buffer_commit stree $non_cluster_host "" 0]
+      if {![check_for_non_cluster_host_error $ret "admin"]} {
+         ts_log_severe "qconf -Mstree should have failed on host $non_cluster_host"
+      }
+   }
+
+   # delete a sharetree created due to errors in the permission check
+   del_sharetree
+}
+
+## @brief Write a share tree file and load it with qconf -Mstree
+#
+# @param nodes list of nodes, each {id name type shares childnodes}, written in this order
+# @param output_var receives the output of qconf
+# @return the exit status of qconf
+#
+proc qconf_sharetree_file_load {nodes output_var} {
+   global prg_exit_state
+   upvar $output_var output
+
+   set tmp_filename [get_tmp_file_name]
+   set f [open $tmp_filename "w"]
+   foreach node $nodes {
+      lassign $node id name type shares childnodes
+      puts $f "id=$id"
+      puts $f "name=$name"
+      puts $f "type=$type"
+      puts $f "shares=$shares"
+      puts $f "childnodes=$childnodes"
+   }
+   close $f
+
+   set output [start_sge_bin "qconf" "-Mstree $tmp_filename"]
+   return $prg_exit_state
+}
+
+## @brief Check the share tree against the tree the test writes in qconf_sharetree_file_order()
+#
+# @param context text naming the case in an error message
+# @return 1 if the share tree is the expected one, else 0
+#
+proc qconf_sharetree_file_verify {context} {
+   global qconf_stree_prj
+
+   set expected [lsort [list "/" "/default" "/mytestproject" "/mytestproject/default" "/$qconf_stree_prj"]]
+   stree_buffer_read stree
+   if {![info exists stree(index)] || [lsort $stree(index)] != $expected} {
+      set found ""
+      if {[info exists stree(index)]} {
+         set found [lsort $stree(index)]
+      }
+      ts_log_severe "$context: the share tree should consist of\n$expected\nbut consists of\n$found"
+      return 0
+   }
+   foreach {node shares} [list "/mytestproject" 70 "/$qconf_stree_prj" 30 "/default" 10] {
+      if {$stree($node) != $shares} {
+         ts_log_severe "$context: node $node should have $shares shares, but has $stree($node)"
+         return 0
+      }
+   }
+   return 1
+}
+
+## @brief A share tree file is read by the id and childnodes values, independent of the order of the nodes (CS-3727)
+#
+# Steps:
+#   1. write the nodes breadth-first, with ids that are neither 0-based nor contiguous; qconf -Mstree accepts the
+#      file and the share tree has the written structure (before the fix the second project was attached below the
+#      first one and the file was rejected)
+#   2. write the same tree with the nodes below the root in reverse order, children before their parents
+#   3. files with wrong ids are rejected with a message naming the problem, and the share tree stays unchanged:
+#      an unknown child id, an id used twice, a node with two parents, the root as child, a node that no node
+#      names, and a cycle
+#   4. delete the share tree and the project
+#
+# @return nothing (failures are reported via ts_log_severe)
+#
+proc qconf_sharetree_file_order {} {
+   global qconf_stree_prj
+
+   if {![is_version_in_range "9.2.0"]} {
+      ts_log_fine "the share tree file is read by node id from 9.2.0 on (CS-3727) - skipping"
+      return
+   }
+
+   set qconf_stree_prj "qconf_stree_prj"
+   add_project $qconf_stree_prj
+   del_sharetree "" "" 0
+
+   # 1. breadth-first; Root first, ids 10 .. 50
+   set root    [list 10 Root 0 1 "20,30,40"]
+   set prj1    [list 20 mytestproject 1 70 "50"]
+   set prj2    [list 30 $qconf_stree_prj 1 30 "NONE"]
+   set top_def [list 40 default 0 10 "NONE"]
+   set prj_def [list 50 default 0 1 "NONE"]
+   set tree [list $root $prj1 $prj2 $top_def $prj_def]
+   if {[qconf_sharetree_file_load $tree output] != 0} {
+      ts_log_severe "qconf -Mstree rejected a share tree file in breadth-first order:\n$output"
+   } else {
+      qconf_sharetree_file_verify "breadth-first order"
+   }
+
+   # 2. children before their parents
+   del_sharetree "" "" 0
+   if {[qconf_sharetree_file_load [list $root $prj_def $top_def $prj2 $prj1] output] != 0} {
+      ts_log_severe "qconf -Mstree rejected a share tree file with children before their parents:\n$output"
+   } else {
+      qconf_sharetree_file_verify "children before parents"
+   }
+
+   # 3. wrong ids, each case {description nodes expected message}
+   set cases {}
+   lappend cases [list "unknown child id" \
+                       [list [list 10 Root 0 1 "20,30,40,99"] $prj1 $prj2 $top_def $prj_def] \
+                       [translate_macro MSG_FLATFILE_STREE_UNKNOWNCHILD_UU 10 99]]
+   lappend cases [list "id used twice" \
+                       [list $root [list 20 mytestproject 1 70 "40"] $prj2 $top_def [list 40 default 0 1 "NONE"]] \
+                       [translate_macro MSG_FLATFILE_STREE_DUPLICATEID_U 40]]
+   lappend cases [list "node with two parents" \
+                       [list $root $prj1 [list 30 $qconf_stree_prj 1 30 "50"] $top_def $prj_def] \
+                       [translate_macro MSG_FLATFILE_STREE_TWOPARENTS_U 50]]
+   lappend cases [list "root as child" \
+                       [list $root $prj1 $prj2 $top_def [list 50 default 0 1 "10"]] \
+                       [translate_macro MSG_FLATFILE_STREE_ROOTASCHILD_U 10]]
+   lappend cases [list "node named by no node" \
+                       [list $root $prj1 $prj2 $top_def $prj_def [list 60 default 0 1 "NONE"]] \
+                       [translate_macro MSG_FLATFILE_STREE_UNREACHABLE_U 60]]
+   lappend cases [list "cycle" \
+                       [list $root $prj1 $prj2 $top_def [list 50 default 0 1 "20"]] \
+                       [translate_macro MSG_FLATFILE_STREE_TWOPARENTS_U 20]]
+
+   foreach case $cases {
+      lassign $case description nodes message
+      if {[qconf_sharetree_file_load $nodes output] == 0} {
+         ts_log_severe "qconf -Mstree accepted a share tree file with $description:\n$output"
+      } elseif {[string first $message $output] < 0} {
+         ts_log_severe "qconf -Mstree with $description should report\n$message\nbut reported\n$output"
+      }
+      qconf_sharetree_file_verify "after the rejected file with $description"
+   }
+
+   # 4. cleanup
+   del_sharetree "" "" 0
+   del_project $qconf_stree_prj
+   unset -nocomplain qconf_stree_prj
+}
+
+#****** check/qconf_del_sharetree() ********************************************
+#  NAME
+#     qconf_del_sharetree() -- test qconf -dstree
+#
+#  SYNOPSIS
+#     qconf_del_sharetree { }
+#
+#  FUNCTION
+#     Tests qconf -dstree.
+#     Positive test with and without sharetree.
+#
+#     Negative tests as non admin user and from a non admin host.
+#*******************************************************************************
+proc qconf_del_sharetree {} {
+   global ts_config
+   global CHECK_FIRST_FOREIGN_SYSTEM_USER
+
+   # delete an already existing sharetree
+   del_sharetree
+
+   # build a sharetree and delete it - must give error code 0
+   stree_buffer_init stree
+   stree_buffer_add_node stree "/default" 10
+   stree_buffer_add_node stree "/mytestproject" 20
+   stree_buffer_add_node stree "/mytestproject/default" 30
+   stree_buffer_commit stree
+
+   set ret [del_sharetree]
+   if {$ret != 0} {
+      ts_log_severe "qconf -dstree should have reported success"
+   }
+
+   # test qconf action when there is no sharetree to delete
+   set ret [del_sharetree]
+   if {$ret != 1} {
+      ts_log_severe "qconf -dstree should have reported \"No sharetree\""
+   }
+
+   # try to delete a sharetree with insufficient permissions
+   # - as non admin user
+   # - from non admin host
+   stree_buffer_commit stree
+   set ret [del_sharetree "" $CHECK_FIRST_FOREIGN_SYSTEM_USER 0]
+   if {$ret != -210 && $ret != -214} {
+      ts_log_severe "qconf -dstree should have failed for user $CHECK_FIRST_FOREIGN_SYSTEM_USER"
+   }
+   set non_cluster_host [host_conf_get_non_cluster_host]
+   if {$non_cluster_host != ""} {
+      set ret [del_sharetree $non_cluster_host "" 0]
+      if {![check_for_non_cluster_host_error $ret "admin"]} {
+         ts_log_severe "qconf -dstree should have failed on host $non_cluster_host"
+      }
+   }
+
+   # delete the sharetree
+   del_sharetree
+
+   # now there may be no sharetree, make sure the correct error message is
+   # returned by qconf -sstree
+   set msg [translate_macro MSG_OBJ_NOSTREEELEM]
+   # since 9.2 every error is printed with the "error: " prefix (CS-2971)
+   if {[is_version_in_range "9.2.0"]} {
+      set msg "[translate_macro MSG_LOG_ERROR]$msg"
+   }
+   set output [string trim [start_sge_bin "qconf" "-sstree"]]
+   if {![string match $msg $output]} {
+      ts_log_severe "qconf -sstree should have output\n$msg\nbut got\n$output"
+   }
+}

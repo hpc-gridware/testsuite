@@ -302,9 +302,9 @@ returned 99) or `error`. A check-wide `setup` error makes every listed unit
 `failed`.
 
 A `setup_level` line also carries `functions`, the check functions as they
-stand after the level setup. A check may choose its functions per level there
-(`system_tests/clients/qconf` does), while `unit_start` records the list the
-check declared before; merge takes the `setup_level` list where there is one.
+stand after the level setup. A check may choose its functions per level there,
+while `unit_start` records the list the check declared before; merge takes the
+`setup_level` list where there is one.
 Streams from before this field keep the `unit_start` list.
 
 #### `function_start` / `function_end`

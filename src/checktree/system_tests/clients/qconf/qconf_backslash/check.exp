@@ -1,0 +1,887 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# Split by object type from the former single check system_tests/clients/qconf, so that qconf
+# can be tested for one kind of object. Setup and cleanup are shared with the other qconf
+# sub-tests: testsuite/src/tcl_files/ocs_qconf_test_helpers.tcl.
+
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_test_cases
+
+set check_name             "qconf_backslash"
+set check_category         "QCONF VERIFIED"
+set check_description(0)   "qconf backslash parsing of space/comma separated values"
+
+set check_needs            "init_core_system"
+set check_root_access_needs "yes"
+
+set check_setup_function   "qconf_backslash_setup"
+set check_cleanup_function "qconf_test_cleanup"
+
+set check_functions {}
+lappend check_functions "qconf_backslash_default_space_check"  ;# functions to call (in order)
+lappend check_functions "qconf_backslash_default_comma_check"
+lappend check_functions "qconf_backslash_custom_space_check"
+lappend check_functions "qconf_backslash_custom_comma_check"
+lappend check_functions "qconf_backslash_space_output_check"
+lappend check_functions "qconf_backslash_comma_output_check"
+
+# the test cases of the RBAC specification each function performs (covers)
+# or verifies a precondition of (prepares), see doc/reports/format.md
+set check_test_cases(qconf_backslash_default_space_check)  {{PRC-06 covers}}
+set check_test_cases(qconf_backslash_default_comma_check)  {{PRC-06 covers}}
+set check_test_cases(qconf_backslash_custom_space_check)   {{PRC-06 covers}}
+set check_test_cases(qconf_backslash_custom_comma_check)   {{PRC-06 covers}}
+set check_test_cases(qconf_backslash_space_output_check)   {{PRC-05 covers}}
+set check_test_cases(qconf_backslash_comma_output_check)   {{PRC-05 covers}}
+
+## @brief Prepare the cluster for the qconf_backslash scenarios
+#
+# @return 0 on success, 99 if the cluster does not fit the test
+proc qconf_backslash_setup {} {
+   return [qconf_test_setup {complex queues hostgroups usersets}]
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_backslash_default_space_check() ******
+#
+#  NAME
+#     qconf_backslash_default_space_check -- tests backslash line continuation
+#
+#  SYNOPSIS
+#     qconf_backslash_default_space_check { }
+#
+#  FUNCTION
+#     This function tests the parsing of backslash line continuation in files.
+#     All files named backslash_setup_hostgroup* will be added as hostgroups
+#     via "qconf -Ahgrp".  All files named backslash_space_hostgroup* will be
+#     added as hostgroups via "qconf -Ahgrp" and checked that the hostlist field
+#     contains all of the hostgroups added from the backslash_setup_hostgroup*
+#     files.  All files named backslash_space_fail_hostgroup* will be added
+#     via "qconf -Ahgrp" and checked to be sure the operation failed.  Finally,
+#     all added hostgroups will be removed.
+#
+#  RESULT
+#     -1 on failure, 0 on success
+#
+#*******************************
+proc qconf_backslash_default_space_check {} {
+   global CHECK_ACTUAL_TEST_PATH CHECK_PRODUCT_TYPE
+   global CHECK_USER ts_config
+
+   ts_log_fine "testing qconf default backslash parsing with spaces ..."
+   set master_host [resolve_host $ts_config(master_host)]
+
+   # Setup
+   set setup_groups ""
+   catch { set setup_groups [glob "$CHECK_ACTUAL_TEST_PATH/backslash_setup_hostgroup*"] }
+   set required_groups ""
+   set ADDED    [translate $ts_config(master_host) 1 0 0 [sge_macro MSG_SGETEXT_ADDEDTOLIST_SSSS] $CHECK_USER [resolve_host $ts_config(master_host) 1] "(\[@a-zA-Z0-9_-\]+)" "host group"]
+
+   foreach group $setup_groups {
+      set output [start_sge_bin "qconf" "-Ahgrp $group" $master_host $CHECK_USER]
+      set output [string trim $output]
+      ts_log_fine $output
+      if { [regexp $ADDED $output match groupname] == 0 } {
+         ts_log_severe "error parsing file \"$group\" in qconf_backslash_default_space_check ($output)"
+         return
+      }
+      lappend required_groups $groupname
+      ts_log_fine "added host group \"$groupname\""
+   }
+
+   set required_groups [lsort $required_groups]
+
+   # Check backslash parsing with spaces
+   set space_groups ""
+   catch { set space_groups [glob "$CHECK_ACTUAL_TEST_PATH/backslash_space_hostgroup*"] }
+   set added_groups ""
+
+   foreach group $space_groups {
+      ts_log_fine "parsing host group file: $group"
+      set output [start_sge_bin "qconf" "-Ahgrp $group" $master_host $CHECK_USER]
+      if { [regexp $ADDED $output match groupname] == 0 } {
+         ts_log_severe "error parsing file \"$group\" in qconf_backslash_default_space_check"
+         continue
+      }
+
+      ts_log_fine "added host group $groupname"
+      lappend added_groups $groupname
+
+      # Check that the hostgroup was added correctly
+      set output [start_sge_bin "qconf" "-shgrp $groupname" ]
+
+      if { [regexp {hostlist[ \t]+([^\n]+)} $output match hostlist] == 0 } {
+         ts_log_severe "error parsing file \"$group\" in qconf_backslash_default_space_check"
+         continue
+      }
+
+      set hostlist [lsort $hostlist]
+
+      if { $hostlist != $required_groups } {
+         ts_log_severe "error parsing file \"$group\" in qconf_backslash_default_space_check"
+         continue
+      }
+   }
+
+   # Check backslash parsing failures
+   set space_groups ""
+   catch { set space_groups [glob "$CHECK_ACTUAL_TEST_PATH/backslash_space_fail_hostgroup*"] }
+
+   foreach group $space_groups {
+      ts_log_fine "parsing host group file: $group"
+      start_sge_bin "qconf" "-Ahgrp $group" $master_host $CHECK_USER
+
+      if { $prg_exit_state == 0 } {
+         ts_log_severe "allowed bad file \"$group\" in qconf_backslash_default_space_check"
+         continue
+      }
+   }
+
+   # Remove groups
+   foreach group "$added_groups $required_groups" {
+      start_sge_bin "qconf" "-dhgrp $group"
+   }
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_backslash_default_comma_check() ******
+#
+#  NAME
+#     qconf_backslash_default_comma_check -- tests backslash line continuation
+#
+#  SYNOPSIS
+#     qconf_backslash_default_comma_check { }
+#
+#  FUNCTION
+#     This function tests the parsing of backslash line continuation in files.
+#     All files named backslash_comma_userlist* will be added as user lists
+#     via "qconf -Au" and checked that the entries field contains root, bin, and
+#     sys.  All files named backslash_comma_fail_userlist* will be added via
+#     "qconf -Au" and checked to be sure the operation failed.  Finally, all
+#     added user lists will be removed.
+#
+#  RESULT
+#     -1 on failure, 0 on success
+#
+#*******************************
+proc qconf_backslash_default_comma_check {} {
+   global CHECK_ACTUAL_TEST_PATH CHECK_PRODUCT_TYPE
+   global CHECK_USER ts_config
+
+   ts_log_fine "testing qconf default backslash parsing with commas ..."
+   set master_host [resolve_host $ts_config(master_host)]
+
+   # Check backslash parsing with commas
+   set comma_userlists ""
+   catch { set comma_userlists [glob "$CHECK_ACTUAL_TEST_PATH/backslash_comma_userlist*"] }
+   set required_userlists [lsort "root bin sys"]
+
+   set ADDED    [translate $ts_config(master_host) 1 0 0 [sge_macro MSG_SGETEXT_ADDEDTOLIST_SSSS] $CHECK_USER [resolve_host $ts_config(master_host) 1] "(\[@a-zA-Z0-9_-\]+)" "userset"]
+   ts_log_fine "added is \"$ADDED\""
+   foreach userlist $comma_userlists {
+      ts_log_fine "parsing userlist file: $userlist"
+      set output [start_sge_bin "qconf" "-Au $userlist" $master_host $CHECK_USER]
+      ts_log_fine "output is \"$output\""
+      if { [regexp $ADDED $output match userlistname] == 0 } {
+         ts_log_severe "error parsing file \"$userlist\" in qconf_backslash_comma_check\n(output: $output)"
+         return
+      }
+      ts_log_fine "added userlist $userlistname"
+      # Check that the userlist was added correctly
+      set output [start_sge_bin "qconf" "-su $userlistname"]
+      start_sge_bin "qconf" "-dul $userlistname"
+
+      if { [regexp {entries[ \t]+([^\n]+)} $output match users] == 0 } {
+         ts_log_severe "error parsing file \"$userlist\" in qconf_backslash_comma_check"
+         continue
+      }
+
+      set users [lsort [join [split $users ", "]]]
+
+      if { $required_userlists != $users } {
+         ts_log_severe "error parsing file \"$userlist\" in qconf_backslash_comma_check -- unknown users: $user1, $user2"
+      }
+   }
+
+   # Check backslash parsing failures with commas
+   set comma_userlists ""
+   catch { set comma_userlists [glob "$CHECK_ACTUAL_TEST_PATH/backslash_comma_fail_userlist*"] }
+
+   foreach userlist $comma_userlists {
+      ts_log_fine "parsing userlist file: $userlist"
+      start_sge_bin "qconf" "-Au $userlist" $master_host $CHECK_USER
+
+      if { $prg_exit_state == 0 } {
+         ts_log_severe "error parsing file \"$userlist\" in qconf_backslash_comma_check"
+         continue
+      }
+   }
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_backslash_custom_space_check() ******
+#
+#  NAME
+#     qconf_backslash_custom_space_check -- tests backslash line continuation
+#
+#  SYNOPSIS
+#     qconf_backslash_custom_space_check { }
+#
+#  FUNCTION
+#     This function tests the parsing of backslash line continuation in files.
+#     All files named backslash_setup_userlist* will be added as user lists
+#     via "qconf -Au".  All files named backslash_space_queue* will be
+#     added as queues via "qconf -Aq" and checked that the user_lists field
+#     contains all of the user lists added from the backslash_setup_userlist*
+#     files.  All files named backslash_space_fail_queue* will be added
+#     via "qconf -Aq" and checked to be sure the operation failed.  Finally,
+#     all added user lists and queues will be removed.
+#
+#  RESULT
+#     -1 on failure, 0 on success
+#
+#*******************************
+proc qconf_backslash_custom_space_check {} {
+   global CHECK_ACTUAL_TEST_PATH CHECK_PRODUCT_TYPE
+   global CHECK_USER ts_config
+
+   ts_log_fine "testing qconf custom backslash parsing with spaces ..."
+   set master_host [resolve_host $ts_config(master_host)]
+
+   # Setup
+   set setup_users ""
+   catch { set setup_users [glob "$CHECK_ACTUAL_TEST_PATH/backslash_setup_userlist*"] }
+   set required_users ""
+
+   set ADDED    [translate $ts_config(master_host) 1 0 0 [sge_macro MSG_SGETEXT_ADDEDTOLIST_SSSS] $CHECK_USER [resolve_host $ts_config(master_host) 1] "(\[@a-zA-Z0-9_-\]+)" "userset"]
+
+
+   foreach user $setup_users {
+      set output [start_sge_bin "qconf" "-Au $user" $master_host $CHECK_USER]
+
+      if { [regexp $ADDED $output match username] == 0 } {
+         ts_log_severe "error parsing file \"$user\" in qconf_backslash_custom_space_check"
+         return
+      }
+
+      lappend required_users $username
+      ts_log_fine "added userlist $username"
+   }
+
+   set required_users [lsort $required_users]
+
+   # Check backslash parsing with spaces
+   set space_queues ""
+   catch { set space_queues [glob "$CHECK_ACTUAL_TEST_PATH/backslash_space_queue*"] }
+
+   set ADDED    [translate $ts_config(master_host) 1 0 0 [sge_macro MSG_SGETEXT_ADDEDTOLIST_SSSS] $CHECK_USER [resolve_host $ts_config(master_host) 1] "(\[@a-zA-Z0-9_-\]+)" "cluster queue"]
+
+
+   foreach queue $space_queues {
+      ts_log_fine "parsing queue file: $queue"
+      set output [start_sge_bin "qconf" "-Aq $queue" $master_host $CHECK_USER]
+
+      if { [regexp $ADDED $output match queuename] == 0 } {
+         ts_log_severe "error parsing file \"$queue\" in qconf_backslash_custom_space_check"
+         continue
+      }
+
+      ts_log_fine "added queue $queuename"
+
+      # Check that the hostgroup was added correctly
+      set output [start_sge_bin "qconf" "-sq $queuename"]
+      start_sge_bin "qconf" "-dq $queuename"
+
+      if { [regexp {user_lists[ \t]+([^\n]+)} $output match userlist] == 0 } {
+         ts_log_severe "error parsing file \"$queue\" in qconf_backslash_custom_space_check"
+         continue
+      }
+
+      set userlist [lsort $userlist]
+
+      if { $userlist != $required_users } {
+         ts_log_severe "error parsing file \"$queue\" in qconf_backslash_custom_space_check"
+      }
+   }
+
+   # Check backslash parsing failures
+   set space_queues ""
+   catch { set space_queues [glob "$CHECK_ACTUAL_TEST_PATH/backslash_space_fail_queue*"] }
+
+   foreach queue $space_queues {
+      ts_log_fine "parsing queue file: $queue"
+      start_sge_bin "qconf" "-Aq $queue" $master_host $CHECK_USER
+
+      if { $prg_exit_state == 0 } {
+         ts_log_severe "allowed bad file \"$queue\" in qconf_backslash_custom_space_check"
+         continue
+      }
+   }
+
+   # Remove userlists
+   foreach user $required_users {
+      start_sge_bin "qconf" "-dul $user"
+   }
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_backslash_custom_comma_check() ******
+#
+#  NAME
+#     qconf_backslash_custom_comma_check -- tests backslash line continuation
+#
+#  SYNOPSIS
+#     qconf_backslash_custom_comma_check { }
+#
+#  FUNCTION
+#     This function tests the parsing of backslash line continuation in files.
+#     All files named backslash_setup_userlist* will be added as user lists
+#     via "qconf -Au".  All files named backslash_space_queue* will be
+#     added as queues via "qconf -Aq" and checked that the user_lists field
+#     contains all of the user lists added from the backslash_setup_userlist*
+#     files.  All files named backslash_space_fail_queue* will be added
+#     via "qconf -Aq" and checked to be sure the operation failed.  Finally,
+#     all added user lists and queues will be removed.
+#
+#  RESULT
+#     -1 on failure, 0 on success
+#
+#*******************************
+proc qconf_backslash_custom_comma_check {} {
+   global CHECK_ACTUAL_TEST_PATH CHECK_PRODUCT_TYPE
+   global CHECK_USER ts_config
+
+   ts_log_fine "testing qconf custom backslash parsing with commas ..."
+   set master_host [resolve_host $ts_config(master_host)]
+
+   # Setup
+   set setup_users ""
+   catch { set setup_users [glob "$CHECK_ACTUAL_TEST_PATH/backslash_setup_userlist*"] }
+   set required_users ""
+
+   set ADDED    [translate $ts_config(master_host) 1 0 0 [sge_macro MSG_SGETEXT_ADDEDTOLIST_SSSS] $CHECK_USER [resolve_host $ts_config(master_host) 1] "(\[@a-zA-Z0-9_-\]+)" "userset"]
+
+   foreach user $setup_users {
+      set output [start_sge_bin "qconf" "-Au $user" $master_host $CHECK_USER]
+
+      if { [regexp $ADDED $output match username] == 0 } {
+         ts_log_severe "error parsing file \"$user\" in qconf_backslash_custom_space_check"
+         return
+      }
+
+      lappend required_users $username
+      ts_log_fine "added userlist $username"
+   }
+
+   set required_users [lsort $required_users]
+
+   # Check backslash parsing with spaces
+   set comma_queues ""
+   catch { set comma_queues [glob "$CHECK_ACTUAL_TEST_PATH/backslash_comma_queue*"] }
+   set added_queues ""
+
+   set ADDED    [translate $ts_config(master_host) 1 0 0 [sge_macro MSG_SGETEXT_ADDEDTOLIST_SSSS] $CHECK_USER [resolve_host $ts_config(master_host) 1] "(\[@a-zA-Z0-9_-\]+)" "cluster queue"]
+
+   foreach queue $comma_queues {
+      ts_log_fine "parsing queue file: $queue"
+      set output [start_sge_bin "qconf" "-Aq $queue" $master_host $CHECK_USER]
+
+      if { [regexp $ADDED $output match queuename] == 0 } {
+         ts_log_severe "error parsing file \"$queue\" in qconf_backslash_custom_comma_check"
+         continue
+      }
+
+      ts_log_fine "added queue $queuename"
+      lappend added_queues $queuename
+
+      # Check that the hostgroup was added correctly
+      set output [start_sge_bin "qconf" "-sq $queuename"]
+      start_sge_bin "qconf" "-dq $queuename"
+
+      if { [regexp {user_lists[ \t]+([^\n]+)} $output match userlist] == 0 } {
+         ts_log_severe "error parsing file \"$queue\" in qconf_backslash_custom_comma_check"
+         continue
+      }
+
+      set userlist [lsort [join [split $userlist ", "]]]
+
+      if { $userlist != $required_users } {
+         ts_log_severe "error parsing file \"$queue\" in qconf_backslash_custom_comma_check"
+      }
+   }
+
+   # Check backslash parsing failures
+   set comma_queues ""
+   catch { set comma_queues [glob "$CHECK_ACTUAL_TEST_PATH/backslash_space_fail_queue*"] }
+
+   foreach queue $comma_queues {
+      ts_log_fine "parsing queue file: $queue"
+      start_sge_bin "qconf" "-Aq $queue" $master_host $CHECK_USER
+
+      if { $prg_exit_state == 0 } {
+         ts_log_severe "allowed bad file \"$queue\" in qconf_backslash_custom_comma_check"
+         continue
+      }
+   }
+
+   # Remove userlists
+   foreach user $required_users {
+      start_sge_bin "qconf" "-dul $user"
+   }
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_backslash_space_output_check() ******
+#
+#  NAME
+#     qconf_backslash_space_output_check -- tests backslash line continuation in
+#                                     output
+#
+#  SYNOPSIS
+#     qconf_backslash_space_output_check { }
+#
+#  FUNCTION
+#     This function tests the outputing of backslash continued lines by qconf.
+#     It uses three hostgroup name classes: short, medium, and long.  The short
+#     names are just that: short.  The medium name is shorter than a line, but
+#     long enough to cause a line wrap in combination with two short names.
+#     The long name is longer than a line.  In order to test border cases, the
+#     sizes of the names are calulated to produce lines of length 78, 79, 80,
+#     and 81 when taken in various combinations.
+#
+#  RESULT
+#     -1 on failure, 0 on success
+#
+#*******************************
+proc qconf_backslash_space_output_check {} {
+   global ts_config CHECK_USER env
+
+   ts_log_fine "testing qconf backslash line continuation in output"
+   set master_host [resolve_host $ts_config(master_host)]
+   set master_arch [resolve_arch $master_host]
+   set qconf "$ts_config(product_root)/bin/$master_arch/qconf"
+
+   # Set up failure report
+   set failures ""
+
+   set names ""
+   # Length > 80
+   lappend names "@reallyreallyreallyreallyreallyreallyreallyreallyreallyreallyreallyreallyreallyreallyreallyreallyreallyreallylongname1"
+   # Length = 47
+   lappend names "@thisisareallyreallyreallyreallyreallylongname0"
+   # Length = 21
+   lappend names "@thisisaveryshortname"
+   # Length = 23
+   lappend names "@thisisareallyshortname"
+   # Length = 24
+   lappend names "@thisisareallyshortname2"
+   # 0 + offset = 127
+   # 1 + 2 + offset + spaces = 78
+   # 2 + 3 + 4 + offset + spaces = 79
+   # 1 + 3 + offset + spaces = 80
+   # 1 + 4 + offset + spaces = 81
+
+   ts_log_fine "adding host groups"
+
+
+   # Add each of the names as a host group
+   foreach name $names {
+      ts_log_fine "adding host group: $name"
+      # localize messages
+      set short_name [string range $name 0 99]
+      set ADDED [translate $master_host 1 0 0 [sge_macro MSG_SGETEXT_ADDEDTOLIST_SSSS] $CHECK_USER "$master_host*" $short_name "host group"]
+      # add by handling vi
+      handle_vi_edit "$ts_config(product_root)/bin/$master_arch/qconf" "-ahgrp $name" "" $ADDED
+   }
+
+   ts_log_fine "done adding host groups"
+
+   # Store the long names
+   set lname [lindex $names 0]
+   set mname [lindex $names 1]
+
+   # Remove the long names from the list
+   set names [lreplace $names 0 1]
+
+   # Max line size is taken from sge_flatfile.h
+   set max_line 80
+   # Offset is "hostlist "
+   set offset 9
+   # Set failure flag
+   set failed 0
+
+   # For each relevant permutation of the names list
+   for {set mindex 0} {$mindex < 4} {incr mindex} {
+      for {set lindex 0} {$lindex < 5} {incr lindex} {
+         ts_log_fine "testing permutation $mindex-$lindex"
+
+         set permutation [linsert $names $mindex $mname]
+         set permutation [linsert $permutation $lindex $lname]
+         # Create a host group with the names list as the host list
+         set vi_commands ""
+         lappend vi_commands "/hostlist\nwC$permutation[format "%c" 27]"
+         set groupname "@qconfbackslash$mindex$lindex"
+         # localize messages
+         set ADDED [translate $master_host 1 0 0 [sge_macro MSG_SGETEXT_ADDEDTOLIST_SSSS] $CHECK_USER "$master_host*" $groupname "host group"]
+         # add by handling vi
+         set master_arch [resolve_arch $ts_config(master_host)]
+         handle_vi_edit "$ts_config(product_root)/bin/$master_arch/qconf" "-ahgrp $groupname" $vi_commands $ADDED
+
+         # Check the output
+         # The test suite sets the SGE_SINGLE_LINE variable before every action,
+         # so in order to test backslash line continuation, we first have to
+         # unset the env var.
+         set output [start_remote_prog $master_host $CHECK_USER $qconf "-shgrp $groupname" prg_exit_state 60 0 "" "" 1 1 0 1 0 1]
+         # I love TCL.  The next line does the following:
+         # 1. Break the output up by lines
+         # 2. Remove the first line, the group name
+         # 3. Reassemble the output
+         # 4. Break the output up by whitespace
+         # 5. Remove the first word, "hostlist"
+         # What's left is a list containing the names of the host groups and
+         # the backslashes as separate list entries.
+         set tokens [lrange [split [join [lrange [split [string map {"\r\n" "\n" } $output] "\n"] 1 end]]] 1 end]
+
+         # Calculate the line breaks
+         set length 0
+         set index 0
+
+         foreach token $tokens {
+            # Skip empty tokens
+            if {[string length $token] == 0} {
+               continue
+            }
+
+            set reserve 2
+
+            if {$index >= [llength $permutation]} {
+               ts_log_fine "too many tokens: $tokens"
+               lappend failures "permutation $mindex-$lindex"
+               set failed 1
+               break
+            } else {
+               if {$index == [llength $permutation] - 1} {
+                  # If this is the last token, don't reserve space for a line
+                  # break
+                  set reserve 0
+               }
+            }
+
+            set name [lindex $permutation $index]
+            set strlen [string length $name]
+
+            if {
+                (($length + $strlen) >= ($max_line - $offset - $reserve)) &&
+                ($length > 0)
+            } then {
+               if {$token != "\\"} {
+                  ts_log_fine "expected backslash: $token"
+                  lappend failures "permutation $mindex-$lindex"
+                  set failed 1
+                  break
+               }
+
+               ts_log_fine "matched backslash"
+
+               set length 0
+            } else {
+               if {$name != $token} {
+                  ts_log_fine "expected $name: $token"
+                  lappend failures "permutation $mindex-$lindex"
+                  set failed 1
+                  break
+               }
+
+               ts_log_fine "matched token with $strlen characters"
+
+               # Count the space
+               if {$length > 0} {
+                  incr length
+               }
+
+               incr length $strlen
+               incr index
+            }
+         }
+
+         if {($failed != 1) && ([llength $permutation] > $index)} {
+            ts_log_fine "expected $name -- too few tokens: $tokens"
+            lappend failures "permutation $mindex-$lindex"
+            set failed 1
+         }
+
+         # Remove the host group
+         start_sge_bin "qconf" "-dhgrp $groupname"
+      }
+   }
+
+   # Remove all host groups
+   start_sge_bin "qconf" "-dhgrp $mname"
+   start_sge_bin "qconf" "-dhgrp $lname"
+
+   foreach name $names {
+      start_sge_bin "qconf" "-dhgrp $name"
+   }
+
+   if {$failed} {
+      ts_log_severe "error printing hostgroup in qconf_backslash_space_output_check -- failed for $failures"
+   }
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_backslash_space_output_check() ******
+#
+#  NAME
+#     qconf_backslash_comma_output_check -- tests backslash line continuation in
+#                                     output
+#
+#  SYNOPSIS
+#     qconf_backslash_comma_output_check { }
+#
+#  FUNCTION
+#     This function tests the outputing of backslash continued lines by qconf.
+#     It uses three complex variable name classes: short, medium, and long.  The
+#     short names are just that: short.  The medium name is shorter than a line,
+#     but long enough to cause a line wrap in combination with two short names.
+#     The long name is longer than a line.  In order to test border cases, the
+#     sizes of the names are calulated to produce lines of length 78, 79, 80,
+#     and 81 when taken in various combinations.
+#
+#  RESULT
+#     -1 on failure, 0 on success
+#
+#*******************************
+proc qconf_backslash_comma_output_check {} {
+   global ts_config CHECK_USER env
+
+   set master_host [resolve_host $ts_config(master_host)]
+   set master_arch [resolve_arch $master_host]
+   set qconf "$ts_config(product_root)/bin/$master_arch/qconf"
+
+   ts_log_fine "testing qconf backslash line continuation in output"
+
+   # Set up failure report
+   set failures ""
+
+   set names ""
+
+   ts_log_fine "adding complex variables"
+
+   # Add each of the names as a complex variable
+   for {set count 1} {$count <= 5} {incr count} {
+      set name "complexvar$count"
+      ts_log_fine "adding complex variable: $name"
+      # localize messages
+      set ADDED [translate $master_host 1 0 0 [sge_macro MSG_SGETEXT_ADDEDTOLIST_SSSS] $CHECK_USER "$master_host*" $name "complex entry"]
+      # add by handling vi
+      set vi_commands ""
+      lappend vi_commands "1Gi$name cv$count RESTRING == YES NO NONE 0\n[format "%c" 27]"
+      set master_arch [resolve_arch $ts_config(master_host)]
+      handle_vi_edit "$ts_config(product_root)/bin/$master_arch/qconf" "-mc" $vi_commands $ADDED
+      lappend names $name
+   }
+
+   ts_log_fine "done adding complex variables"
+
+   # Setup desired line lengths
+   # 100 + comma + offset = 123
+   # 17 + 18 + 20 + commas + offset = 80
+   # 37 + 17 + commas + offset = 78
+   # 37 + 18 + commas + offset = 79
+   # 37 + 20 + commas + offset = 81
+   set lines ""
+   lappend lines 17
+   lappend lines 18
+   lappend lines 20
+   lappend lines 37
+   lappend lines 100
+
+   # Max line size is taken from sge_flatfile.h
+   set max_line 80
+   # Offset is "complex_values        "
+   set offset 22
+   # Set failure flag
+   set failed 0
+
+   set snames ""
+   set count 0
+
+   foreach length $lines {
+      set name [lrange $names $count $count]
+      set name "${name}="
+
+      set strlen [string length $name]
+      set extend [expr $length - $strlen]
+
+      for {set counter 0} {$counter < $extend} {incr counter} {
+         set name "${name}0"
+      }
+
+      lappend snames $name
+      incr count
+   }
+
+   # Store the long names
+   set mname [lindex $snames 3]
+   set lname [lindex $snames 4]
+
+   # Remove the long names from the list
+   set snames [lreplace $snames 3 end]
+
+   # localize messages
+   set ADDED [translate_macro MSG_SGETEXT_MODIFIEDINLIST_SSSS "*" "*" "*" "*" ]
+
+   # For each relevant permutation of the names list
+   for {set mindex 0} {$mindex < 4} {incr mindex} {
+      for {set lindex 0} {$lindex < 5} {incr lindex} {
+         ts_log_fine "testing permutation $mindex-$lindex"
+
+         set permutation [linsert $snames $mindex $mname]
+         set permutation [linsert $permutation $lindex $lname]
+         set permuted_names ""
+
+         # Build a comma-separated list
+         foreach name $permutation {
+            if {$permuted_names == ""} {
+               set permuted_names "$name"
+            } else {
+               set permuted_names "${permuted_names},$name"
+            }
+         }
+
+         # Added the complex vars to the global host
+         start_sge_bin "qconf" "-rattr exechost complex_values \"$permuted_names\" global"
+
+         # Check the output
+         # The test suite sets the SGE_SINGLE_LINE variable before every action,
+         # so in order to test backslash line continuation, we first have to
+         # unset the env var.
+
+
+         set output [start_remote_prog $master_host $CHECK_USER $qconf "-se global" prg_exit_state 60 0 "" "" 1 1 0 1 0 1]
+
+         # I love TCL.  The next line does the following:
+         # 1. Replace \r\n with \n
+         # 2. Break the output up by lines
+         # 3. Remove everything except the complex_values lines
+         # 4. Reassemble the output
+         # 5. Break the output up by whitespace and commas
+         # 6. Remove the first word, "complex_values"
+         # What's left is a list containing the complex variables and
+         # the backslashes as separate list entries.
+         set tokens [lrange [split [join [lrange [split [string map {"\r\n" "\n"} $output] "\n"] 2 end-9]] " ,"] 1 end]
+
+         # Calculate the line breaks
+         set length 0
+         set index 0
+
+         foreach token $tokens {
+            # Skip empty tokens
+            if {[string length $token] == 0} {
+               continue
+            }
+
+            # Reserve space for two commas and a line break
+            set reserve 4
+
+            if {$index >= [llength $permutation]} {
+               ts_log_fine "too many tokens: $tokens"
+               lappend failures "permutation $mindex-$lindex"
+               set failed 1
+               break
+            } else {
+               if {$index == [llength $permutation] - 1} {
+                  # If this is the last token, don't reserve space for a line
+                  # break or the last comma.  If this is the only token on the
+                  # line, don't reserve space for the first comma either.
+                  if {$length == 0} {
+                     set reserve 0
+                  } else {
+                     set reserve 1
+                  }
+               }
+            }
+
+            set name [lindex $permutation $index]
+            set strlen [string length $name]
+
+            if {
+                (($length + $strlen) > ($max_line - $offset - $reserve)) &&
+                ($length > 0)
+            } then {
+               if {"$token" != "\\"} {
+                  ts_log_fine "expected backslash: $token"
+                  lappend failures "permutation $mindex-$lindex"
+                  set failed 1
+                  break
+               }
+
+               ts_log_fine "matched backslash"
+
+               set length 0
+            } else {
+               if {$name != "$token"} {
+                  ts_log_fine "expected $name: $token"
+                  lappend failures "permutation $mindex-$lindex"
+                  set failed 1
+                  break
+               }
+
+               ts_log_fine "matched token with $strlen characters"
+
+               # Count the comma
+               if {$length > 0} {
+                  incr length
+               }
+
+               incr length $strlen
+               incr index
+            }
+         }
+
+         if {($failed != 1) && ([llength $permutation] > $index)} {
+            ts_log_fine "expected $name -- too few tokens: $tokens"
+            lappend failures "permutation $mindex-$lindex"
+            set failed 1
+         }
+      }
+   }
+
+   # Restore global host
+   start_sge_bin "qconf" "-rattr exechost complex_values NONE global"
+
+   # Remove all complex variables
+   # localize messages
+   set REMOVED [translate $master_host 1 0 0 [sge_macro MSG_SGETEXT_REMOVEDFROMLIST_SSSS] $CHECK_USER "$master_host*" [lrange $names end end] "complex"]
+   set vi_commands ""
+   lappend vi_commands "/complexvar\n5dd"
+   set master_arch [resolve_arch $ts_config(master_host)]
+   handle_vi_edit "$ts_config(product_root)/bin/$master_arch/qconf" "-mc" $vi_commands $REMOVED
+
+   if {$failed} {
+      ts_log_severe "error printing hostgroup in qconf_backslash_comma_output_check -- failed for $failures"
+   }
+}

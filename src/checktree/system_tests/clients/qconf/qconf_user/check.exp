@@ -1,0 +1,671 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# Split by object type from the former single check system_tests/clients/qconf, so that qconf
+# can be tested for one kind of object. Setup and cleanup are shared with the other qconf
+# sub-tests: testsuite/src/tcl_files/ocs_qconf_test_helpers.tcl.
+
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_test_cases
+
+set check_name             "qconf_user"
+set check_category         "QCONF VERIFIED"
+set check_description(0)   "qconf for users, managers, operators, projects and usersets"
+
+set check_needs            "init_core_system"
+set check_root_access_needs "yes"
+
+set check_setup_function   "qconf_user_setup"
+set check_cleanup_function "qconf_test_cleanup"
+
+set check_functions {}
+lappend check_functions "qconf_auser"
+lappend check_functions "qconf_duser"
+lappend check_functions "qconf_Auser"
+lappend check_functions "qconf_muser"
+lappend check_functions "qconf_Muser"
+lappend check_functions "qconf_sm_check"	 ;# List  managers
+lappend check_functions "qconf_so_check"	 ;# List operators
+lappend check_functions "qconf_sul_check"	 ;# Show user list
+lappend check_functions "qconf_sprjl_check"	 ;# Show project list
+lappend check_functions "qconf_add_delete_manager" 	            ;# Add and delete manager users
+lappend check_functions "qconf_add_project"                     ;# qconf -aprj / qconf -Aprj
+lappend check_functions "qconf_modify_project"                  ;# Modify project
+lappend check_functions "qconf_modify_userlist"                 ;# Modify user list
+lappend check_functions "qconf_issue_2023"
+lappend check_functions "qconf_delete_admin_user"       ;# deleting manager or operator must fail for root and admin user
+
+# the test cases of the RBAC specification each function performs (covers)
+# or verifies a precondition of (prepares), see doc/reports/format.md
+set check_test_cases(qconf_auser)                          {{PRC-06 covers}}
+set check_test_cases(qconf_duser)                          {{PRC-06 covers}}
+set check_test_cases(qconf_Auser)                          {{PRC-06 covers}}
+set check_test_cases(qconf_muser)                          {{PRC-06 covers}}
+set check_test_cases(qconf_Muser)                          {{PRC-06 covers}}
+set check_test_cases(qconf_sm_check)                       {{PRC-05 covers}}
+set check_test_cases(qconf_so_check)                       {{PRC-05 covers}}
+set check_test_cases(qconf_sul_check)                      {{PRC-05 covers}}
+set check_test_cases(qconf_sprjl_check)                    {{PRC-05 covers}}
+set check_test_cases(qconf_add_delete_manager)             {{PRC-06 covers}}
+set check_test_cases(qconf_add_project)                    {{PRC-06 covers}}
+set check_test_cases(qconf_modify_project)                 {{PRC-06 covers}}
+set check_test_cases(qconf_modify_userlist)                {{PRC-06 covers}}
+set check_test_cases(qconf_issue_2023)                     {{PRC-06 covers}}
+set check_test_cases(qconf_delete_admin_user)              {{PRC-07 covers}}
+
+## @brief Prepare the cluster for the qconf_user scenarios
+#
+# @return 0 on success, 99 if the cluster does not fit the test
+proc qconf_user_setup {} {
+   return [qconf_test_setup {usersets userlist queues project schedconf}]
+}
+
+proc qconf_auser {} {
+   global CHECK_PRODUCT_TYPE CHECK_USER
+   global ts_config
+
+   ts_log_fine "testing qconf -auser ..."
+
+   if {[string compare $CHECK_PRODUCT_TYPE "sgeee"] == 0} {
+      set test_user "qconf_test_user"
+      set new_user(default_project) "mytestproject"
+      add_user "$test_user" new_user
+      set output [start_sge_bin "qconf" "-suser $test_user"]
+      if {[string first "mytestproject" $output] < 0} {
+         ts_log_severe "error showing user $test_user"
+      }
+   }
+}
+
+proc qconf_duser {} {
+   global CHECK_PRODUCT_TYPE CHECK_USER
+   global ts_config
+
+   ts_log_fine "testing qconf -duser ..."
+
+   if {[string compare $CHECK_PRODUCT_TYPE "sgeee"] == 0} {
+      del_user "qconf_test_user"
+
+      set output [start_sge_bin "qconf" "-suser qconf_test_user"]
+      if {[string first "mytestproject" $output] >= 0} {
+         ts_log_severe "error user qconf_test_user should have been deleted"
+      }
+   }
+}
+
+proc qconf_Auser {} {
+   global CHECK_PRODUCT_TYPE CHECK_USER
+   global ts_config
+
+   ts_log_fine "testing qconf -Auser ..."
+
+   if {[string compare $CHECK_PRODUCT_TYPE "sgeee"] == 0} {
+      set test_user "qconf_test_user"
+      set new_user(default_project) "mytestproject"
+      add_user "$test_user" new_user 1
+      set output [start_sge_bin "qconf" "-suser $test_user"]
+      if {[string first "mytestproject" $output] < 0} {
+         ts_log_severe "error showing user $test_user"
+      }
+      del_user "$test_user"
+   }
+}
+
+proc qconf_muser {} {
+   global CHECK_PRODUCT_TYPE CHECK_USER
+   global ts_config
+
+   ts_log_fine "testing qconf -muser ..."
+
+   if {[string compare $CHECK_PRODUCT_TYPE "sgeee"] == 0} {
+      set test_user "qconf_test_user"
+      set new_user(default_project) "mytestproject"
+      add_user "$test_user" new_user
+      set output [start_sge_bin "qconf" "-suser $test_user"]
+      if { [string first "mytestproject" $output] < 0  } {
+         ts_log_severe "error showing user $test_user"
+      }
+      # now modify user
+      set new_conf(default_project) "NONE"
+      mod_user $test_user new_conf
+      set output [start_sge_bin "qconf" "-suser $test_user"]
+      ts_log_fine $output
+      if {[string first "mytestproject" $output] >= 0} {
+         ts_log_severe "error modify user $test_user"
+      }
+
+      # now delete user
+      del_user $test_user
+   }
+}
+
+proc qconf_Muser {} {
+   global CHECK_PRODUCT_TYPE CHECK_USER
+   global ts_config
+
+   ts_log_fine "testing qconf -Muser ..."
+
+   if {[string compare $CHECK_PRODUCT_TYPE "sgeee" ] == 0} {
+      set test_user "qconf_test_user"
+      set new_user(default_project) "mytestproject"
+      add_user "$test_user" new_user
+      set output [start_sge_bin "qconf" "-suser $test_user"]
+      if { [string first "mytestproject" $output] < 0  } {
+         ts_log_severe "error showing user $test_user"
+      }
+      # now modifiy user
+      set new_conf(default_project) "NONE"
+      mod_user "$test_user" new_conf 1
+      set output [start_sge_bin "qconf" "-suser $test_user"]
+      ts_log_fine $output
+      if {[string first "mytestproject" $output] >= 0} {
+         ts_log_severe "error modify user $test_user"
+      }
+
+      # now delete user
+      del_user "$test_user"
+   }
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_sm_check() ******
+#
+#  NAME
+#     qconf_sm_check - Display list of managers
+#
+#  SYNOPSIS
+#     qconf_sm_check { } - Call get_manager_list
+#
+#  FUNCTION
+#     Check basic functionality of qconf
+#
+#  SEE ALSO
+# sge_host/get_manager_list()
+#*******************************
+proc qconf_sm_check {} {
+   global CHECK_USER
+
+   set managers {}
+   set ret [get_manager_list managers "" "" 0]
+   if {![qconf_show_expect "-sm" $ret $managers 1]} {
+      return
+   }
+
+   # The testsuite user has to be a manager - every check that modifies the
+   # cluster depends on it - so its absence from the list means the list is wrong
+   # rather than the cluster being configured differently.
+   if {[lsearch -exact $managers $CHECK_USER] < 0} {
+      ts_log_severe "qconf -sm does not list the testsuite user \"$CHECK_USER\", which must be a manager: $managers"
+   } else {
+      ts_log_fine "qconf -sm lists the testsuite user, as expected"
+   }
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_so_check() ******
+#
+#  NAME
+#     qconf_so_check - Display list of operators
+#
+#  SYNOPSIS
+#     qconf_so_check { } - Call get_operator_list
+#
+#  FUNCTION
+#     Check basic functionality of qconf
+#
+#  SEE ALSO
+# sge_host/get_operator_list()
+#*******************************
+proc qconf_so_check {} {
+   # No membership is asserted: whether the installation puts anyone in the
+   # operator list is an installation decision, and a manager is allowed to do an
+   # operator's work without appearing here. What is asserted is that the switch
+   # answers a list and not a diagnostic.
+   set operators {}
+   set ret [get_operator_list operators "" "" 0]
+   qconf_show_expect "-so" $ret $operators 1
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_sul_check() ******
+#
+#  NAME
+#     qconf_sul_check - Display user list
+#
+#  SYNOPSIS
+#     qconf_sul_check { } - Call get_userset_list
+#
+#  FUNCTION
+#     Check basic functionality of qconf
+#
+#  SEE ALSO
+# sge_users/get_userset_list()
+#*******************************
+proc qconf_sul_check {} {
+   global ts_config env
+   global CHECK_USER
+
+   # Do q positive test
+   ts_log_fine "Positive test for qconf -sul ...\n"
+   set result0 [get_userset_list userset_list]
+
+   if { ( $result0 == 0 ) } {
+      ts_log_fine "qconf -sul succeded"
+   } else {
+      ts_log_severe "qconf -sul failed"
+      ts_log_fine "result is $result0"
+   }
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_sprjl_check() ******
+#
+#  NAME
+#     qconf_sprjl_check - Display project list
+#
+#  SYNOPSIS
+#     qconf_sprjl_check { } - Call "qconf -sprjl "
+#                            Check that the output contains   "mytestproject"
+#
+#  FUNCTION
+#     Check basic functionality of qconf
+#
+#  SEE ALSO
+# sge_project/get_project_list()
+#*******************************
+proc qconf_sprjl_check {} {
+   global ts_config env
+   global CHECK_USER
+
+    # Do a positive test
+    ts_log_fine "Positive test for qconf -sprjl ...\n"
+    set result0 [get_project_list]
+
+   if { ( $result0 == 0 ) } {
+      ts_log_fine "qconf -sprjl succeded"
+   } else {
+      ts_log_fine "result is $result0"
+   }
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_add_delete_manager() ******
+#
+#  NAME
+#     qconf_add_delete_manager - Add and delete manager user
+#
+#  SYNOPSIS
+#     qconf_add_delete_manager { } - Call add_manager, get_manager_list,
+#	                             del_manager
+#
+#  FUNCTION
+#     Check basic functionality of qconf
+#
+#  SEE ALSO
+# sge_users/add_manager()
+# sge_users/get_manager_list()
+# sge_users/del_manager()
+#*******************************
+proc qconf_add_delete_manager {} {
+   global ts_config env
+   global CHECK_USER
+
+   # First add manager "qconf_user"
+   ts_log_fine "Positive test for qconf -am ..."
+   add_manager "qconf_user"
+
+   # Now show manager list, check that  "qconf_user" is there
+   ts_log_fine "Positive test for qconf -sm ..."
+   get_manager_list
+
+   # Now delete manager "qconf_user"
+   ts_log_fine "Positive test for qconf -dm ..."
+   del_manager "qconf_user"
+
+   # Now delete manager "qconf_user" again
+   # Don't run it with 6.0, here qconf will exit 0
+   ts_log_fine "Negative test for qconf -dm ..."
+   set result [del_manager "qconf_user" "" "" 0]
+   if {$result == 0} {
+      ts_log_severe "qconf -dm succeeded, but should have failed"
+   }
+}
+
+###
+# @brief qconf -Mprj / -mprj: modify a project
+#
+# Two writes that have to be applied and three that have to be refused, each one
+# read back. The refusals are asserted as "it failed and the project is what it
+# was", not as a return code: an unknown attribute and a negative share are
+# caught while the object is being parsed, and CS-2823 moved that parse from the
+# client into qmaster, so the error travels back in the answer list instead of
+# being printed locally. What must not change is that nothing is written, and
+# that is what is asserted.
+#
+# Before CS-2585 every branch only logged, with two comments pointing at
+# IZ 1968 for why the expected return codes do not appear.
+#
+# @return none
+##
+proc qconf_modify_project {} {
+   global ts_config qconf_project
+
+   set my_project "$qconf_project"
+
+   # 1 - the file form
+   set chgar(fshare) "7"
+   if {[mod_project $my_project chgar] != 0} {
+      ts_log_severe "qconf -Mprj $my_project failed for fshare=7"
+   }
+   if {[get_project $my_project current] == 0} {
+      qconf_assert_attr_value "qconf -Mprj" $my_project current fshare "7"
+   }
+   unset -nocomplain current
+
+   # 2 - the editor form, writing a different value so that the read back can
+   #     tell an applied write from one that was refused
+   set chgar(fshare) "0"
+   if {[mod_project $my_project chgar 0] != 0} {
+      ts_log_severe "qconf -mprj $my_project failed for fshare=0"
+   }
+   if {[get_project $my_project current] == 0} {
+      qconf_assert_attr_value "qconf -mprj" $my_project current fshare "0"
+   }
+   unset -nocomplain current
+
+   # 3 - an attribute the project has no field for
+   unset chgar
+   set chgar(qconf_no_such_attribute) "5"
+   if {[mod_project $my_project chgar 1 "" "" 0] == 0} {
+      ts_log_severe "qconf -Mprj $my_project accepted the unknown attribute \"qconf_no_such_attribute\""
+   }
+   if {[get_project $my_project current] == 0} {
+      qconf_assert_attr_value "qconf -Mprj (refused)" $my_project current fshare "0"
+   }
+   unset -nocomplain current
+
+   # 4 - a share that is not an unsigned number, through both writers. The value
+   #     is rejected while the object is parsed, which is the step CS-2823 moved
+   #     into qmaster for the editor form - so the two now fail in the same
+   #     place and for the same reason.
+   unset chgar
+   set chgar(fshare) "-1"
+   foreach {sw fast} [list "-Mprj" 1 "-mprj" 0] {
+      if {[mod_project $my_project chgar $fast "" "" 0] == 0} {
+         ts_log_severe "qconf $sw $my_project accepted fshare=-1"
+      }
+      if {[get_project $my_project current] == 0} {
+         qconf_assert_attr_value "qconf $sw (refused)" $my_project current fshare "0"
+      }
+      unset -nocomplain current
+   }
+}
+
+#****** qconf/qconf_modify_userlist() ******
+#
+#  NAME
+#     qconf_modify_userlist - Modify userlist's fshare
+#
+#  SYNOPSIS
+#     qconf_modify_userlist { } - Call mod_userlist
+#
+#  FUNCTION
+#     Check basic functionality of qconf
+#
+#  SEE ALSO
+# sge_project/get_project_list()
+#*******************************
+proc qconf_modify_userlist {} {
+   global ts_config env qconf_userlist
+   global CHECK_USER
+
+   set host [host_conf_get_suited_hosts]
+
+   set userlist "qconf_userlist"
+   set attribute "entries"
+   set value $CHECK_USER
+
+   set current_ul(name) $userlist
+   set current_ul($attribute) $value
+
+   # Now modify fast
+   ts_log_fine "1) Modify userlist $userlist fast"
+   set result [mod_userlist $userlist current_ul]
+
+   # Next modify slow
+   set attribute "entries"
+   set value "NONE"
+   set current_ul($attribute) $value
+   ts_log_fine "2) Modify userlist $userlist slow"
+   set result [mod_userlist $userlist current_ul 0]
+
+   # Now modify slow with wrong attribute
+   # this verification is only implemented for 6.1u4 and higher
+   set userlist "qconf_userlist"
+   set attribute "oticket"
+   set value -1
+   set current_ul($attribute) $value
+   ts_log_fine "3) Modify attribute $attribute wrong slow"
+   set result [mod_userlist $userlist current_ul 0 $host $CHECK_USER 0]
+
+   if {$result != -12} {
+      ts_log_severe "qconf -mu didn't fail as expected"
+   }
+
+   # Now modify fast with wrong value
+   ts_log_fine "4) Modify userlist $userlist wrong fast ..."
+   set result [mod_userlist $userlist current_ul 1 $host $CHECK_USER 0]
+
+   if {$result != -12} {
+      ts_log_severe "qconf -Mu didn't fail as expected"
+   }
+
+   #test if setting wrong value in userset type throws error
+   set attribute "oticket"
+   set value "0"
+   set current_ul($attribute) "$value"
+   set attribute "type"
+   set value "BADTYPE"
+   set current_ul($attribute) "$value"
+   ts_log_fine "5) Setting invalid type for userset ..."
+   set result [mod_userlist $userlist current_ul 0 $host $CHECK_USER 0]
+
+   if {$result != -7} {
+      ts_log_severe "qconf -mu for invalid userset type didn't fail as expected"
+   }
+
+   #test if setting blank value in userset type throws error
+   set value "    "
+   set current_ul($attribute) "$value"
+   ts_log_fine "6) Setting blank type for userset ..."
+   set result [mod_userlist $userlist current_ul 0 $host $CHECK_USER 0]
+
+   if {$result != -11} {
+      ts_log_severe "qconf -mu for blank userset type didn't fail as expected"
+   }
+}
+
+#****** qconf/qconf_issue_2023() ******
+#
+#  NAME
+#     qconf_issue_2023 - Test for Issue 2023
+#
+#  SYNOPSIS
+#     qconf_issue_2023 { } -
+#
+#  FUNCTION
+#     Check qconf issue 2023
+#
+#*******************************
+proc qconf_issue_2023 {} {
+   global ts_config env qconf_userlist
+   global CHECK_USER
+
+   set host [host_conf_get_suited_hosts]
+
+   set userlist "qconf_userlist"
+   set attribute "entries"
+   set value "$CHECK_USER"
+
+   set current_ul(name) "$userlist"
+   set current_ul($attribute) "$value "
+
+   set result1 [mod_userlist $userlist current_ul ]
+   if { ( $result1 != 0 ) } {
+      ts_log_severe "rejects configuration, when attribute value ends with a space character"
+      ts_log_fine "result is $result1"
+   }
+}
+
+#****** check/qconf_add_project() **********************************************
+#  NAME
+#     qconf_add_project() -- test qconf -aprj / -Aprj
+#
+#  SYNOPSIS
+#     qconf_add_project { }
+#
+#  FUNCTION
+#     Test adding projects (qconf -aprj and qconf -Aprj).
+#     Positive tests.
+#
+#     Negative tests creating duplicates and project name being a keyword,
+#     and as non admin user and from a non admin host.
+#*******************************************************************************
+proc qconf_add_project {} {
+   global ts_config
+   global CHECK_FIRST_FOREIGN_SYSTEM_USER
+
+   # test adding projects
+   set MY_PROJECT_NAME "qconf_add_prj"
+
+   add_project "$MY_PROJECT_NAME" project 0 ;# slow add
+
+   del_project "$MY_PROJECT_NAME"
+
+   add_project "$MY_PROJECT_NAME"  ;# fast add
+
+   # test adding duplicates (must fail)
+   # TODO: it's difficult to handle all the default error conditions
+   # in handle_vi_edit (e.g. host and user permissions).
+   # until this is fixed, we cannot do negative tests with qconf calling the editor.
+   #set ret [add_project $MY_PROJECT_NAME project 0 "" "" 0] ;# slow add duplicate
+   #if {$ret != -2} {
+   #   ts_log_severe "qconf -aprj should have failed for duplicate"
+   #}
+
+   # CS-2309 (9.2.0+): -Aprj upserts (add-or-modify), so a duplicate add no longer
+   # fails - it modifies the existing project. That upsert behavior is verified by the
+   # project_qconf_enhancements check, so here we only assert the legacy "duplicate
+   # add must fail" behavior for pre-9.2.0 versions.
+   if {![is_version_in_range "9.2.0"]} {
+      set ret [add_project "$MY_PROJECT_NAME" project 1 "" "" 0] ;# fast add duplicate
+      if {$ret != -2} {
+         ts_log_severe "qconf -Aprj should have failed for duplicate"
+      }
+   }
+
+   del_project "$MY_PROJECT_NAME"
+
+   # test other errors
+   set MY_PROJECT_NAME "default"
+   #set ret [add_project "$MY_PROJECT_NAME" project 0 "" "" 0] ;# slow add incorrect prj (name is keyword)
+   #if {$ret >= 0} {
+   #   ts_log_severe "qconf -aprj should have failed for a project named \"default\""
+   #}
+
+   set ret [add_project "$MY_PROJECT_NAME" project 1 "" "" 0] ;# fast add incorrect prj (name is keyword)
+   if {$ret >= 0} {
+      ts_log_severe "qconf -Aprj should have failed for a project named \"default\""
+   }
+
+   # try to add a project with insufficient permissions
+   # - as non admin user
+   # - from non admin host
+   set MY_PROJECT_NAME "qconf_add_prj"
+   set ret [add_project "$MY_PROJECT_NAME" project 1 "" "$CHECK_FIRST_FOREIGN_SYSTEM_USER" 0]
+   if {$ret != -210 && $ret != -214} {
+      ts_log_severe "qconf -Aprj should have failed for user $CHECK_FIRST_FOREIGN_SYSTEM_USER"
+   }
+
+   set non_cluster_host [host_conf_get_non_cluster_host]
+   set ret [add_project "$MY_PROJECT_NAME" project 0 $non_cluster_host "" 0]
+   #if {$ret != -201} {
+   #   ts_log_severe "qconf -aprj should have failed on host $non_cluster_host"
+   #}
+
+   if {$non_cluster_host != ""} {
+      set ret [add_project "$MY_PROJECT_NAME" project 1 $non_cluster_host "" 0]
+      if {![check_for_non_cluster_host_error $ret "admin"]} {
+         ts_log_severe "qconf -Aprj should have failed on host $non_cluster_host"
+      }
+   }
+}
+
+#****** qconf/qconf_delete_admin_user() *************************************
+#  NAME
+#     qconf_delete_admin_user() -- check deleting of manager / operator
+#
+#  SYNOPSIS
+#     qconf_delete_admin_user { }
+#
+#  FUNCTION
+#     Check if deleting a manager or operator fails for the user
+#     root and for the admin user.
+#     This was CR 6684465 / IZ 3053
+#*******************************************************************************
+proc qconf_delete_admin_user {} {
+   global ts_config CHECK_USER
+
+   set commands {}
+   lappend commands "-dm root"
+   lappend commands "-dm $CHECK_USER"
+   lappend commands "-do root"
+   lappend commands "-do $CHECK_USER"
+
+   foreach command $commands {
+      ts_log_fine "testing $command"
+
+      set user [lindex $command 1]
+      set msg [translate_macro MSG_SGETEXT_MAY_NOT_REMOVE_USER_FROM_LIST_SS $user "*"]
+      # since 9.2 every error is printed with the "error: " prefix (CS-2971)
+      if {[is_version_in_range "9.2.0"]} {
+         set msg "[translate_macro MSG_LOG_ERROR]$msg"
+      }
+
+      # start the command
+      set output [string trim [start_sge_bin "qconf" $command]]
+
+      # expect the command to have failed, and expect correct error message
+      # we use ts_log_warning here, as qmaster is unusable if admin user is deleted
+      if {$prg_exit_state != 1} {
+         ts_log_warning "qconf $command should have failed"
+         break
+      }
+      if {![string match $msg $output]} {
+         ts_log_warning "qconf $command should have printed\n$msg\nbut got instead\n$output"
+         break
+      }
+   }
+}

@@ -1,0 +1,1533 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# Split by object type from the former single check system_tests/clients/qconf, so that qconf
+# can be tested for one kind of object. Setup and cleanup are shared with the other qconf
+# sub-tests: testsuite/src/tcl_files/ocs_qconf_test_helpers.tcl.
+
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_test_cases
+
+set check_name             "qconf_queue_host"
+set check_category         "QCONF VERIFIED"
+set check_description(0)   "qconf for cluster queues, execution, admin and submit hosts, host groups and attributes"
+
+set check_needs            "init_core_system"
+set check_root_access_needs "yes"
+
+set check_setup_function   "qconf_queue_host_setup"
+set check_cleanup_function "qconf_test_cleanup"
+
+set check_functions {}
+# TODO: the aattr/rattr checks are broken or not fully
+# ported to 6.0
+#lappend check_functions "qconf_aattr_check"
+#lappend check_functions "qconf_rattr_check"
+#lappend check_functions "qconf_Aattr_check"
+lappend check_functions "qconf_segfault"
+lappend check_functions "qconf_se"
+lappend check_functions "qconf_sel"
+lappend check_functions "qconf_sds_check"	 ;# List detached settings in the cluster  config
+lappend check_functions "qconf_sep_check"	 ;# List processors
+lappend check_functions "qconf_ss_check"	 ;# List submit hosts
+lappend check_functions "qconf_add_show_mod_del_queue" 	        ;# Add, show, modify and delete queue "qconf_queue.q"
+lappend check_functions "qconf_add_delete_modify_replace_attr"  ;# Add, delete and modify attributes
+lappend check_functions "qconf_modify_exechost"	                ;# Modify exec host
+lappend check_functions "qconf_purge_queue"
+lappend check_functions "qconf_issue_2445"              ;# TS case for IZ 2445
+lappend check_functions "qconf_de_check"
+lappend check_functions "qconf_shgrp_tree_check"	    ;# List tree like structure of hosts
+lappend check_functions "qconf_shgrp_resolved_check"	;# List  hosts in a group
+lappend check_functions "qconf_modify_hostgroup"
+
+# the test cases of the RBAC specification each function performs (covers)
+# or verifies a precondition of (prepares), see doc/reports/format.md
+set check_test_cases(qconf_segfault)                       {{PRC-07 covers}}
+set check_test_cases(qconf_se)                             {{PRC-05 covers}}
+set check_test_cases(qconf_sel)                            {{PRC-05 covers}}
+set check_test_cases(qconf_sds_check)                      {{PRC-05 covers}}
+set check_test_cases(qconf_sep_check)                      {{PRC-05 covers}}
+set check_test_cases(qconf_ss_check)                       {{PRC-05 covers}}
+set check_test_cases(qconf_add_show_mod_del_queue)         {{PRC-06 covers}}
+set check_test_cases(qconf_add_delete_modify_replace_attr) {{PRC-06 covers}}
+set check_test_cases(qconf_modify_exechost)                {{PRC-06 covers}}
+set check_test_cases(qconf_purge_queue)                    {{PRC-06 covers}}
+set check_test_cases(qconf_issue_2445)                     {{PRC-06 covers}}
+set check_test_cases(qconf_de_check)                       {{PRC-07 covers}}
+set check_test_cases(qconf_shgrp_tree_check)               {{PRC-05 covers}}
+set check_test_cases(qconf_shgrp_resolved_check)           {{PRC-05 covers}}
+set check_test_cases(qconf_modify_hostgroup)               {{PRC-06 covers}}
+
+## @brief Prepare the cluster for the qconf_queue_host scenarios
+#
+# @return 0 on success, 99 if the cluster does not fit the test
+proc qconf_queue_host_setup {} {
+   return [qconf_test_setup {testhostgroup queues complex queue_names}]
+}
+
+proc check_exec_conf { host_list attr_name check_value } {
+
+  foreach host $host_list {
+     get_exechost host_config $host
+     set host_attr_value $host_config($attr_name)
+
+     ts_log_fine "host \"$host\": $attr_name is set to \"$host_attr_value\""
+
+     if { [ string compare $check_value $host_attr_value ] != 0 } {
+        ts_log_fine "\"$check_value\" is not \"$host_attr_value\""
+        ts_log_severe "\"$check_value\" is not \"$host_attr_value\""
+     }
+  }
+}
+
+# check all queues in queue_list for attr_name and compare it with check_value
+proc check_queue_conf { queue_list attr_name check_value } {
+  foreach queue $queue_list {
+     get_queue $queue q_config
+     set q_attr_value $q_config($attr_name)
+
+     ts_log_fine "queue \"$queue\": $attr_name is set to \"$q_attr_value\""
+
+     if { [ string compare $check_value $q_attr_value ] != 0 } {
+        ts_log_fine "\"$check_value\" is not \"$q_attr_value\""
+        ts_log_severe "\"$check_value\" is not \"$q_attr_value\""
+     }
+  }
+}
+
+proc qconf_aattr_check {} {
+   global ts_config
+   global queue_names
+
+   # check queue add normal attribute
+   check_queue_conf $queue_names qtype "BATCH INTERACTIVE"
+   ts_log_fine "adding qtype PARALLEL to queues $queue_names"
+   set output [start_sge_bin "qconf" "-aattr queue qtype PARALLEL $queue_names"]
+   if {$prg_exit_state != 0} {
+     ts_log_severe "exit state is not 0"
+   }
+   ts_log_fine $output
+   check_queue_conf $queue_names qtype "BATCH INTERACTIVE PARALLEL"
+
+
+   # check queue add parameter list
+   check_queue_conf $queue_names load_thresholds "np_load_avg=7.00"
+   ts_log_fine "adding qtype PARALLEL to queues $queue_names"
+   set output [start_sge_bin "qconf" "-aattr queue load_thresholds \"mem_free=1M\" $queue_names"]
+   if {$prg_exit_state != 0} {
+     ts_log_severe "exit state is not 0"
+   }
+   ts_log_fine $output
+   check_queue_conf $queue_names load_thresholds "np_load_avg=7.00,mem_free=1M"
+
+   # check global host add user_lists list
+   check_exec_conf $ts_config(execd_nodes) user_lists "NONE"
+
+   ts_log_fine "adding deadlineusers to user_lists of all execd hosts"
+   set output [start_sge_bin "qconf" "-aattr exechost user_lists \"deadlineusers\" $ts_config(execd_nodes)"]
+   if {$prg_exit_state != 0} {
+     ts_log_severe "exit state is not 0"
+   }
+   ts_log_fine $output
+   check_exec_conf $ts_config(execd_nodes) user_lists "deadlineusers"
+
+   ts_log_fine "adding defaultdepartment to user_lists of all execd hosts"
+   set output [start_sge_bin "qconf" "-aattr exechost user_lists \"defaultdepartment\" $ts_config(execd_nodes)"]
+   if {$prg_exit_state != 0} {
+     ts_log_severe "exit state is not 0"
+   }
+   ts_log_fine $output
+   check_exec_conf $ts_config(execd_nodes) user_lists "deadlineusers defaultdepartment"
+}
+
+proc qconf_Aattr_check {} {
+   global ts_config queue_names
+   global CHECK_ACTUAL_TEST_PATH
+
+   # check queue add normal attribute
+   check_queue_conf $queue_names qtype "BATCH INTERACTIVE"
+   check_queue_conf $queue_names load_thresholds "np_load_avg=7.00"
+
+   ts_log_fine "adding qtype PARALLEL and load_thresholds mem_free=1M to queues $queue_names"
+   set output [start_sge_bin "qconf" "-Aattr queue $CHECK_ACTUAL_TEST_PATH/Aattr_file_queue_wrong_syntax  $queue_names"]
+   if {$prg_exit_state != 1} {
+      ts_log_severe "exit state is not 1 (used wrong file syntax format)"
+   }
+   set output [start_sge_bin "qconf" "-Aattr queue $CHECK_ACTUAL_TEST_PATH/Aattr_file_queue $queue_names"]
+   if {$prg_exit_state != 0} {
+     ts_log_severe "exit state is not 0"
+   }
+   ts_log_fine $output
+   check_queue_conf $queue_names qtype "BATCH INTERACTIVE PARALLEL"
+   check_queue_conf $queue_names load_thresholds "np_load_avg=7.00,mem_free=1M"
+}
+
+proc qconf_rattr_check {} {
+   global ts_config
+   global queue_names
+
+   ts_log_fine "replaceing exechost user_lists with NONE"
+   set output [start_sge_bin "qconf" "-rattr exechost user_lists \"NONE\" $ts_config(execd_nodes)"]
+   if {$prg_exit_state != 0} {
+     ts_log_severe "exit state is not 0"
+   }
+   ts_log_fine $output
+
+   check_exec_conf $ts_config(execd_nodes) user_lists "NONE"
+
+   ts_log_fine "replaceing queues qtype with BATCH INTERACTIVE"
+   set output [start_sge_bin "qconf" "-rattr queue qtype \"BATCH INTERACTIVE\" $queue_names"]
+   if {$prg_exit_state != 0} {
+     ts_log_severe "exit state is not 0"
+   }
+   ts_log_fine $output
+   check_queue_conf $queue_names qtype "BATCH INTERACTIVE"
+
+   ts_log_fine "replaceing queues load_thresholds with np_load_avg=7.00"
+   set output [start_sge_bin "qconf" "-rattr queue load_thresholds \"np_load_avg=7.00\" $queue_names"]
+   if {$prg_exit_state != 0} {
+     ts_log_severe "exit state is not 0"
+   }
+   ts_log_fine $output
+   check_queue_conf $queue_names load_thresholds "np_load_avg=7.00"
+}
+
+proc qconf_segfault {} {
+   global ts_config CHECK_USER
+
+   set output [start_sge_bin "qconf" "-as \"\""]
+   if { [string match "*egmentation ?ault*" $output] == 1 } {
+      ts_log_fine $output
+      ts_log_severe "qconf -as \"\" failed - see Issue: 1732"
+   }
+   set output [start_sge_bin "qconf" "-ah \"\""]
+
+   if { [string match "*egmentation ?ault*" $output] == 1 } {
+      ts_log_fine $output
+      ts_log_severe "qconf -ah \"\" failed - see Issue: 1732"
+   }
+
+   set output [start_sge_bin "qconf" "-ae localhost"]
+
+   if { [string match "*egmentation ?ault*" $output] == 1 } {
+      ts_log_fine $output
+      ts_log_severe "qconf -ah \"\" failed - see Issue: 1884"
+   } else {
+      set output [start_sge_bin "qconf" "-de localhost"]
+   }
+}
+
+proc qconf_se {} {
+   global ts_config
+
+   # test hosts
+   set cluster_host [host_conf_get_suited_hosts]
+   set non_cluster_host [host_conf_get_non_cluster_host]
+
+   # fields delivered by qconf -se
+   set qconf_se_fields "hostname load_scaling complex_values load_values processors user_lists xuser_lists projects xprojects usage_scaling report_variables"
+
+   # positive check
+   # check qconf -se <an exec host>, check completeness of result
+   if {[get_exechost exec_host $cluster_host] == 0} {
+      foreach elem $qconf_se_fields {
+         if {![info exists exec_host($elem)]} {
+            ts_log_severe "$elem is missing in result of qconf -se"
+         }
+      }
+   }
+
+   # negative checks
+   # check qconf -se <a non exec host>
+   if {$non_cluster_host != ""} {
+      if {[get_exechost exec_host $non_cluster_host "" "" 0] == 0} {
+         ts_log_severe "qconf -se $non_cluster_host (non cluster host) should have failed"
+      }
+   }
+
+   # check qconf -se from a non admin/submit host
+   if {$non_cluster_host != ""} {
+      set result [get_exechost exec_host $cluster_host $non_cluster_host "" 0]
+      if {![check_for_non_cluster_host_error $result "any"]} {
+         ts_log_info "qconf -se called on $non_cluster_host (non submit/admin host) should have failed\nknown issue 1889 fixed for release >= 6.1"
+      }
+   }
+}
+
+proc qconf_sel {} {
+   global ts_config
+
+   # test hosts
+   set non_cluster_host [host_conf_get_non_cluster_host]
+
+   # positive check
+   # qconf -sel, has to match testsuite's execd_nodes list
+   if {[get_exechost_list exechost_list] == 0} {
+      if {[host_list_compare $exechost_list $ts_config(execd_nodes) 1 1] != 0} {
+         ts_log_severe "exec host list delivered by qconf does not match testsuite exec host list:\nexec host list: $exechost_list\ntestsuite execd host list: $ts_config(execd_nodes)"
+      }
+   }
+
+   # negative check
+   # call qconf -sel on a non admin/submit host
+   if {$non_cluster_host != ""} {
+      set result [get_exechost_list exechost_list $non_cluster_host "" 0]
+      if {![check_for_non_cluster_host_error $result "any"]} {
+         ts_log_info "qconf -sel called on $non_cluster_host (non submit/admin host) should have failed\nknown issue 1889 fixed for release >= 6.1"
+      }
+   }
+}
+
+## @brief qconf -sds: exit status and report of the detached settings
+#
+# A queue with the host list NONE and a seq_no setting for the host group
+# @qconf_test is a detached setting: the setting can never take effect. The
+# report then exits non-zero. Since 9.2 (CS-3680) the check also adds a seq_no
+# setting for a host of the group and asserts the two findings in both output
+# forms: the plain sentences unchanged, one per finding, and the JSON document
+# with the hosts of the group the queue lacks (uncovered_hosts), valid against
+# its schema and with the same exit status. Once the queue is gone the two forms
+# agree on the empty report.
+#
+# @return nothing
+proc qconf_sds_check {} {
+   global ts_config queue_names
+
+   # First do a positive test
+   ts_log_fine "1) Doing positive test!"
+
+   set result0 [get_detached_settings]
+
+   if { ( $result0 == 0 ) } {
+      ts_log_fine "qconf -sds succeded"
+   } else {
+      ts_log_fine "result is $result0"
+   }
+
+   #Now check if the error code is set incase of error
+   #for forcing the error we set the cq conf as:
+   #qconf -sq tq | head -3
+   # qname                 tq
+   # hostlist              NONE
+   # seq_no                0,[@allhosts=1]
+   ts_log_fine "2) Doing exit code test in case of error!\n"
+
+   set nohost "NONE"
+   # the JSON form came with the record based report (CS-3680), which renamed the
+   # message of the host finding - asking for the message is asking for the feature
+   set with_json 0
+   if {$ts_config(gridengine_version) >= 92 && [sge_macro MSG_CQUEUE_UNUSEDATTRSETTING_SSS 0] != -1} {
+      set with_json 1
+   }
+
+   # Just take the first queue name for testing!
+   set queue [lindex $queue_names 0]
+   set q_param(seq_no)	"0,\[@qconf_test=1\]"
+   if {$with_json} {
+      # the hosts of the group as the qmaster stores them; with the host list NONE
+      # every one of them is missing from the queue
+      set group_hosts [lsort [string trim [start_sge_bin "qconf" "-shgrp_resolved @qconf_test"]]]
+      set host [lindex $group_hosts 0]
+      set q_param(seq_no) "0,\[@qconf_test=1\],\[$host=2\]"
+   }
+
+   ts_log_fine "adding queue \"$queue\" with vi"
+   add_queue $queue $nohost q_param 0
+
+   #We know we are getting an error
+   set result0 [get_detached_settings output "" "" 0]
+
+   #Need to check if the error code is set to non-zero
+   if { ( $result0 == 0 ) } {
+      ts_log_severe "qconf -sds wrong exit code on error"
+   } else {
+      ts_log_fine "qconf -sds exit code on error - succeded\n$result0"
+   }
+
+   if {$with_json} {
+      qconf_sds_check_plain $queue $host
+      qconf_sds_check_json $queue $host $group_hosts
+   }
+
+   #clean up the queue
+   del_queue $queue $nohost 0 1
+
+   if {$with_json} {
+      qconf_sds_check_empty
+   }
+}
+
+## @brief The plain report of the two findings of qconf_sds_check, sentence for sentence
+#
+# The sentences are built from the message catalogue, so they are the ones the
+# report wrote before it was built from records (CS-3680). Only the lines naming
+# the test queue are compared, in order: the entries of seq_no are reported in
+# the order they were configured, the host group first. Other queues of the
+# cluster are not this check's.
+#
+# @param queue the test queue
+# @param host the host the queue's host specific seq_no setting names
+# @return nothing
+proc qconf_sds_check_plain {queue host} {
+   global prg_exit_state
+
+   set output [start_sge_bin "qconf" "-sds"]
+   if {$prg_exit_state == 0} {
+      ts_log_severe "qconf -sds exits 0 for a report that is not empty:\n$output"
+   }
+
+   set expected {}
+   lappend expected [translate_macro MSG_CQUEUE_DEFOVERWRITTEN_SSSSS "seq_no" "@qconf_test" $queue \
+                                     "@qconf_test" $queue]
+   lappend expected [translate_macro MSG_CQUEUE_UNUSEDATTRSETTING_SSS "seq_no" $host $queue]
+
+   set found {}
+   foreach line [split $output "\n"] {
+      set line [string trimright $line "\r"]
+      if {[string first "\"$queue\"" $line] >= 0} {
+         lappend found $line
+      }
+   }
+
+   if {$found != $expected} {
+      ts_log_severe "qconf -sds plain report for queue $queue differs\nexpected:\n[join $expected "\n"]\n\
+                     got:\n[join $found "\n"]"
+   }
+}
+
+## @brief The JSON report of the two findings of qconf_sds_check
+#
+# Asserts the exit status, the schema named in $id, the two findings of the test
+# queue with exactly the members their finding type defines, the uncovered hosts
+# of the host group, and the document's validity against
+# ocs-qconf-detached_settings-list.schema.json.
+#
+# @param queue the test queue
+# @param host the host the queue's host specific seq_no setting names
+# @param group_hosts the hosts of @qconf_test, sorted; all of them are uncovered
+# @return nothing
+proc qconf_sds_check_json {queue host group_hosts} {
+   global prg_exit_state
+
+   set output [start_sge_bin "qconf" "-sds -fmt json"]
+   if {$prg_exit_state == 0} {
+      ts_log_severe "qconf -sds -fmt json exits 0 for a report that is not empty:\n$output"
+   }
+   if {[catch {set doc [::json::json2dict $output]} err]} {
+      ts_log_severe "qconf -sds -fmt json wrote no JSON document: $err\n$output"
+      return
+   }
+   if {![dict exists $doc "detached_settings"]} {
+      ts_log_severe "qconf -sds -fmt json has no detached_settings array:\n$output"
+      return
+   }
+   if {![dict exists $doc "\$id"] ||
+       ![string match "*/ocs-qconf-detached_settings-list.schema.json" [dict get $doc "\$id"]]} {
+      ts_log_severe "qconf -sds -fmt json does not name its schema in \$id:\n$output"
+   }
+
+   set expected [dict create]
+   dict set expected "host_not_in_hostlist" [dict create object_type cqueue object $queue attribute seq_no \
+                                                finding host_not_in_hostlist host $host]
+   dict set expected "hostgroup_not_covered" [dict create object_type cqueue object $queue attribute seq_no \
+                                                 finding hostgroup_not_covered hostgroup "@qconf_test" \
+                                                 uncovered_hosts $group_hosts]
+   set seen 0
+   foreach finding [dict get $doc "detached_settings"] {
+      if {![dict exists $finding object] || [dict get $finding object] != $queue} {
+         continue
+      }
+      incr seen
+      set type [dict get $finding finding]
+      if {![dict exists $expected $type]} {
+         ts_log_severe "qconf -sds -fmt json: unexpected finding for queue $queue: $finding"
+         continue
+      }
+      set want [dict get $expected $type]
+      if {[lsort [dict keys $finding]] != [lsort [dict keys $want]]} {
+         ts_log_severe "qconf -sds -fmt json: finding $type has the members [lsort [dict keys $finding]],\
+                        expected [lsort [dict keys $want]]"
+         continue
+      }
+      dict for {key value} $want {
+         if {[dict get $finding $key] != $value} {
+            ts_log_severe "qconf -sds -fmt json: finding $type has $key \"[dict get $finding $key]\",\
+                           expected \"$value\""
+         }
+      }
+   }
+   if {$seen != 2} {
+      ts_log_severe "qconf -sds -fmt json: expected 2 findings for queue $queue, got $seen:\n$output"
+   }
+
+   qconf_sds_validate $output
+}
+
+## @brief With the test queue gone, plain and JSON report agree on the empty report
+#
+# If the cluster has no other detached setting, the plain report exits 0 and the
+# JSON report must exit 0 as well and be the envelope with an empty array.
+# Otherwise only the agreement of the exit status is asserted.
+#
+# @return nothing
+proc qconf_sds_check_empty {} {
+   global prg_exit_state
+
+   set plain [start_sge_bin "qconf" "-sds"]
+   set plain_exit $prg_exit_state
+   set output [start_sge_bin "qconf" "-sds -fmt json"]
+   if {($plain_exit == 0) != ($prg_exit_state == 0)} {
+      ts_log_severe "qconf -sds exits $plain_exit, with -fmt json $prg_exit_state\n$plain\n$output"
+      return
+   }
+   if {$plain_exit != 0} {
+      ts_log_fine "the cluster has other detached settings, the empty report is not checked:\n$plain"
+      return
+   }
+   if {[catch {set doc [::json::json2dict $output]} err] || ![dict exists $doc "detached_settings"] ||
+       [llength [dict get $doc "detached_settings"]] != 0} {
+      ts_log_severe "qconf -sds -fmt json: the empty report is not an empty detached_settings array:\n$output"
+      return
+   }
+   qconf_sds_validate $output
+}
+
+## @brief Validate a qconf -sds JSON document against its schema, if ajv is installed
+# @param json the document
+# @return nothing
+proc qconf_sds_validate {json} {
+   if {[ts_json_ajv_available]} {
+      ts_json_validate $json "detached_settings-list"
+   } else {
+      ts_log_fine "ajv is not available on the master host, the schema validation is skipped"
+   }
+}
+
+#                                               max. column:     | #
+#****** qconf/qconf_sep_check() ******
+#  NAME
+#     qconf_sep_check - Display the processor list
+#
+#  SYNOPSIS
+#     qconf_sep_check { } - Call get_processor_list
+#
+#  FUNCTION
+#     Check basic functionality of qconf
+#
+#  SEE ALSO
+# sge_host/get_processor_list()
+#*******************************
+proc qconf_sep_check {} {
+   # Kept to a smoke test on purpose: the columns, the row count and the fact
+   # that the SUM line equals the sum of the rows are asserted in the gcs
+   # checktree, object/host/exec_host_processors. Repeating that here would make
+   # two places to maintain for one switch.
+   set procs {}
+   set ret [get_processor_list procs "" "" 0]
+
+   # header, separator, at least one host, separator, SUM
+   qconf_show_expect "-sep" $ret $procs 5
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_ss_check() ******
+#
+#  NAME
+#     qconf_ss_check - Display list of submit hosts
+#
+#  SYNOPSIS
+#     qconf_ss_check { } - Call get_submithost_list
+#
+#  FUNCTION
+#     Check basic functionality of qconf
+#
+#  SEE ALSO
+# sge_host/get_submithost_list()
+#*******************************
+proc qconf_ss_check {} {
+   global ts_config
+
+   set hosts {}
+   set ret [get_submithost_list hosts "" "" 0]
+   if {![qconf_show_expect "-ss" $ret $hosts 1]} {
+      return
+   }
+
+   # The master host is a submit host of every testsuite installation, and the
+   # suite submits from it, so its absence means the answer is not the submit
+   # host list.
+   set master [resolve_host $ts_config(master_host) 1]
+   if {[lsearch -exact $hosts $master] < 0} {
+      ts_log_severe "qconf -ss does not list the master host \"$master\": $hosts"
+   } else {
+      ts_log_fine "qconf -ss lists the master host, as expected"
+   }
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_add_show_mod_del_queue() ******
+#
+#  NAME
+#     qconf_add_show_mod_del_queue - Add, show modify and delete queue "qconf_queue.q"
+#
+#  SYNOPSIS
+#     qconf_add_show_mod_del_queue { } - Call add_queue qconf_queue.q $ts_config(master_host) new_queue
+#                                then   "qconf -sq qconf_queue.q" to show new queue
+#                                Use "qconf -M(m)q queue qname qconf_queue.q"
+#                                Also use "qconf -purge queue qname qconf_queue.q"
+#                                Then clean up with "qconf -dq qconf_queue.q"
+#
+#  FUNCTION
+#     Check basic functionality of qconf
+#
+#  SEE ALSO
+#
+# sge_queue/add_queue()
+# sge_procedures/get_qconf_show_list()
+# sge_procedures/get_qconf_show_list_error()
+#*******************************
+proc qconf_add_show_mod_del_queue {} {
+   global ts_config env
+   global CHECK_USER
+
+   # First add queue "qconf_queue.q". Set the new name to "qconf_queue.q,
+   # host to $host
+
+   set host [host_conf_get_suited_hosts]
+   ts_log_fine "Adding queue qconf_queue.q ..."
+   add_queue qconf_queue.q $host new_queue
+
+   #Now test for qconf -sq queue@host
+   #qconf -sq q@host | grep complex_values should show NONE
+   set qconf_qinst "qconf_queue.q@$host"
+   ts_log_fine "Testing qconf -sq `$qconf_qinst'..."
+   set result [start_sge_bin "qconf" "-sq $qconf_qinst"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qconf -sq $qconf_qinst failed:\n$result"
+      return
+   }
+
+   # split each line as listelement
+   set op_rows [split $result "\n"]
+
+   #test if the complex_values attrib has any value!
+   foreach elem $op_rows {
+       if {[string first "complex_values" $elem] >=0} {
+          ts_log_fine "qconf -sq retured $elem"
+ 			if {[string last "NONE" $elem] >=0} {
+ 				ts_log_fine "qconf -sq queue@host successfull"
+ 			} else {
+            ts_log_severe "qconf -sq queue@host should have output NONE for complex_values, but output was:\n$result"
+ 			}
+ 			break
+ 		}
+   }
+
+   # Now do positive test on qconf -sql
+   ts_log_fine "Positive test of qconf -sql ..."
+   set result [get_queue_list queue_list]
+
+   if {$result == 0} {
+      ts_log_fine "qconf -sql succeded"
+   } else {
+      ts_log_fine "qconf -sql succeded" ;# error raised in get_queue_list
+   }
+
+   # Now modify queue qconf_queue.q
+   set new_queue(seq_no)  "2"
+   ts_log_fine "Modifying information for qconf_queue.q ..."
+   set result [mod_queue "qconf_queue.q" "" new_queue]
+
+   if {$result == 0} {
+      ts_log_fine "qconf -Mq succeded"
+   } else {
+      ts_log_fine "result is $result" ;# error raised in mod_queue
+   }
+
+   # Now modify queue qconf_queue.q slow
+   set new_queue(seq_no)  "1"
+   ts_log_fine "Modifying information for qconf_queue.q slow..."
+   set result [mod_queue "qconf_queue.q" "" new_queue 0]
+
+   if {$result == 0} {
+      ts_log_fine "qconf -mq succeded"
+   } else {
+      ts_log_fine "result is $result" ;# error raised in mod_queue
+   }
+
+   #  Now try to modify a invalid seq. no
+   set new_queue(seq_no) "-1"
+   ts_log_fine "Negative test of qconf -Mq qconf_queue.q, seq.  number..."
+   set result [mod_queue "qconf_queue.q" "" new_queue 1  $host $CHECK_USER 0]
+
+   if {$result < 0} {
+      ts_log_fine "qconf -Mq wrong_project failed successfully"
+   } else {
+      # handle_sge_errors will retun -999 due to multiple line
+      # response from qconf. See IZ 1982
+      ts_log_severe "mod_queue with invalid sequence number should have failed, but exit code (from handle_sge_errors) was $result"
+   }
+
+   # Now clear queue "qconf_queue.q"
+   ts_log_fine "Clearing queue qconf_queue.q ... - "
+   set result [clear_queue "qconf_queue.q" cq_output]
+
+   if {$result == 0} {
+      ts_log_fine "OK"
+   } else {
+      ts_log_fine "failed" ;# error raised in clear_queue
+   }
+
+   # Now try to clear it again!
+   ts_log_fine "Clearing queue qconf_queue.q again... - "
+   set result [clear_queue "qconf_queue.q" cq_output]
+
+   if {$result == 0} {
+      ts_log_fine "OK"
+   } else {
+      ts_log_fine "failed" ;# error raised in clear_queue
+   }
+
+   #  Now try to clear a non-existing queue, "wrong_queue.q"
+   ts_log_fine "Negative test of qconf -cq wrong_queue.q ... - "
+   set result [clear_queue "wrong_queue.q" cq_output $host $CHECK_USER 0]
+
+   if {$result == -1} {
+      ts_log_fine "OK"
+   } else {
+      ts_log_severe "clear_queue with non existing queue name should have failed, but exit code (from handle_sge_errors) was $result"
+   }
+
+   # Now delete queue "qconf_queue.q"
+   ts_log_fine "Positive test of qconf -dq qconf_queue.q... -"
+   set result [del_queue "qconf_queue.q" $host 1 1]
+
+   if {$result == 0} {
+      ts_log_fine "OK"
+   } else {
+      ts_log_fine "failed" ;# error raised in del_queue
+   }
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_add_show_delete_host() ******
+#
+#  NAME
+#     qconf_add_show_delete_host - Add, show and delete host execd_nodes 1
+#
+#  SYNOPSIS
+#     qconf_add_show_delete_host { } - Call "qconf -dh execd_host "
+#	                         Show it with "qconf -sh"
+#                                Then add it ack with "qconf -ah execd_host"
+#                                Try to add it again
+#                                Show it with "qconf -sh"
+#
+#  FUNCTION
+#     Check basic functionality of qconf
+#
+#  SEE ALSO
+#
+# sge_procedures/get_qconf_show_list()
+# sge_procedures/get_qconf_show_list_error()
+#*******************************
+proc qconf_add_show_delete_host {} {
+   global ts_config env CHECK_ACTUAL_TEST_PATH
+   global CHECK_USER
+
+   set hosts [host_conf_get_suited_hosts 2]
+   set host       [lindex $hosts 0]
+   set other_host [lindex $hosts 1]
+
+
+   # First delete host $other_host.
+   ts_log_fine "Positive test of qconf -dh $other_host...\n"
+   set result1 [del_adminhost $other_host]
+
+   if { ( $result1 == 0 ) } {
+      ts_log_fine "qconf -dh $other_host succeded"
+   } else {
+      ts_log_fine "result is $result1"
+   }
+
+   # Try deleting $other_host again
+   ts_log_fine "Negative test of qconf -dh  $other_host...\n"
+   set result4 [del_adminhost $other_host $host $CHECK_USER 0]
+
+   if { ( $result4 == -1 ) } {
+      ts_log_fine "qconf -dh $other_host again succeded"
+   } else {
+      ts_log_fine "result is $result4"
+   }
+
+   # Now show admin hosts
+   ts_log_fine "Positive test of qconf -sh  $other_host...\n"
+   set result3 [get_adminhost_list]
+
+   if { ( $result3 == 0 ) } {
+      ts_log_fine "qconf -sh succeded"
+   } else {
+      ts_log_fine "result is $result3"
+   }
+
+
+ # Now add back $other_host
+   ts_log_fine "Positive test of qconf -ah  $other_host...\n"
+   set result5 [add_adminhost $other_host]
+
+   if { ( $result5 == 0 ) } {
+      ts_log_fine "qconf -ah $other_host succeded"
+   } else {
+      ts_log_fine "result is $result5"
+   }
+
+   # Now try adding it again
+   ts_log_fine "Negative test of qconf -ah $other_host ...\n"
+
+   set result6 [add_adminhost $other_host]
+
+   if { ( $result6 == 0 ) } {
+      ts_log_fine "qconf -ah $other_host again succeded"
+   } else {
+      ts_log_fine "result is $result6"
+   }
+}
+
+## @brief Add, modify, replace and delete attributes of a temporary queue with the qconf attribute switches
+#
+# Creates the queue qconf_queue.q, changes its attributes with -aattr/-Aattr, -mattr/-Mattr, -rattr/-Rattr and
+# -dattr/-Dattr, tries the switches with an attribute that does not exist and checks that -dattr is refused for
+# slots, which holds a single value (CS-3720, from 9.1.10 on; before, it sets the value), then deletes the queue.
+#
+# @return nothing
+# @see get_attr
+# @see mod_attr
+proc qconf_add_delete_modify_replace_attr {} {
+   global ts_config env
+   global CHECK_USER
+
+   set queue_name "qconf_queue.q"
+   set host [host_conf_get_suited_hosts]
+
+   # First create the queue
+   ts_log_fine "Create  queue $queue_name ...\n"
+   set result0 [add_queue $queue_name $host new_queue]
+
+   if { ( $result0 == 0 ) } {
+      ts_log_fine "qconf -aq  $queue_name succeded"
+   } else {
+      ts_log_fine "result is $result0"
+   }
+
+   # Now test if qconf rejects an empty file for Mattr
+   set obj_spec "queue"
+   set attr_name ""
+   set val ""
+   set target [get_queue_instance $queue_name $host]
+
+   ts_log_fine "Try fast add with empty file ..."
+   set result01 [mod_attr  $obj_spec $attr_name $val $target 1 $host $CHECK_USER 0]
+
+   if {$result01 != -2} {
+      ts_log_fine "Negative test qconf -Mattr <emptyfile> Failed! $result01"
+   } else {
+      ts_log_fine "Negative test:qconf -Mattr <emptyfile> Success!"
+   }
+
+   # Now modify attribute slots for obj_spec queue: -mattr queue slots 0
+   set attr_name "slots"
+   set val "1"
+
+   ts_log_fine "Modify $obj_spec  $attr_name  ..."
+   set result01 [mod_attr  $obj_spec $attr_name $val $target]
+
+   if { ( $result01 == 0 ) } {
+      ts_log_fine "qconf -Mattr succeded"
+   } else {
+      ts_log_fine "result is $result01"
+   }
+
+   # Now modify non-existent attribute stuff
+   set attr_name "stuff"
+   set val "100"
+
+   ts_log_fine "Modify $obj_spec  $attr_name  ..."
+   set result02 [mod_attr  $obj_spec $attr_name $val $target 1 $host $CHECK_USER 0]
+
+   if { ( $result02 == -1 ) } {
+      ts_log_fine "qconf -Mattr with wrong attribute succeded"
+   } else {
+      # handle_sge_errors will retun -999 due to multiple line
+      # response from qconf. See IZ 1966
+      ts_log_fine "result is $result02"
+   }
+
+   # Now modify its attribute from CLI
+   set attr_name "slots"
+   set val "1"
+   ts_log_fine "Modify $obj_spec $attr_name from CLI ...\n"
+   set result02 [mod_attr  $obj_spec $attr_name $val $target 0]
+
+   if { ( $result02 == 0 ) } {
+      ts_log_fine "qconf -mattr succeded"
+   } else {
+      ts_log_fine "result is $result02"
+   }
+
+  # Now modify its attribute from CLI wrongly
+   set attr_name "stuff"
+   set val "200"
+   ts_log_fine "Modify $obj_spec $attr_name from CLI wrongly ...\n"
+   set result03 [mod_attr  $obj_spec $attr_name $val $target 0 $host $CHECK_USER 0]
+
+   if { ( $result03 == -1 ) } {
+      ts_log_fine "qconf -mattr wrongly succeded"
+   } else {
+      ts_log_fine "result is $result03"
+   }
+
+   # Now show these attributes
+   set attr_name "slots"
+   set val "0"
+   ts_log_fine "Show $obj_spec  $attr_name  ..."
+   set result03 [get_attr $obj_spec $attr_name $target]
+
+   if { ( $result03 == 0 ) } {
+      ts_log_fine "qconf -sobjl succeded"
+   } else {
+      ts_log_fine "result is $result03"
+   }
+
+   # Now replace attribute slots for obj_spec queue: -Rattr queue slots 0
+   ts_log_fine "Replace $obj_spec  $attr_name  ..."
+   set result04 [replace_attr  $obj_spec $attr_name $val $target]
+
+   if { ( $result04 == 0 ) } {
+      ts_log_fine "qconf -Rattr succeded"
+   } else {
+      ts_log_fine "result is $result04"
+   }
+
+   # Now try to add wrong stuff
+   set attr_name "stuff"
+   set val "100"
+   ts_log_fine "Add $obj_spec  $attr_name  slow..."
+   set result21 [add_attr  $obj_spec $attr_name $val $target 0 $host $CHECK_USER 0]
+
+   if { ( $result21 == -1 ) } {
+      ts_log_fine "qconf -aattr wrongly succeded"
+   } else {
+      ts_log_fine "result is $result21"
+   }
+
+   # Now try to add wrong stuff fast
+   ts_log_fine "Add $obj_spec  $attr_name  fast..."
+   set result22 [add_attr  $obj_spec $attr_name $val $target 1 $host $CHECK_USER 0]
+
+   if { ( $result22 == -1 ) } {
+      ts_log_fine "qconf -Aattr wrongly succeded"
+   } else {
+      # handle_sge_errors will retun -999 due to multiple line
+      # response from qconf. See IZ 1966
+      ts_log_fine "result is $result22"
+   }
+
+   # Now replace non-existent attribute stuff
+   set attr_name "stuff"
+   set val "100"
+
+   ts_log_fine "Replace $obj_spec  $attr_name  slow..."
+   set result31 [replace_attr  $obj_spec $attr_name $val $target 0 $host $CHECK_USER 0]
+
+   if { ( $result31 == -1 ) } {
+      ts_log_fine "qconf -rattr wrongly succeded"
+   } else {
+      ts_log_fine "result is $result31"
+   }
+
+   # Now replace non-existent attribute stuff from file
+
+   ts_log_fine "Replace $obj_spec  $attr_name from file  ..."
+   set result32 [replace_attr  $obj_spec $attr_name $val $target 1 $host $CHECK_USER 0]
+
+   if { ( $result32 == -1 ) } {
+      ts_log_fine "qconf -Rattr wrongly succeded"
+   } else {
+      # handle_sge_errors will retun -999 due to multiple line
+      # response from qconf. See IZ 1966
+      ts_log_fine "result is $result32"
+   }
+
+   # Now try to delete non-existant stuff
+   ts_log_fine "Delete  attr  $attr_name  slow..."
+   set result31 [del_attr  $obj_spec $attr_name $val $target 0 $host $CHECK_USER 0]
+
+   if { ( $result31 == -1 ) } {
+      ts_log_fine "qconf -dattr wrongly succeded"
+   } else {
+      ts_log_fine "result is $result31"
+   }
+
+   # Now try to delete non-existant stuff fast
+   ts_log_fine "Delete  attr  $attr_name  fast..."
+   set result32 [del_attr  $obj_spec $attr_name $val $target 1 $host $CHECK_USER 0]
+
+   if { ( $result32 == -1 ) } {
+      ts_log_fine "qconf -Dattr wrongly succeded"
+   } else {
+      # handle_sge_errors will retun -999 due to multiple line
+      # response from qconf. See IZ 1966
+      ts_log_fine "result is $result32"
+   }
+
+   # -dattr on slots, which holds a single value, is refused (CS-3720, 9.1.10)
+   set attr_name "slots"
+   set val "1"
+   ts_log_fine "Delete attr $attr_name on $queue_name slow ...\n"
+   if {[is_version_in_range "9.1.10"]} {
+      set result22 [del_attr $obj_spec $attr_name $val $target 0 "" "" 0]
+
+      if {$result22 == 0} {
+         ts_log_severe "qconf -dattr $obj_spec $attr_name $val $target succeeded, expected it to be refused (CS-3720)"
+      } else {
+         ts_log_fine "qconf -dattr on $attr_name refused as expected, result is $result22"
+      }
+   } else {
+      set result22 [del_attr $obj_spec $attr_name $val $target 0]
+
+      if {$result22 == 0} {
+         ts_log_fine "qconf -dattr slow succeded"
+      } else {
+         ts_log_fine "result is $result22"
+      }
+   }
+
+   # Now delete queue
+
+   ts_log_fine "Delete queue $queue_name ..."
+   set result4 [del_queue  $queue_name $host 1]
+
+   if { ( $result4  == 0 )} {
+      ts_log_fine "qconf -dq $queue_name succeded"
+   } else {
+      ts_log_fine "result is $result4"
+   }
+}
+
+###
+# @brief qconf -Me / -me: modify an execution host
+#
+# Both writers of the exec host, each asserted twice: the attribute has to carry
+# the new value after a write that reported success, and it has to carry the old
+# one after a write that was refused. The refusal is produced by naming a project
+# that does not exist, which qmaster rejects in host_mod() - the one error of
+# this path that is independent of how the client got there, and therefore the
+# one that is the same on every line the testsuite serves.
+#
+# The return codes are the ones set_exechost() maps: -1 for the file form, where
+# the denial is recognised by set_exechost_error(), and -3 for the editor form,
+# where handle_vi_edit() recognises it as the third expected message.
+#
+# The host is restored at the end. Before CS-2585 every branch of this check
+# only logged, so neither the writes nor the restore were ever asserted.
+#
+# @return none
+##
+proc qconf_modify_exechost {} {
+   global ts_config env
+   global CHECK_USER
+
+   set host [host_conf_get_suited_hosts]
+
+   # the state to restore at the end
+   if {[get_exechost old_values $host] != 0} {
+      ts_log_severe "could not read the configuration of exec host $host"
+      return
+   }
+
+   set my_project "qconf_test_prj"
+   if {[add_project $my_project] != 0} {
+      ts_log_severe "could not create project $my_project"
+      return
+   }
+
+   # 1 - the file form
+   set chgar(projects) $my_project
+   if {[mod_exechost chgar $host 1] != 0} {
+      ts_log_severe "qconf -Me $host failed for projects=$my_project"
+   }
+   if {[get_exechost current $host] == 0} {
+      qconf_assert_attr_value "qconf -Me" $host current projects $my_project
+   }
+   unset -nocomplain current
+
+   # 2 - the editor form, writing a different value so that the read back can
+   #     tell an applied write from one that was refused
+   set chgar(projects) "NONE"
+   if {[mod_exechost chgar $host 0] != 0} {
+      ts_log_severe "qconf -me $host failed for projects=NONE"
+   }
+   if {[get_exechost current $host] == 0} {
+      qconf_assert_attr_value "qconf -me" $host current projects "NONE"
+   }
+   unset -nocomplain current
+
+   # 3 - the file form with a project that does not exist: refused, and nothing
+   #     written
+   set chgar(projects) "qconf_wrong_prj"
+   set result [mod_exechost chgar $host 1 $host $CHECK_USER 0]
+   if {$result != -1} {
+      ts_log_severe "qconf -Me $host with an unknown project returned $result, expected -1 (the denial of host_mod())"
+   }
+   if {[get_exechost current $host] == 0} {
+      qconf_assert_attr_value "qconf -Me (refused)" $host current projects "NONE"
+   }
+   unset -nocomplain current
+
+   # 4 - the editor form, same case
+   set result [mod_exechost chgar $host 0 $host $CHECK_USER 0]
+   if {$result != -3} {
+      ts_log_severe "qconf -me $host with an unknown project returned $result, expected -3 (the denial of host_mod())"
+   }
+   if {[get_exechost current $host] == 0} {
+      qconf_assert_attr_value "qconf -me (refused)" $host current projects "NONE"
+   }
+   unset -nocomplain current
+
+   # 5 - restore, asserted: the host belongs to the cluster, not to this check
+   if {[mod_exechost old_values $host 0] != 0} {
+      ts_log_severe "could not restore the configuration of exec host $host"
+   }
+   if {[get_exechost current $host] == 0} {
+      qconf_assert_attr_value "restore" $host current projects $old_values(projects)
+   }
+   unset -nocomplain current
+
+   if {[del_project $my_project] != 0} {
+      ts_log_severe "qconf -dprj $my_project failed"
+   }
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_shgrp_tree_check() ******
+#
+#  NAME
+#     qconf_shgrp_tree_check - Display tree like structure of host group
+#
+#  SYNOPSIS
+#     qconf_shgrp_tree_check { } - Call get_shgrp_tree_error for group "@qconf_test"
+#
+#  FUNCTION
+#     Check basic functionality of qconf
+#
+#  SEE ALSO
+# sge_host.60/get_hostgroup_tree()
+# sge_host.60/get_hostgroup_tree_error()
+#*******************************
+proc qconf_shgrp_tree_check {} {
+   global ts_config env
+   global CHECK_USER
+
+   # First do a positive test
+   ts_log_fine "Positive test for qconf -shgrp_tree ...\n"
+   set result0 [get_hostgroup_tree "@qconf_test" ]
+
+   if { ( $result0 == 0 ) } {
+      ts_log_fine "qconf -shgrp_tree @qconf_test succeded"
+   } else {
+      ts_log_fine "result is $result0"
+   }
+
+   # next do a negative test
+   ts_log_fine "Negative test for qconf -shgrp_tree ...\n"
+   set result1 [get_hostgroup_tree "wrong_hostgroup" result $ts_config(master_host) $CHECK_USER 0]
+
+   if { ( $result1 == -1 ) } {
+      ts_log_fine "qconf -shgrp_tree wrong_hostgroup succeded"
+   } else {
+      ts_log_fine "result is $result1"
+   }
+}
+
+#                                                             max. column:     |
+#****** qconf/qconf_shgrp_resolved_check() ******
+#
+#  NAME
+#     qconf_shgrp_resolved_check - Display list of host group
+#
+#  SYNOPSIS
+#     qconf_shgrp_resolved_check { } - Call "qconf -shgrp_resolved @qconf_test"
+#                            Check that the output contains   "$ts_config(master_host)"
+#
+#  FUNCTION
+#     Check basic functionality of qconf
+#
+#  SEE ALSO
+# sge_host.60/get_hostgroup_resolved()
+# sge_host.60/get_hostgroup_resolved_error()
+#*******************************
+proc qconf_shgrp_resolved_check {} {
+   global ts_config env
+   global CHECK_USER
+
+   # First do a positive test
+   ts_log_fine "Positive test for qconf -shgrp_resolved ...\n"
+   set result0 [get_hostgroup_resolved "@qconf_test" ]
+   if { ( $result0 == 0 ) } {
+      ts_log_fine "qconf -shgrp_resolved @qconf_test  succeded"
+   } else {
+      ts_log_fine "result is $result0"
+   }
+
+   # next do a negative test
+   ts_log_fine "Negative test for qconf -shgrp_resolved ...\n"
+   set result1 [get_hostgroup_resolved "wrong_hostgroup" result $ts_config(master_host) $CHECK_USER 0]
+
+   if { ( $result1 == -1 ) } {
+      ts_log_fine "qconf -shgrp_resolved wrong_hostgroup succeded"
+   } else {
+      ts_log_fine "result is $result1"
+   }
+}
+
+#****** qconf/check.60.exp/qconf_modify_hostgroup() ******
+#  NAME
+#     qconf_modify_hostgroup - Modify host group
+#
+#  SYNOPSIS
+#     qconf_modify_hostgroup { } - Call mod_hostgroup to modify hsot group
+#                         from CLI or file
+#
+#  FUNCTION
+#     Check basic functionality of qconf
+#
+#  SEE ALSO
+# sge_host/get_processor_list()
+#*******************************
+proc qconf_modify_hostgroup {} {
+   global ts_config env
+   global CHECK_USER
+
+   set host [host_conf_get_suited_hosts]
+
+   # Now modify the host list
+   ts_log_fine "Modify host group  @qconf_test  from file ...\n"
+   set chgar(hostlist) "$host"
+   set result1 [mod_hostgroup "@qconf_test" chgar]
+
+   if { ( $result1 == 0 ) } {
+      ts_log_fine "qconf -Mhgrp succeded\n"
+   } else {
+      ts_log_fine "result is $result1"
+   }
+
+   # Now do it with a wrong parameter
+   ts_log_fine "Modify host group  @qconf_test wrongly from file ...\n"
+   set chgar(stuff) "$host"
+   set result11 [mod_hostgroup "@qconf_test" chgar 1 $host $CHECK_USER 0]
+
+   if { ( $result11 == -1 ) } {
+      ts_log_fine "qconf -Mhgrp failed  correctly\n"
+   } else {
+      # See IZ 1968 on why this does not fail as expected
+      ts_log_fine "result is $result11"
+   }
+
+    # Now do it with a wrong parameter again
+   ts_log_fine "Modify host group  @qconf_test wrongly from file  again...\n"
+   set chgar(hostlist) whatever
+   set result11 [mod_hostgroup "@qconf_test" chgar 1 $host $CHECK_USER 0]
+
+   if { ( $result11 == -3 ) } {
+      ts_log_fine "qconf -Mhgrp failed  correctly again \n"
+   } else {
+      # See IZ 1968 on why this does not fail as expected
+      ts_log_fine "result is $result11"
+   }
+
+   # Now do it from CLI with wrong param again
+   set chgar(hostlist) "stuff"
+   ts_log_fine "Modify host group  @qconf_test  wrongly from CLI again...\n"
+   set result21 [mod_hostgroup "@qconf_test" chgar 0 $host $CHECK_USER 0]
+
+   if { ( $result21 == -3 ) } {
+      ts_log_fine "qconf -mhgrp failed  correctly\n"
+   } else {
+      ts_log_fine "result is $result21"
+   }
+}
+
+#                                                             max. column:     |
+#****** qconf/check.exp.60/qconf_purge_queue() ******
+#
+#  NAME
+#     qconf_purge_queue - Purge queue "qconf_queue.q"
+#
+#  SYNOPSIS
+#     qconf_purge_queue { } - Call add_queue qconf_queue.q $ts_config(master_host) new_queue
+#                             Use "qconf -purge queue qname qconf_queue.q"
+#                             Then clean up with "qconf -dq qconf_queue.q"
+#
+#  FUNCTION
+#     Check basic functionality of qconf
+#
+#  SEE ALSO
+#
+# sge_queue/add_queue()
+# sge_procedures/get_qconf_show_list()
+# sge_procedures/get_qconf_show_list_error()
+#*******************************
+proc qconf_purge_queue {} {
+   global ts_config
+   global CHECK_USER
+
+   # add a test queue
+   set host [host_conf_get_suited_hosts]
+   set new_queue(load_thresholds) "np_load_avg=10"
+   add_queue qconf_queue.q $host new_queue
+   set qi [get_queue_instance "qconf_queue.q" $host]
+
+   # negative test for the testsuite function - it shall only accept
+   # queue instances or queue domains
+   set ret [purge_queue "cluster_queue" "prolog" "" "" 0]
+   if {$ret != -5} {
+      ts_log_severe "purge_queue accepted a cluster queue name"
+   }
+
+   # negative test:
+   # purge without attribute name
+   set ret [purge_queue $qi "" "" "" 0]
+   if {$ret != -7} {
+      ts_log_severe "purge_queue accepted an empty string as attribute"
+   }
+
+   # negative test: qconf -purge from non admin host
+   set non_cluster_host [host_conf_get_non_cluster_host]
+   if {$non_cluster_host != ""} {
+      set ret [purge_queue $qi "load_thresholds" $non_cluster_host "" 0]
+      if {$ret == 0} {
+         ts_log_severe "qconf -purge from $non_cluster_host (non cluster host) should have failed"
+      }
+   }
+
+   # Now try load_thresholds for purge on a queue instance
+   # set queue instance specific value
+   mod_attr "queue" "load_thresholds" "load_avg=20" $qi
+   ts_log_fine "Positive test of qconf -purge load_thresholds ...\n"
+   set result [purge_queue $qi "load_thresholds"]
+   if {$result == 0} {
+      ts_log_fine "qconf -purge queue load_thresholds qconf_queue.q succeded"
+   } else {
+      ts_log_fine "result is $result"
+   }
+
+   # negative test - purging it a second time may not work
+   set result [purge_queue $qi "load_thresholds" "" "" 0]
+   if {$result == -2} {
+      ts_log_fine "qconf -purge queue load_thresholds second call failed as expected"
+   } else {
+      ts_log_severe "qconf -purge for the second time on the same attribute should have failed"
+   }
+
+   # Now try load_thresholds for purge on a queue domain
+   # set queue domain specific value
+   mod_attr "queue" "load_thresholds" "load_avg=20" "qconf_queue.q@@qconf_test"
+   ts_log_fine "Positive test of qconf -purge load_thresholds ...\n"
+   set result [purge_queue "qconf_queue.q@@qconf_test" "load_thresholds"]
+   if {$result == 0} {
+      ts_log_fine "qconf -purge queue load_thresholds qconf_queue.q@@qconf_test succeded"
+   } else {
+      ts_log_fine "result is $result"
+   }
+
+   # negative test - purging it a second time may not work
+   set result [purge_queue "qconf_queue.q@@qconf_test" "load_thresholds" "" "" 0]
+   if {$result == -2} {
+      ts_log_fine "qconf -purge queue load_thresholds second call failed as expected"
+   } else {
+      ts_log_severe "qconf -purge for the second time on the same attribute should have failed"
+   }
+
+   # Now purge queue "wrong_queue.q"
+   ts_log_fine "Negative test of qconf -purge load_thresholds...\n"
+   set result [purge_queue [get_queue_instance "wrong_queue.q" $host] "load_thresholds" "" "" 0]
+   if {$result == -1} {
+      ts_log_fine "qconf -purge queue load_thresholds wrong_queue.q failed as expected"
+   } else {
+      ts_log_severe "qconf -purge with a wrong queue didn't fail"
+   }
+
+   # Now purge wrong queue domain
+   # it doesn't complain about the hostgroup not existing, but about not finding the value
+   ts_log_fine "Negative test of qconf -purge load_thresholds...\n"
+   set result [purge_queue "qconf_queue.q@@non_existing_hgroup" "load_thresholds" "" "" 0]
+   if {$result == -2} {
+      ts_log_fine "qconf -purge queue load_thresholds wrong_queue.q failed as expected"
+   } else {
+      ts_log_severe "qconf -purge with a wrong queue didn't fail"
+   }
+
+
+   # Now delete queue "qconf_queue.q"
+   ts_log_fine "Positive test of qconf -dq qconf_queue.q...\n"
+   set result [del_queue "qconf_queue.q" $host 1]
+
+   if {$result == 0} {
+      ts_log_fine "qconf -dq qconf_queue.q succeded"
+   } else {
+      ts_log_fine "result is $result"
+   }
+}
+
+## @brief delete a live execution host with qconf -de and add it again
+#
+# A host cannot be deleted while a host group lists it, so it is removed from
+# the test host group @qconf_test and from @allhosts first; only @allhosts gets
+# it back afterwards. Without @allhosts (CS-2749) the host is also a member of
+# the system maintained @exec_hosts, which follows the execution host list by
+# itself and does not block the deletion.
+#
+# @return nothing, errors are reported with ts_log_severe
+proc qconf_de_check {} {
+   global ts_config
+   global CHECK_PRODUCT_TYPE CHECK_USER CHECK
+   ts_log_fine "testing qconf -de ..."
+
+   # Setup
+   set execd [host_conf_get_suited_hosts]
+   set arch [resolve_arch $ts_config(master_host)]
+
+   ts_log_fine "using execd host $execd"
+
+   # the tmp_file is automatically removed from testsuite
+   set tmp_file [get_tmp_file_name]
+   set result [start_sge_bin "qconf" "-se $execd | grep -v load_values | grep -v processors > $tmp_file" $ts_config(master_host) $CHECK_USER]
+   if { $prg_exit_state != 0 } {
+      ts_log_severe "could not store execd config: $result"
+   }
+   ts_log_fine "tmp file is: $tmp_file"
+   set has_allhosts [ge_has_feature "allhosts-hostgroup"]
+   if {$has_allhosts} {
+      set hgroups "@allhosts @qconf_test"
+   } else {
+      set hgroups "@qconf_test"
+   }
+   ts_log_fine "doing qconf -dattr hostgroup hostlist $execd $hgroups:"
+   set result [start_sge_bin "qconf" "-dattr hostgroup hostlist $execd $hgroups" $ts_config(master_host) $CHECK_USER]
+   ts_log_fine $result
+
+   if { $prg_exit_state != 0 } {
+      ts_log_severe "could not remove host from hostgroup(s) $hgroups: $result"
+   }
+
+
+   # Test
+   ts_log_fine "doing qconf -de $execd"
+   set result [start_sge_bin "qconf" "-de $execd" $ts_config(master_host) $CHECK_USER]
+   ts_log_fine $result
+
+   set EXEC_HOST_REMOVED [translate $ts_config(master_host) 1 0 0 [sge_macro MSG_SGETEXT_REMOVEDFROMLIST_SSSS] $CHECK_USER [resolve_host $ts_config(master_host) 1] [resolve_host $execd 1] "execution host"]
+
+   ts_log_fine "looking for : \"$EXEC_HOST_REMOVED\""
+   ts_log_fine "answer was  : \"$result\""
+
+   if { [ string match "*$EXEC_HOST_REMOVED*" $result ] == 0 } {
+      ts_log_severe "could not delete live execd: $result\nBug 1269: qconf -de still crashes qmaster"
+   }
+   ts_log_fine "removed execd $execd from cluster"
+
+   ts_log_fine "doing qconf -Ae $tmp_file"
+   set result [start_sge_bin "qconf" "-Ae $tmp_file" $ts_config(master_host) $CHECK_USER]
+   ts_log_fine $result
+
+   if {$has_allhosts} {
+      ts_log_fine "doing qconf -aattr hostgroup hostlist $execd @allhosts"
+      set result [start_sge_bin "qconf" "-aattr hostgroup hostlist $execd @allhosts" $ts_config(master_host) $CHECK_USER]
+      ts_log_fine $result
+   }
+
+   ts_log_fine "added execd $execd to cluster"
+}
+
+############# qconf/qconf_issue_2445() *********************************************
+#  NAME
+#     issue_2383() -- test qconf -mq with wrong shell path
+#
+#  SYNOPSIS
+#     issue_2445 { }
+#
+#  FUNCTION
+#     Test adding wrong shell path with qconf -mq
+#
+#     The shell path is defined as
+#     shell  NONE
+#     so it is wrong the urgency value. It is a negative test.
+#     The install should report message MSG_CQUEUE_UNKNOWNSHELL_S
+#
+#     We also test that a job submitted with -S NONE goes into Eqw state.
+#*******************************************************************************
+proc qconf_issue_2445 {} {
+   global ts_config
+
+   # Try to modify shell setting to "NONE" via "qconf -mq test_queue.q"
+   # set shell to "NONE"
+   set change_array(shell) "NONE"
+   set result [mod_queue test_queue.q "" change_array 1 "" "" 0]
+
+   # check that we get the correct error message MSG_CENTRY_NULL_URGENCY
+   if {$result == 0} {
+      ts_log_severe "qconf -mq test for IZ 2445 failed.\nExpected qconf to fail, but got result:\n$result"
+   } else {
+      ts_log_fine "qconf -mq test for IZ 2445 passed"
+   }
+
+   # Submit now job with -S NONE. Check that it goes in Error state.
+   # With Cluster Scheduler 9.0.0 we have shell_start_mode unix_behavior as default
+   # where the shell is read out of the script => submit the job as binary job
+   set job_opts "-o /dev/null -e /dev/null"
+   if {[is_version_in_range "9.0.0"]} {
+      append job_opts " -b y"
+   }
+   append job_opts " -S NONE"
+   set sleep_t 30
+   set t_cmd "$ts_config(product_root)/examples/jobs/sleeper.sh $sleep_t"
+   set t_qsub_arguments "$job_opts $t_cmd"
+   set job_id [submit_job $t_qsub_arguments]
+
+   wait_for_job_state $job_id "Eqw" 60
+
+   set E_state_ok 0
+   set job_state [get_job_state $job_id]
+   if {[string compare $job_state "Eqw"] == 0} {
+      set E_state_ok 1
+   }
+
+   if {$E_state_ok != 1} {
+      ts_log_config  "Job did not switch into E state in qsub -S NONE scenario. E_state_ok was $E_state_ok, job_state was $job_state."
+   } else {
+      ts_log_fine  "qsub -S NONE negative test for IZ 2445 passed"
+   }
+
+   delete_job $job_id
+}
