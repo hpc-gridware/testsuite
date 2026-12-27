@@ -35,7 +35,7 @@ global check_root_access_needs
 global check_version_range
 
 set check_root_access_needs "no"
-set check_version_range "9.2.0"
+set check_version_range "9.1.10"
 
 # define test's name and run level descriptions
 set check_name            "cs3723"
@@ -78,8 +78,11 @@ proc cs3723_setup {} {
 proc cs3723_cleanup {} {
    global cs3723_host cs3723_saved
 
-   foreach role {cs3723_r3 cs3723_r2 cs3723_r1} {
-      start_sge_bin "qconf" "-drole $role"
+   # roles exist from 9.2.0 on
+   if {[is_version_in_range "9.2.0"]} {
+      foreach role {cs3723_r3 cs3723_r2 cs3723_r1} {
+         start_sge_bin "qconf" "-drole $role"
+      }
    }
    start_sge_bin "qconf" "-dp cs3723_pe"
    foreach attr {user_lists xuser_lists projects xprojects} {
@@ -193,8 +196,14 @@ proc cs3723_exechost_rattr {} {
 
 ## @brief A role added from a file takes comma separated access lists and parent roles
 #
+# Roles exist from 9.2.0 on; before, there is nothing to check.
+#
 # @return nothing
 proc cs3723_role_file {} {
+   if {![is_version_in_range "9.2.0"]} {
+      ts_log_fine "no roles before 9.2.0, nothing to check"
+      return
+   }
    foreach role {cs3723_r1 cs3723_r2} {
       set file [cs3723_file [list "name $role" "enabled TRUE" "user_list NONE" "parent_role_list NONE" \
                                  "perm_list NONE"]]

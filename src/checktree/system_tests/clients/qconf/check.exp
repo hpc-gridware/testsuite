@@ -2393,7 +2393,7 @@ proc qconf_add_delete_modify_calendar {} {
 #
 # Creates the queue qconf_queue.q, changes its attributes with -aattr/-Aattr, -mattr/-Mattr, -rattr/-Rattr and
 # -dattr/-Dattr, tries the switches with an attribute that does not exist and checks that -dattr is refused for
-# slots, which holds a single value (CS-3720), then deletes the queue.
+# slots, which holds a single value (CS-3720, from 9.1.10 on; before, it sets the value), then deletes the queue.
 #
 # @return nothing
 # @see get_attr
@@ -2576,16 +2576,26 @@ proc qconf_add_delete_modify_replace_attr {} {
       ts_log_fine "result is $result32"
    }
 
-   # -dattr on slots, which holds a single value, is refused (CS-3720)
+   # -dattr on slots, which holds a single value, is refused (CS-3720, 9.1.10)
    set attr_name "slots"
    set val "1"
    ts_log_fine "Delete attr $attr_name on $queue_name slow ...\n"
-   set result22 [del_attr $obj_spec $attr_name $val $target 0 "" "" 0]
+   if {[is_version_in_range "9.1.10"]} {
+      set result22 [del_attr $obj_spec $attr_name $val $target 0 "" "" 0]
 
-   if {$result22 == 0} {
-      ts_log_severe "qconf -dattr $obj_spec $attr_name $val $target succeeded, expected it to be refused (CS-3720)"
+      if {$result22 == 0} {
+         ts_log_severe "qconf -dattr $obj_spec $attr_name $val $target succeeded, expected it to be refused (CS-3720)"
+      } else {
+         ts_log_fine "qconf -dattr on $attr_name refused as expected, result is $result22"
+      }
    } else {
-      ts_log_fine "qconf -dattr on $attr_name refused as expected, result is $result22"
+      set result22 [del_attr $obj_spec $attr_name $val $target 0]
+
+      if {$result22 == 0} {
+         ts_log_fine "qconf -dattr slow succeded"
+      } else {
+         ts_log_fine "result is $result22"
+      }
    }
 
    # Now delete queue

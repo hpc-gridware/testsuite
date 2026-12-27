@@ -26,9 +26,10 @@
 # A share tree node refers to a project when a project of its name exists, otherwise to a user
 # (ocs::ShareTree::set_node_project_flag()).
 #
-# Since CS-3716 qmaster refuses a user named like a project and the other way round, so the user
-# "foo" of the original case can no longer be created next to the project "foo". The check
-# verifies that it is refused and that the project node still protects its project.
+# Since CS-3716 (9.1.10, 9.2.0) qmaster refuses a user named like a project and the other way round, so
+# the user "foo" of the original case can no longer be created next to the project "foo". From there on
+# the check verifies that it is refused and that the project node still protects its project; before,
+# it creates the user and verifies that it can be deleted.
 
 # define global variable in this namespace
 global check_name
@@ -61,7 +62,8 @@ lappend check_functions "issue_3516_user_leaf_in_project"
 ## @brief create the users and projects and a share tree referencing some of them
 #
 # Share tree: project node "cs3516foo" (a leaf) and project node "cs3516prj" with the user leaf
-# "cs3516usr". A user "cs3516foo" cannot exist next to the project since CS-3716.
+# "cs3516usr". A user "cs3516foo" cannot exist next to the project since CS-3716 (9.1.10), before it
+# is created and not referenced by the share tree.
 #
 # @return 0 on success, 99 if the cluster runs without share tree support, -1 if the share tree
 #         could not be created
@@ -74,7 +76,11 @@ proc issue_3516_setup {} {
       return 99
    }
 
-   set issue_3516_users {cs3516usr}
+   if {[is_version_in_range "9.1.10"]} {
+      set issue_3516_users {cs3516usr}
+   } else {
+      set issue_3516_users {cs3516foo cs3516usr}
+   }
    set issue_3516_projects {cs3516foo cs3516prj}
 
    foreach user $issue_3516_users {
@@ -195,11 +201,16 @@ proc issue_3516_delete {type name {expect_ok -1}} {
 ## @brief a project node "foo" protects project "foo"; a user "foo" cannot be added next to it
 #
 # The delete of the project is refused because of the share tree. Adding a user of the project's
-# name is refused since CS-3716, so the user of the original case does not exist.
+# name is refused since CS-3716 (9.1.10), so the user of the original case does not exist; before,
+# the user exists and can be deleted.
 #
 # @return nothing
 proc issue_3516_project_node_same_name {} {
    if {[issue_3516_delete "project" "cs3516foo" 0] != 0} {
+      return
+   }
+   if {![is_version_in_range "9.1.10"]} {
+      issue_3516_delete "user" "cs3516foo" 1
       return
    }
    set user_file [get_tmp_file_name]
