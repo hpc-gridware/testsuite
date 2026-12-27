@@ -88,6 +88,7 @@ set check_cleanup_function  sharetree_usage_booking_cleanup
 
 set check_functions {}
 lappend check_functions "usage_booked_after_finish"
+lappend check_functions "usage_kept_on_modify"
 
 # -------- setup / cleanup ---------------------------------------------------------
 
@@ -306,4 +307,73 @@ proc usage_booked_after_finish {} {
    if {$up4 < $up_floor} {
       ts_log_severe "expected UPP_ to be summed (not decayed): up2=$up2, up4=$up4, expected up4 >= $up_floor"
    }
+}
+
+## @brief Modifying a project or user with qconf must keep its share tree usage (CS-3728)
+#
+# qconf -sprj and -suser do not show the usage fields, so the text that goes back with
+# -Mprj/-mprj/-Muser/-muser does not carry them either. Before CS-3728 qmaster took the
+# missing usage as empty and reset the accumulated usage of the object (PR_usage, UU_usage
+# and the per project usage of a user, UU_project). The check books usage on all three
+# leaves, changes oticket through the file and through the editor variant of each switch,
+# and expects the usage of every node to be unchanged.
+#
+# @return nothing, failures are logged with ts_log_severe
+proc usage_kept_on_modify {} {
+   global CHECK_USER
+   global sharetree_usage_booking_project
+
+   if {![is_version_in_range "9.1.10"]} {
+      ts_log_fine "the usage reset on modify (CS-3728) is fixed in 9.1.10 and higher only"
+      return
+   }
+
+   set nodes [list "/$CHECK_USER" "/$sharetree_usage_booking_project" \
+                   "/$sharetree_usage_booking_project/$CHECK_USER"]
+
+   # fast_add 1 is qconf -Mprj / -Muser, fast_add 0 the editor variant -mprj / -muser; each variant
+   # books fresh usage first, so that its verdict does not depend on the other one
+   set oticket 10
+   foreach fast {1 0} {
+      # usage on the user leaf (job without project) and on the project and user-under-project leaves
+      if {[sharetree_usage_booking_run_one] != 0} {
+         return
+      }
+      if {[sharetree_usage_booking_run_one $sharetree_usage_booking_project] != 0} {
+         return
+      }
+      foreach node $nodes {
+         set before($node) [sharetree_usage_booking_cpu $node]
+         if {$before($node) <= 0} {
+            ts_log_severe "expected usage on $node > 0 before the modify (fast_add $fast), got $before($node)"
+            return
+         }
+      }
+
+      incr oticket
+      set prj(oticket) $oticket
+      if {[mod_project $sharetree_usage_booking_project prj $fast] != 0} {
+         return
+      }
+      set usr(oticket) $oticket
+      if {[mod_user $CHECK_USER usr $fast] != 0} {
+         return
+      }
+      trigger_scheduling
+      sleep_for_seconds 3 "waiting for the modified objects to reach the share tree"
+
+      # halftime is 7200 hours, so decay during the check is far below the 5 % allowed
+      foreach node $nodes {
+         set after [sharetree_usage_booking_cpu $node]
+         ts_log_fine "fast_add $fast: usage on $node before $before($node), after $after"
+         if {$after < $before($node) * 0.95} {
+            ts_log_severe "usage on $node dropped from $before($node) to $after after modifying the project and the user (fast_add $fast)"
+         }
+      }
+   }
+
+   set prj(oticket) 0
+   mod_project $sharetree_usage_booking_project prj
+   set usr(oticket) 0
+   mod_user $CHECK_USER usr
 }
