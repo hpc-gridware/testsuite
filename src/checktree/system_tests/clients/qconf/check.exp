@@ -99,6 +99,7 @@ lappend check_functions "qconf_add_delete_manager" 	            ;# Add and delet
 lappend check_functions "qconf_add_show_mod_del_queue" 	        ;# Add, show, modify and delete queue "qconf_queue.q"
 lappend check_functions "qconf_add_show_delete_stnode"          ;# Add, show and delete share tree nodes
 lappend check_functions "qconf_create_modify_sharetree"         ;# create and modify a sharetree (qconf -Mstree)
+lappend check_functions "qconf_sharetree_file_order"            ;# share tree file: nodes in any order, wrong ids
 lappend check_functions "qconf_del_sharetree"                   ;# delete the whole sharetree (qconf -dstree)
 lappend check_functions "qconf_event_client"                    ;# Create, show and delete event clients
 lappend check_functions "qconf_add_delete_modify_calendar"	    ;# Add, delete and modify calendar
@@ -3164,6 +3165,143 @@ proc qconf_create_modify_sharetree {} {
 
    # delete a sharetree created due to errors in the permission check
    del_sharetree
+}
+
+## @brief Write a share tree file and load it with qconf -Mstree
+#
+# @param nodes list of nodes, each {id name type shares childnodes}, written in this order
+# @param output_var receives the output of qconf
+# @return the exit status of qconf
+#
+proc qconf_sharetree_file_load {nodes output_var} {
+   global prg_exit_state
+   upvar $output_var output
+
+   set tmp_filename [get_tmp_file_name]
+   set f [open $tmp_filename "w"]
+   foreach node $nodes {
+      lassign $node id name type shares childnodes
+      puts $f "id=$id"
+      puts $f "name=$name"
+      puts $f "type=$type"
+      puts $f "shares=$shares"
+      puts $f "childnodes=$childnodes"
+   }
+   close $f
+
+   set output [start_sge_bin "qconf" "-Mstree $tmp_filename"]
+   return $prg_exit_state
+}
+
+## @brief Check the share tree against the tree the test writes in qconf_sharetree_file_order()
+#
+# @param context text naming the case in an error message
+# @return 1 if the share tree is the expected one, else 0
+#
+proc qconf_sharetree_file_verify {context} {
+   global qconf_stree_prj
+
+   set expected [lsort [list "/" "/default" "/mytestproject" "/mytestproject/default" "/$qconf_stree_prj"]]
+   stree_buffer_read stree
+   if {![info exists stree(index)] || [lsort $stree(index)] != $expected} {
+      set found ""
+      if {[info exists stree(index)]} {
+         set found [lsort $stree(index)]
+      }
+      ts_log_severe "$context: the share tree should consist of\n$expected\nbut consists of\n$found"
+      return 0
+   }
+   foreach {node shares} [list "/mytestproject" 70 "/$qconf_stree_prj" 30 "/default" 10] {
+      if {$stree($node) != $shares} {
+         ts_log_severe "$context: node $node should have $shares shares, but has $stree($node)"
+         return 0
+      }
+   }
+   return 1
+}
+
+## @brief A share tree file is read by the id and childnodes values, independent of the order of the nodes (CS-3727)
+#
+# Steps:
+#   1. write the nodes breadth-first, with ids that are neither 0-based nor contiguous; qconf -Mstree accepts the
+#      file and the share tree has the written structure (before the fix the second project was attached below the
+#      first one and the file was rejected)
+#   2. write the same tree with the nodes below the root in reverse order, children before their parents
+#   3. files with wrong ids are rejected with a message naming the problem, and the share tree stays unchanged:
+#      an unknown child id, an id used twice, a node with two parents, the root as child, a node that no node
+#      names, and a cycle
+#   4. delete the share tree and the project
+#
+# @return nothing (failures are reported via ts_log_severe)
+#
+proc qconf_sharetree_file_order {} {
+   global qconf_stree_prj
+
+   if {![is_version_in_range "9.2.0"]} {
+      ts_log_fine "the share tree file is read by node id from 9.2.0 on (CS-3727) - skipping"
+      return
+   }
+
+   set qconf_stree_prj "qconf_stree_prj"
+   add_project $qconf_stree_prj
+   del_sharetree "" "" 0
+
+   # 1. breadth-first; Root first, ids 10 .. 50
+   set root    [list 10 Root 0 1 "20,30,40"]
+   set prj1    [list 20 mytestproject 1 70 "50"]
+   set prj2    [list 30 $qconf_stree_prj 1 30 "NONE"]
+   set top_def [list 40 default 0 10 "NONE"]
+   set prj_def [list 50 default 0 1 "NONE"]
+   set tree [list $root $prj1 $prj2 $top_def $prj_def]
+   if {[qconf_sharetree_file_load $tree output] != 0} {
+      ts_log_severe "qconf -Mstree rejected a share tree file in breadth-first order:\n$output"
+   } else {
+      qconf_sharetree_file_verify "breadth-first order"
+   }
+
+   # 2. children before their parents
+   del_sharetree "" "" 0
+   if {[qconf_sharetree_file_load [list $root $prj_def $top_def $prj2 $prj1] output] != 0} {
+      ts_log_severe "qconf -Mstree rejected a share tree file with children before their parents:\n$output"
+   } else {
+      qconf_sharetree_file_verify "children before parents"
+   }
+
+   # 3. wrong ids, each case {description nodes expected message}
+   set cases {}
+   lappend cases [list "unknown child id" \
+                       [list [list 10 Root 0 1 "20,30,40,99"] $prj1 $prj2 $top_def $prj_def] \
+                       [translate_macro MSG_FLATFILE_STREE_UNKNOWNCHILD_UU 10 99]]
+   lappend cases [list "id used twice" \
+                       [list $root [list 20 mytestproject 1 70 "40"] $prj2 $top_def [list 40 default 0 1 "NONE"]] \
+                       [translate_macro MSG_FLATFILE_STREE_DUPLICATEID_U 40]]
+   lappend cases [list "node with two parents" \
+                       [list $root $prj1 [list 30 $qconf_stree_prj 1 30 "50"] $top_def $prj_def] \
+                       [translate_macro MSG_FLATFILE_STREE_TWOPARENTS_U 50]]
+   lappend cases [list "root as child" \
+                       [list $root $prj1 $prj2 $top_def [list 50 default 0 1 "10"]] \
+                       [translate_macro MSG_FLATFILE_STREE_ROOTASCHILD_U 10]]
+   lappend cases [list "node named by no node" \
+                       [list $root $prj1 $prj2 $top_def $prj_def [list 60 default 0 1 "NONE"]] \
+                       [translate_macro MSG_FLATFILE_STREE_UNREACHABLE_U 60]]
+   lappend cases [list "cycle" \
+                       [list $root $prj1 $prj2 $top_def [list 50 default 0 1 "20"]] \
+                       [translate_macro MSG_FLATFILE_STREE_TWOPARENTS_U 20]]
+
+   foreach case $cases {
+      lassign $case description nodes message
+      if {[qconf_sharetree_file_load $nodes output] == 0} {
+         ts_log_severe "qconf -Mstree accepted a share tree file with $description:\n$output"
+      } elseif {[string first $message $output] < 0} {
+         ts_log_severe "qconf -Mstree with $description should report\n$message\nbut reported\n$output"
+      }
+      qconf_sharetree_file_verify "after the rejected file with $description"
+   }
+
+   # 4. cleanup
+   del_sharetree "" "" 0
+   del_project $qconf_stree_prj
+   unset -nocomplain qconf_stree_prj
 }
 
 #****** check/qconf_del_sharetree() ********************************************

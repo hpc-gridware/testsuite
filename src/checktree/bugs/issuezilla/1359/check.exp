@@ -49,6 +49,13 @@ set check_root_access_needs   "no"
 set check_functions           ""
 lappend check_functions       "issue_1359_run"
 
+## @brief A share tree with a reference to a node that does not exist is rejected
+#
+# Tried through the editor (-astree, -mstree) and from a file (-Astree, -Mstree). Since 9.2 the
+# reader resolves childnodes by id and rejects the reference itself (CS-3727); before, the qmaster
+# found the dangling reference.
+#
+# @return nothing (failures are reported via ts_log_severe)
 proc issue_1359_run {} {
    global ts_config
 
@@ -63,7 +70,11 @@ proc issue_1359_run {} {
    close $f
 
    # localize messages
-   set INVALID [translate_macro MSG_STREE_NOVALIDNODEREF_U 1]
+   if {[is_version_in_range "9.2.0"]} {
+      set INVALID [translate_macro MSG_FLATFILE_STREE_UNKNOWNCHILD_UU 0 1]
+   } else {
+      set INVALID [translate_macro MSG_STREE_NOVALIDNODEREF_U 1]
+   }
 
    # add by handling vi
    set vi_commands ""
@@ -91,7 +102,9 @@ proc issue_1359_run {} {
 
    ts_log_fine "Creating dangling child reference in sharetree with -Astree"
    set result [start_sge_bin "qconf" "-Astree $tmp_file" $ts_config(master_host)]
-   if {[string compare [string trim $result] $INVALID_OUT] != 0} {
+   # since 9.2 the reader's message is followed by the line naming the file that could not be read
+   set first [string trim [lindex [split [string trim $result] "\n"] 0]]
+   if {[string compare $first $INVALID_OUT] != 0} {
       ts_log_severe "qconf allowed dangling child reference in sharetree: $result"
    }
 
@@ -99,7 +112,8 @@ proc issue_1359_run {} {
 
    ts_log_fine "Creating dangling child reference in sharetree with -Mstree"
    set result [start_sge_bin "qconf" "-Mstree $tmp_file" $ts_config(master_host)]
-   if {[string compare [string trim $result] $INVALID_OUT] != 0} {
+   set first [string trim [lindex [split [string trim $result] "\n"] 0]]
+   if {[string compare $first $INVALID_OUT] != 0} {
       ts_log_severe "qconf allowed dangling child reference in sharetree: $result"
    }
 }

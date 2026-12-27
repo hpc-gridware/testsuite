@@ -100,12 +100,21 @@ proc issue_1251_run {} {
    }
 }
 
+## @brief Append a binary share tree of the given depth to the global stree, in depth-first pre-order
+#
+# Every inner node has two children, every leaf is a project node. The nodes are numbered in the
+# order they are written; childnodes names the children by these ids, which since CS-3727 is how
+# the reader attaches them (before, it took the next records in the file and ignored the ids).
+#
+# @param depth number of levels below this node, 0 for a leaf
+# @return nothing; appends to the global stree and counts in the globals node_count and prj_count
 proc issue_1251_build_share_tree {depth} {
    global prj_count node_count stree
 
    set parent $node_count
    set child1 [expr $parent + 1]
-   set child2 [expr $child1 + 1]
+   # the first child's subtree of depth-1 has 2^depth - 1 nodes, the second child comes after it
+   set child2 [expr {$child1 + (1 << $depth) - 1}]
    incr node_count 1
 
    if {$depth > 0} {
