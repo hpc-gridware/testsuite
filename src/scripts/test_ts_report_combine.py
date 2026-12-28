@@ -50,9 +50,10 @@ STATS = "statistics build"
 # @param declared the declared preconditions, or None
 # @param testsuite the testsuite commit
 # @param variant the product variant: GCS (with gcs-extensions) or OCS (without)
+# @param build_time the build time of the binaries, or None to record none
 # @return the provenance
 def provenance(build_type="Debug", tom_stats=False, lto=False, spooling="classic", cs=CS,
-               dirty=False, declared=None, testsuite="3333333333", variant="GCS"):
+               dirty=False, declared=None, testsuite="3333333333", variant="GCS", build_time=None):
     prov = {"ts_host": "ts", "product": "GCS", "product_version": "9.2.0",
             "product_root": "/inst",
             "build": {"format": "gcs-build-info/1", "arch": "lx-amd64", "build_type": build_type,
@@ -72,6 +73,8 @@ def provenance(build_type="Debug", tom_stats=False, lto=False, spooling="classic
                        "os": "Ubuntu 26.04 LTS", "collected": "2026-12-21T19:00:00.000+01:00"}]}
     if declared:
         prov["declared"] = declared
+    if build_time:
+        prov["build"].update({"build_host": "build-lx-amd64", "build_time": build_time})
     if variant == "OCS":
         for entries in (prov["build"]["sources"], prov["sources"]):
             entries[:] = [e for e in entries if e["repo"] != "gcs-extensions"]
@@ -179,8 +182,9 @@ class CombineTest(unittest.TestCase):
     # @param runs the merged results
     # @param manual the manual evidence files, name -> text
     # @param full the run ids given as complete runs of the line (--full); default: all
+    # @param same_build True to combine runs with uncommitted changes of the same binaries
     # @return the combined result
-    def combined(self, *runs, manual=None, full=None):
+    def combined(self, *runs, manual=None, full=None, same_build=False):
         paths = [self.write("%s.json" % r["run_id"], r) for r in runs]
         folder = None
         if manual is not None:
@@ -190,7 +194,7 @@ class CombineTest(unittest.TestCase):
                 self.write(os.path.join(os.path.basename(folder), name), text)
         if full is None:
             full = [r["run_id"] for r in runs]
-        return combine.combine(paths, self.catalog, folder, None, None, full)
+        return combine.combine(paths, self.catalog, folder, None, None, full, same_build)
 
     ## @brief The profile follows the build, the setup and the declared preconditions
     # @return nothing
@@ -253,6 +257,58 @@ class CombineTest(unittest.TestCase):
         self.assertEqual(result["runs"][0]["reason"], "clusterscheduler had uncommitted changes")
         self.assertEqual(result["reference"], {"sources": [], "product_variant": None, "from": "none"})
         self.assertEqual(result["criteria"]["M1-AC-01"]["verdict"], "open")
+
+    ## @brief With --same-build, runs with uncommitted changes count when they ran the same binaries
+    # @return nothing
+    def test_same_build(self):
+        built = "2026-12-27T10:55:05Z"
+        full = run("f1", provenance(dirty=True, build_time=built),
+                   [unit("inv-f1", "failed", ["A-01"], "2026-12-27T12:00:00.000+01:00")])
+        rerun = run("p1", provenance(dirty=True, build_time=built, testsuite="4444444444"),
+                    [unit("inv-p1", "passed", ["A-01"], "2026-12-27T16:50:00.000+01:00")],
+                    start="2026-12-27T16:49:00.000+01:00")
+        rebuilt = run("p2", provenance(dirty=True, build_time="2026-12-27T18:00:00Z"),
+                      [unit("inv-p2", "failed", ["A-01"], "2026-12-27T19:00:00.000+01:00")])
+        clean = run("c1", provenance(build_time="2026-12-27T20:00:00Z"), [])
+        result = self.combined(full, rerun, rebuilt, clean, same_build=True, full=["f1"])
+        runs = {r["run_id"]: r for r in result["runs"]}
+        self.assertTrue(runs["f1"]["accepted"])
+        self.assertTrue(runs["p1"]["accepted"])
+        # another build of the same commits with uncommitted changes may be other binaries
+        self.assertEqual(runs["p2"]["reason"], "other build of a state with uncommitted changes: "
+                         "lx-amd64 built 2026-12-27T18:00:00Z on build-lx-amd64 instead of lx-amd64 "
+                         "built 2026-12-27T10:55:05Z on build-lx-amd64")
+        # a clean build of the commits is not the binaries the anchor ran either
+        self.assertFalse(runs["c1"]["accepted"])
+        self.assertEqual(result["reference"]["from"], "run f1")
+        self.assertTrue(result["reference"]["modified"])
+        self.assertEqual(result["reference"]["builds"], [{"arch": "lx-amd64", "build_host": "build-lx-amd64",
+                                                          "build_time": built}])
+        self.assertEqual(runs["f1"]["builds"], result["reference"]["builds"])
+        # the rerun's newer pass supersedes the failure of the full run, the rejected red does not count
+        self.assertEqual(result["criteria"]["M1-AC-01"]["verdict"], "passed")
+        self.assertEqual(result["criteria"]["M1-AC-01"]["cases"]["A-01"]["units"],
+                         [["p1", "/ts/checktree/functional/c1", 0]])
+        index = render.Report(result, catalog(), False).pages()["index.md"]
+        self.assertIn("Combines 2 of 4 runs of one product source state: clusterscheduler `%s`, "
+                      "gcs-extensions `%s` with uncommitted changes, binaries lx-amd64 built %s on "
+                      "build-lx-amd64 (taken from the run f1)." % (CS, EXT, built), index)
+        self.assertIn("and, since they had uncommitted changes, only when it ran the very same binaries", index)
+        # without --same-build the same runs are all rejected for their uncommitted changes
+        result = self.combined(full, rerun, same_build=False, full=["f1"])
+        self.assertEqual([r["reason"] for r in result["runs"]],
+                         ["clusterscheduler had uncommitted changes"] * 2)
+        # clean runs of one state are combined with --same-build whatever their build times
+        result = self.combined(run("c2", provenance(build_time="2026-12-27T08:00:00Z"), []),
+                               run("c3", provenance(build_time="2026-12-27T09:00:00Z"), []),
+                               same_build=True)
+        self.assertEqual([r["accepted"] for r in result["runs"]], [True, True])
+        self.assertNotIn("modified", result["reference"])
+        # a dirty run without a build time cannot be shown to be the same binaries
+        result = self.combined(run("d1", provenance(dirty=True, build_time=built), []),
+                               run("d2", provenance(dirty=True), []), same_build=True)
+        self.assertEqual(result["runs"][1]["reason"], "other build of a state with uncommitted changes: "
+                         "no build time recorded instead of lx-amd64 built %s on build-lx-amd64" % built)
 
     ## @brief An explicit reference rejects every run of another state
     # @return nothing

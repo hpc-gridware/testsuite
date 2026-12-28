@@ -834,7 +834,7 @@ evidence files:
 ```
 ts_report_combine.py merged.json... --catalog catalog.json [--manual <dir>]
                      [--source clusterscheduler=<commit> [--source gcs-extensions=<commit>]]
-                     [--full <run_id>]... [--name <name>] [-o combined.json]
+                     [--full <run_id>]... [--same-build] [--name <name>] [-o combined.json]
 ```
 
 Exit status: 0 no criterion failed (each criterion passed or is open, open
@@ -869,6 +869,18 @@ and on stderr.
   reference one, when its commits are not the reference ones, or when its
   run id was given before. The test repositories
   (`testsuite`, checktrees) may differ between combined runs and are shown.
+- **Same binaries (`--same-build`).** A run of the line is often built from
+  commits plus uncommitted changes, and a few tests are rerun later on the
+  same installation. With `--same-build` uncommitted changes and an unknown
+  clean state no longer reject a run. Instead the binaries are compared: the
+  run the reference was taken from (the first one whose state is complete,
+  or with `--source` the first one of those commits) is the *anchor*, and
+  when the anchor or another run had uncommitted changes, that run counts
+  only when it ran the anchor's very build, i.e. it shares an architecture
+  with it and on every shared one all its testsuite invocations ran the one
+  build (`build.build_host` and `build.build_time`) the anchor ran. Without a
+  build time a run with uncommitted changes is rejected. Runs of clean
+  commits are combined as without the option.
 - **Profile.** Every invocation of a combined run gets the precondition
   terms its build and setup provide, from the table below
   (`PROFILE_RULES` in the code). A module test invocation takes the build
@@ -925,12 +937,16 @@ and on stderr.
  "combined_at": "...",
  "reference": {"sources": [{"repo": "clusterscheduler", "commit": "<full sha>"},
                            {"repo": "gcs-extensions", "commit": "<full sha>"}],
-               "product_variant": "GCS", "from": "run 92x-20261222-010000"},
+               "product_variant": "GCS", "from": "run 92x-20261222-010000",
+               "modified": true,
+               "builds": [{"arch": "lx-amd64", "build_host": "build-lx-amd64",
+                           "build_time": "2026-12-27T10:55:05Z"}]},
  "catalog": {"title": "...", "version": "0.44", "...": "..."},
  "profile_terms": [{"term": "statistics build", "rule": "a build with the list statistics ..."}],
  "runs": [{"run_id": "92x-20261222-010000", "input": "/.../merged.json",
            "accepted": true, "reason": "", "full": true, "product_variant": "GCS",
            "product_sources": [{"repo": "clusterscheduler", "commit": "...", "dirty": false}],
+           "builds": [{"arch": "lx-amd64", "build_host": "...", "build_time": "..."}],
            "test_sources": [{"repo": "testsuite", "commit": "...", "dirty": false}],
            "profiles": [{"terms": ["Debug build, regular test run"], "invocations": 491},
                         {"terms": null, "invocations": 2}],
@@ -958,6 +974,10 @@ and on stderr.
                 "manual": ["M3-AC-10.md"], "evidence": "M3-AC-10.md"}}}
 ```
 
+- `reference.modified` and `reference.builds` are only present with
+  `--same-build` when the anchor had uncommitted changes: the binaries every
+  combined run ran. A run's `builds` lists the builds its testsuite
+  invocations ran.
 - `runs` lists every input, combined or rejected, in the order given;
   `invocations` and `units` are those of the combined runs only, each tagged
   with its `run_id` and `profile` (null when unknown), otherwise as in the

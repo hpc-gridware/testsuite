@@ -1586,18 +1586,24 @@ class Report:
         lines = ["## Combined runs", ""]
         state = ", ".join("%s `%s`" % (cell(s.get("repo")), cell(s.get("commit")))
                           for s in reference.get("sources") or [])
+        builds = ", ".join("%s built %s on %s" % (cell(b.get("arch")), cell(b.get("build_time")),
+                                                   cell(b.get("build_host")))
+                           for b in reference.get("builds") or [])
+        if state and reference.get("modified"):
+            state += " with uncommitted changes, binaries %s" % (builds or "of unknown build")
         if state:
             lines += ["Combines %d of %d runs of one product source state: %s (taken from the %s)." % (
                 len(accepted), len(self.runs), state, cell(reference.get("from", "?"))), ""]
         else:
             lines += ["No run was combined: none of the %d runs had a clean and complete product "
                       "source state to combine by." % len(self.runs), ""]
-        lines += ["A run counts only when it is a build of the same product variant from the "
-                  "commits of the product sources above, without uncommitted changes; the test "
-                  "repositories may differ. A criterion counts only results of runs whose "
-                  "precondition profile matches its preconditions, and per unit the latest result "
-                  "of those runs; a criterion mapped to the whole run counts only complete runs "
-                  "of the line (marked *full*).", ""]
+        clean = ("without uncommitted changes" if not reference.get("modified") else
+                 "and, since they had uncommitted changes, only when it ran the very same binaries")
+        lines += [("A run counts only when it is a build of the same product variant from the "
+                   "commits of the product sources above, %s; the test repositories may differ. "
+                   "A criterion counts only results of runs whose precondition profile matches its "
+                   "preconditions, and per unit the latest result of those runs; a criterion mapped "
+                   "to the whole run counts only complete runs of the line (marked *full*).") % clean, ""]
         rows = []
         for run in self.runs:
             profiles = "<br>".join(self.profile_text(p.get("terms")) + " (%s)" % p.get("invocations")

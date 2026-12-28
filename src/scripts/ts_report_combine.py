@@ -27,7 +27,10 @@
 # one. The runs are combined by the product source state: a run counts only
 # when the commits of clusterscheduler and gcs-extensions it ran are the
 # reference ones and were clean; any other run is rejected and listed with
-# the reason. Each invocation gets a precondition profile, derived from the
+# the reason. With --same-build a run with uncommitted changes counts too,
+# but only when it ran the very binaries of the run the reference came from
+# (build host and time per architecture), e.g. a fleet run of the line and a
+# later rerun of a few tests on the same installation. Each invocation gets a precondition profile, derived from the
 # build and the setup it recorded (PROFILE_RULES); an acceptance criterion
 # counts only the results of units whose profile provides its preconditions,
 # per unit the latest of them. A criterion without such a result stays open.
@@ -192,6 +195,20 @@ def product_variant(provenance):
     return (provenance.get("build") or {}).get("product_variant")
 
 
+## @brief The identity of the binaries an invocation ran
+#
+# Architecture, build host and build time of its build information. Two
+# builds of one product source state with uncommitted changes can differ;
+# the same binaries cannot.
+# @param provenance the provenance of the invocation
+# @return (arch, build host, build time), or None without a build time
+def build_identity(provenance):
+    build = provenance.get("build") or {}
+    if not build.get("build_time"):
+        return None
+    return (build.get("arch"), build.get("build_host"), build.get("build_time"))
+
+
 ## @brief The test sources of an invocation: every recorded repository but the product ones
 # @param provenance the provenance of the invocation
 # @return the source entries
@@ -250,6 +267,12 @@ class Run:
             self.profiles[invocation.get("invocation_id")] = \
                 profile(provenance, None, module_test) if provenance is not None else None
         self.sources, self.problem = self.source_state()
+        # the binaries the testsuite invocations ran: arch -> {(build host, build time)}
+        self.builds = {}
+        for invocation in self.drivers:
+            identity = build_identity(invocation.get("provenance") or {})
+            if identity is not None:
+                self.builds.setdefault(identity[0], set()).add(identity[1:])
         variants = {product_variant(i.get("provenance") or {}) for i in self.drivers}
         self.variant = next(iter(variants)) if len(variants) == 1 else None
         if len(variants) > 1 and not self.problem:
@@ -285,15 +308,17 @@ class Run:
                                         a[r].get("dirty") == b[r].get("dirty") for r in a)
 
     ## @brief Why the run's own state cannot be combined, independent of the reference
+    # @param same_build True when uncommitted changes are allowed because the binaries are
+    #                   compared instead (--same-build)
     # @return the reason, or "" for a clean and complete state
-    def unclean(self):
+    def unclean(self, same_build=False):
         if self.problem:
             return self.problem
         if "clusterscheduler" not in self.sources:
             return "no commit of clusterscheduler recorded"
         for repo in PRODUCT_REPOS:
             source = self.sources.get(repo)
-            if source is None:
+            if source is None or same_build:
                 continue
             if source.get("dirty"):
                 return "%s had uncommitted changes" % repo
@@ -301,12 +326,43 @@ class Run:
                 return "the clean state of %s is unknown" % repo
         return ""
 
+    ## @brief Tell whether the run's binaries may differ from its commits
+    # @return True when a product repository had uncommitted changes or its clean state is unknown
+    def modified(self):
+        return any(s.get("dirty") or "dirty" not in s for s in self.sources.values())
+
+    ## @brief Tell whether the run ran the very binaries of another run
+    # @param other the other run
+    # @return True when they share an architecture and each shared one ran one and the same build
+    def same_build_as(self, other):
+        shared = set(self.builds) & set(other.builds)
+        return bool(shared) and all(len(self.builds[a]) == 1 and self.builds[a] == other.builds[a]
+                                    for a in shared)
+
+    ## @brief The builds of the run as text
+    # @return e.g. "lx-amd64 built 2026-12-27T10:55:05Z on build-lx-amd64"
+    def builds_text(self):
+        return ", ".join("%s built %s on %s" % (arch, time, host) for arch in sorted(self.builds)
+                         for host, time in sorted(self.builds[arch])) or "no build time recorded"
+
+    ## @brief The builds of the run as entries of the combined result
+    # @return list of dicts with arch, build_host and build_time
+    def build_entries(self):
+        return [{"arch": arch, "build_host": host, "build_time": time} for arch in sorted(self.builds)
+                for host, time in sorted(self.builds[arch])]
+
     ## @brief Decide whether the run is combined with the reference state
+    #
+    # With same_build a run with uncommitted changes is not rejected for them;
+    # instead, when it or the anchor run had uncommitted changes, it counts
+    # only when it ran the anchor's very binaries.
     # @param reference dict repo -> commit, or None when there is none
     # @param variant the product variant of the reference (GCS, OCS), or None when unknown
+    # @param same_build True to compare the binaries instead of rejecting uncommitted changes
+    # @param anchor the run whose binaries are the reference ones, or None
     # @return nothing; sets accepted and reason
-    def decide(self, reference, variant=None):
-        reason = self.unclean()
+    def decide(self, reference, variant=None, same_build=False, anchor=None):
+        reason = self.unclean(same_build)
         if not reason and reference is None:
             reason = "no reference product source state"
         if not reason and variant is not None and self.variant != variant:
@@ -321,6 +377,10 @@ class Run:
                                                             (theirs or "none")[:10]))
             if differs:
                 reason = "other product source state: " + ", ".join(differs)
+        if not reason and same_build and anchor is not None and anchor is not self and \
+                (self.modified() or anchor.modified()) and not self.same_build_as(anchor):
+            reason = "other build of a state with uncommitted changes: %s instead of %s" % (
+                self.builds_text(), anchor.builds_text())
         self.accepted = not reason
         self.reason = reason
 
@@ -363,6 +423,7 @@ class Run:
         return {"run_id": self.run_id, "input": self.path, "accepted": self.accepted,
                 "reason": self.reason, "full": self.full, "product_variant": self.variant,
                 "product_sources": [self.sources[r] for r in PRODUCT_REPOS if r in self.sources],
+                "builds": self.build_entries(),
                 "test_sources": self.tests,
                 "profiles": [{"terms": list(k) if k is not None else None, "invocations": n}
                              for k, n in profiles.items()],
@@ -685,8 +746,10 @@ class Selection:
 # @param reference dict repo -> commit given on the command line, or None
 # @param name the name of the combination, or None
 # @param full the run ids of the complete runs of the line, which alone decide run-mapped criteria
+# @param same_build True to combine runs with uncommitted changes when they ran the binaries of
+#                   the anchor run (--same-build)
 # @return the combined result as a dict
-def combine(paths, catalog_path, manual_dir=None, reference=None, name=None, full=()):
+def combine(paths, catalog_path, manual_dir=None, reference=None, name=None, full=(), same_build=False):
     try:
         catalog = render.load(catalog_path, "catalog")
         runs = [Run(render.load(path, "merged"), path) for path in paths]
@@ -695,15 +758,24 @@ def combine(paths, catalog_path, manual_dir=None, reference=None, name=None, ful
     origin = "command line"
     variant = None
     warnings = []
+    # with --same-build the run whose binaries the others must have run, when the state had
+    # uncommitted changes
+    anchor = None
     if reference is None:
-        first = next((r for r in runs if not r.unclean()), None)
+        first = next((r for r in runs if not r.unclean(same_build)), None)
         if first is not None:
             reference = {repo: s.get("commit") for repo, s in first.sources.items()}
             variant = first.variant
             origin = "run %s" % first.run_id
-    elif "gcs-extensions" not in reference and any(r.is_gcs() for r in runs):
-        warnings.append("hint: the runs are GCS builds, but --source names no gcs-extensions commit; "
-                        "give --source gcs-extensions=<commit> too, or they are rejected")
+            anchor = first
+    else:
+        if "gcs-extensions" not in reference and any(r.is_gcs() for r in runs):
+            warnings.append("hint: the runs are GCS builds, but --source names no gcs-extensions commit; "
+                            "give --source gcs-extensions=<commit> too, or they are rejected")
+        if same_build:
+            anchor = next((r for r in runs if not r.unclean(True) and set(r.sources) == set(reference) and
+                           all(same_commit(r.sources[repo].get("commit"), commit)
+                               for repo, commit in reference.items())), None)
     unknown = set(full) - {r.run_id for r in runs}
     if unknown:
         raise InputError("--full names runs not given: %s" % ", ".join(sorted(unknown)))
@@ -714,7 +786,7 @@ def combine(paths, catalog_path, manual_dir=None, reference=None, name=None, ful
             run.accepted, run.reason = False, "run id given twice"
             continue
         seen.add(run.run_id)
-        run.decide(reference, variant)
+        run.decide(reference, variant, same_build, anchor)
     accepted = [r for r in runs if r.accepted]
     invocations = []
     units = []
@@ -736,13 +808,18 @@ def combine(paths, catalog_path, manual_dir=None, reference=None, name=None, ful
             warnings.append("manual evidence %s rejected: %s" % (entry["file"], entry["reason"]))
     selection = Selection(units, by_id, catalog, manual, [r.run_id for r in accepted if r.full])
     decided = {cid: selection.decide(c) for cid, c in criteria.items()}
+    reference_entry = {"sources": [{"repo": r, "commit": reference[r]} for r in PRODUCT_REPOS
+                                   if reference and r in reference],
+                       "product_variant": variant,
+                       "from": origin if reference else "none"}
+    if same_build and anchor is not None and anchor.modified():
+        # the state had uncommitted changes: the binaries of the anchor are the reference
+        reference_entry["modified"] = True
+        reference_entry["builds"] = anchor.build_entries()
     return {"format": COMBINED_FORMAT,
             "run_id": name or "+".join(str(r.run_id) for r in accepted) or "combined",
             "combined_at": now_iso(),
-            "reference": {"sources": [{"repo": r, "commit": reference[r]} for r in PRODUCT_REPOS
-                                      if reference and r in reference],
-                          "product_variant": variant,
-                          "from": origin if reference else "none"},
+            "reference": reference_entry,
             "catalog": catalog.get("source") or {},
             "profile_terms": [{"term": term, "rule": rule} for term, rule, _ in PROFILE_RULES],
             "runs": [r.entry() for r in runs],
@@ -788,13 +865,17 @@ def main(argv=None):
     parser.add_argument("--full", action="append", default=[], metavar="RUN_ID",
                         help="a run that is a complete run of the line (e.g. the fleet run); only "
                              "such runs decide the criteria mapped to the whole run. Repeatable")
+    parser.add_argument("--same-build", action="store_true",
+                        help="do not reject a run whose product sources had uncommitted changes; "
+                             "count it only when it ran the binaries (build host and time per "
+                             "architecture) of the run the reference was taken from")
     parser.add_argument("--name", help="the name of the combination (default: the run ids joined by +)")
     parser.add_argument("-o", "--output", default="combined.json",
                         help="the combined result to write, - for stdout (default: combined.json)")
     args = parser.parse_args(argv)
     try:
         combined = combine(args.merged, args.catalog, args.manual, parse_sources(args.source), args.name,
-                           args.full)
+                           args.full, args.same_build)
     except (InputError, OSError) as error:
         print("ts_report_combine: %s" % error, file=sys.stderr)
         return 2
