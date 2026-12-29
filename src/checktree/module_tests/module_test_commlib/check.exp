@@ -110,6 +110,9 @@ lappend commlib_module_tests {test_comm_shutdown_ccrm "9.1.10" 0 ""}
 lappend commlib_module_tests {test_comm_close_unread "9.2.0" 0 ""}
 # CS-3748: the plain TCP transport (write errors, partial reads, broken GMSH, connect timeout, delayed listen)
 lappend commlib_module_tests {test_comm_tcp_transport "9.2.0" 0 ""}
+# CS-3762: the connection layer (service CRM decisions, CM errors, frames, timeouts, close handshake, SIM, debug
+# client, partial handshake progress)
+lappend commlib_module_tests {test_comm_connection "9.2.0" 0 ""}
 
 # the levels of binaries which the version of the cluster does not have are left out
 # when the check tree is read, see ocs_module_test_set_version_ranges
@@ -151,6 +154,7 @@ set check_description(29) "test_comm_close_ack"
 set check_description(30) "test_comm_shutdown_ccrm"
 set check_description(31) "test_comm_close_unread"
 set check_description(32) "test_comm_tcp_transport"
+set check_description(33) "test_comm_connection"
 
 set check_functions {}
 lappend check_functions "commlib_module_tests_run"
