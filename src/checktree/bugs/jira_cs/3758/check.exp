@@ -1,0 +1,112 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3758: with SGE_LONG_QNAMES=-1 a qstat job listing without -f aborted with a malloc() failure as soon as
+# there was a job to print. Without -f qstat does not fetch the queues, so the width searched over the queue
+# names stayed -1 and the job header allocated a negative separator length.
+#
+# The check runs one job and lists it with SGE_LONG_QNAMES=-1, with and without -f.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range {"9.0.16 9.1.10" ""}
+
+set check_name           "issue_3758"
+set check_category       "BUG QSTAT VERIFIED"
+set check_description(0) "qstat lists jobs with SGE_LONG_QNAMES=-1 (CS-3758)"
+
+set check_needs          "init_core_system"
+
+set check_setup_function issue_3758_setup
+set check_cleanup_function issue_3758_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3758_long_qnames_auto"
+
+## @brief submit a sleeper job and wait until it runs
+#
+# @return 0 on success, 99 when the job cannot be submitted or does not start
+proc issue_3758_setup {} {
+   get_current_cluster_config_array ts_config
+   global issue_3758_job
+
+   set issue_3758_job [submit_job "-o /dev/null -j y -N cs3758 $ts_config(product_root)/examples/jobs/sleeper.sh 600"]
+   if {$issue_3758_job <= 0} {
+      ts_log_config "cannot submit the job"
+      return 99
+   }
+   if {[wait_for_jobstart $issue_3758_job "cs3758" 60] != 0} {
+      ts_log_config "job $issue_3758_job does not start"
+      return 99
+   }
+
+   return 0
+}
+
+## @brief delete the job of the check
+#
+# @return none
+proc issue_3758_cleanup {} {
+   global issue_3758_job
+
+   # the setup may have stopped before it submitted the job
+   if {[info exists issue_3758_job] && $issue_3758_job > 0} {
+      delete_job $issue_3758_job 1
+   }
+
+   unset -nocomplain issue_3758_job
+}
+
+## @brief list the running job with SGE_LONG_QNAMES=-1, without and with -f
+#
+# Each qstat must exit with 0 and show a line of the job.
+#
+# @return none
+proc issue_3758_long_qnames_auto {} {
+   global issue_3758_job
+
+   set myenv(SGE_LONG_QNAMES) -1
+   foreach options {"-u '*' -s r" "-f -u '*' -s r"} {
+      set output [start_sge_bin "qstat" $options "" "" prg_exit_state 60 "" "bin" output_lines myenv]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "SGE_LONG_QNAMES=-1 qstat $options exited with $prg_exit_state:\n$output"
+         continue
+      }
+      set found 0
+      foreach line [split $output "\n"] {
+         if {[lindex $line 0] == $issue_3758_job} {
+            set found 1
+            break
+         }
+      }
+      if {!$found} {
+         ts_log_severe "SGE_LONG_QNAMES=-1 qstat $options does not show job $issue_3758_job:\n$output"
+      } else {
+         ts_log_fine "SGE_LONG_QNAMES=-1 qstat $options shows job $issue_3758_job"
+      }
+   }
+}
