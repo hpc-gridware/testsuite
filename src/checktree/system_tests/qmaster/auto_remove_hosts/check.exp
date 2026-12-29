@@ -70,6 +70,10 @@ set check_description(8)  "a host which became a submit host through an AUTO_ADD
                            submit host any more after its automatic removal"
 set check_description(9)  "a host which became an admin host through an AUTO_ADD_HOSTS rule is no\
                            admin host any more after its automatic removal"
+set check_description(10) "a host is removed although host groups and queues reach it through\
+                           @exec_hosts or a host name pattern, and leaves all of them"
+set check_description(11) "a host which cannot be removed because a queue names it keeps its host\
+                           groups"
 
 set check_needs           "init_core_system"
 
@@ -172,6 +176,11 @@ proc auto_remove_hosts_setup_level {} {
       set auto_remove_hosts_members_before [lsort $hgroup_config(hostlist)]
    }
 
+   if {$CHECK_ACT_LEVEL >= 10 && ![is_version_in_range "9.2.0"]} {
+      ts_log_config "the host group @exec_hosts exists from 9.2 on"
+      return 99
+   }
+
    # we modify qmaster_params and max_unheard
    get_config auto_remove_hosts_config_backup
 
@@ -201,6 +210,10 @@ proc auto_remove_hosts_setup_level {} {
       auto_remove_hosts_cleanup_level
       return 99
    }
+   if {$CHECK_ACT_LEVEL >= 10 && ![auto_remove_hosts_add_group_objects]} {
+      auto_remove_hosts_cleanup_level
+      return 99
+   }
 }
 
 ## @brief remove the objects of a level and restore the global configuration
@@ -213,6 +226,9 @@ proc auto_remove_hosts_cleanup_level {} {
    global auto_remove_hosts_host auto_remove_hosts_config_backup auto_remove_hosts_unheard
    global auto_remove_hosts_hgroup auto_remove_hosts_queue
    global auto_remove_hosts_reserved_hgroup auto_remove_hosts_members_before
+
+   # these can name the host, which would keep it from being deleted
+   auto_remove_hosts_del_group_objects
 
    # make sure that we do not leave an execd behind on the non-cluster host
    if {[info exists auto_remove_hosts_host] && $auto_remove_hosts_host != ""} {
@@ -236,6 +252,76 @@ proc auto_remove_hosts_cleanup_level {} {
    }
 
    unset -nocomplain auto_remove_hosts_config_backup auto_remove_hosts_unheard
+}
+
+## @brief add the host groups and cluster queues of the levels 10 and 11
+#
+# - @autoremove_hand is empty, the level puts the host into it by hand
+# - @autoremove_outer contains @autoremove_inner, which contains @exec_hosts
+# - @autoremove_pattern contains a pattern which matches the non-cluster host. A pattern is refused
+#   by the Open Cluster Scheduler, the objects with a pattern are left out there
+#
+# auto_remove_hosts_reach_queues receives the queues which reach every execution host, or the
+# non-cluster host by the pattern, without naming it.
+#
+# @return 1 on success, 0 if an object could not be created
+proc auto_remove_hosts_add_group_objects {} {
+   get_current_cluster_config_array ts_config
+   global auto_remove_hosts_host auto_remove_hosts_extra_groups auto_remove_hosts_extra_queues
+   global auto_remove_hosts_reach_queues
+
+   set groups {@autoremove_hand NONE @autoremove_inner @exec_hosts @autoremove_outer @autoremove_inner}
+   set queues {autoremove_exec.q @exec_hosts autoremove_nested.q @autoremove_outer}
+   if {$ts_config(ext_source_dir) != "none"} {
+      set pattern "host:[lindex [split $auto_remove_hosts_host "."] 0]*"
+      lappend groups @autoremove_pattern $pattern
+      lappend queues autoremove_pattern.q @autoremove_pattern
+   }
+
+   # referencing objects first when they are deleted, so the lists are built back to front
+   set auto_remove_hosts_extra_groups {}
+   set auto_remove_hosts_extra_queues {}
+   foreach {group members} $groups {
+      set auto_remove_hosts_extra_groups [linsert $auto_remove_hosts_extra_groups 0 $group]
+      unset -nocomplain hgroup_conf
+      set hgroup_conf(hostlist) $members
+      if {[add_hostgroup $group hgroup_conf] < 0} {
+         return 0
+      }
+   }
+   foreach {queue hosts} $queues {
+      lappend auto_remove_hosts_extra_queues $queue
+      unset -nocomplain queue_conf
+      if {[add_queue $queue $hosts queue_conf] < 0} {
+         return 0
+      }
+   }
+   set auto_remove_hosts_reach_queues $auto_remove_hosts_extra_queues
+
+   return 1
+}
+
+## @brief delete the host groups and cluster queues of the levels 10 and 11
+#
+# The objects do not have to exist, and nothing is done in a level which did not add them.
+#
+# @return nothing
+proc auto_remove_hosts_del_group_objects {} {
+   global auto_remove_hosts_extra_groups auto_remove_hosts_extra_queues
+   global auto_remove_hosts_reach_queues
+
+   if {[info exists auto_remove_hosts_extra_queues]} {
+      foreach queue $auto_remove_hosts_extra_queues {
+         del_queue $queue "" 1 1 "" "" 0
+      }
+   }
+   if {[info exists auto_remove_hosts_extra_groups]} {
+      foreach group $auto_remove_hosts_extra_groups {
+         del_hostgroup $group "" "" 0
+      }
+   }
+   unset -nocomplain auto_remove_hosts_extra_groups auto_remove_hosts_extra_queues
+   unset -nocomplain auto_remove_hosts_reach_queues
 }
 
 ## @brief run the scenario of the current level
@@ -276,6 +362,12 @@ proc auto_remove_hosts_run_level {} {
       8 -
       9 {
          auto_remove_hosts_leaves_reserved_hgroup
+      }
+      10 {
+         auto_remove_hosts_leaves_all_groups
+      }
+      11 {
+         auto_remove_hosts_keeps_groups_if_named
       }
       default {
          ts_log_severe "no test defined for run level $CHECK_ACT_LEVEL"
@@ -1084,6 +1176,156 @@ proc auto_remove_hosts_leaves_reserved_hgroup {} {
                      [lsort $hgroup_config(hostlist)]"
    } else {
       ts_log_fine "host $auto_remove_hosts_host left $reserved_hgroup, the other members stayed"
+   }
+}
+
+## @brief check whether a host group contains the non-cluster host itself or through its members
+#
+# @param group the host group
+# @param expected 1 if the host has to be a member, 0 if it must not be one
+# @param resolved 0 to look at the configured members only, 1 to resolve them to hosts
+# @param when when the check is done, for the error message
+# @return nothing, a deviation is reported with ts_log_severe
+proc auto_remove_hosts_verify_member {group expected resolved when} {
+   global auto_remove_hosts_host
+
+   if {$resolved} {
+      set members [start_sge_bin "qconf" "-shgrp_resolved $group"]
+      set result $prg_exit_state
+      if {$result != 0} {
+         ts_log_severe "$when: qconf -shgrp_resolved $group failed:\n$members"
+      }
+   } else {
+      set result [get_hostgroup $group hgroup_config]
+      if {$result == 0} {
+         set members $hgroup_config(hostlist)
+      }
+   }
+   if {$result != 0} {
+      return
+   }
+
+   if {[auto_remove_hosts_host_in_list $members $auto_remove_hosts_host] != $expected} {
+      ts_log_severe "$when: host $auto_remove_hosts_host [expr {$expected ? "is not" : "is still"}] a\
+                     member of host group $group, which contains: $members"
+   }
+}
+
+## @brief check that every queue which reaches the host without naming it has a queue instance on it
+#
+# @param when when the check is done, for the error message
+# @return nothing, a missing queue instance is reported with ts_log_severe
+proc auto_remove_hosts_verify_reach_queues {when} {
+   global auto_remove_hosts_reach_queues
+
+   set instances [auto_remove_hosts_queue_instances]
+   foreach queue $auto_remove_hosts_reach_queues {
+      if {[lsearch -glob $instances "$queue@*"] < 0} {
+         ts_log_severe "$when: queue $queue has no queue instance on the host, the queue instances\
+                        there are: $instances"
+      }
+   }
+}
+
+## @brief let the host add itself through the rule and put it into a second host group by hand
+#
+# @return 1 on success, 0 if the host did not add itself or could not be put into the host group
+proc auto_remove_hosts_add_host_to_groups {} {
+   global auto_remove_hosts_host auto_remove_hosts_hgroup auto_remove_hosts_after
+
+   if {![auto_remove_hosts_add_host "$auto_remove_hosts_host:$auto_remove_hosts_hgroup" \
+                                    $auto_remove_hosts_after]} {
+      return 0
+   }
+   unset -nocomplain hgroup_change
+   set hgroup_change(hostlist) $auto_remove_hosts_host
+   return [expr {[mod_hostgroup "@autoremove_hand" hgroup_change] == 0}]
+}
+
+## @brief level 10: a host is removed although it is reached through @exec_hosts or a pattern
+#
+# Host groups which contain @exec_hosts, directly or through another host group, contain every
+# execution host. This must not keep a host from being removed (CS-3745). The host leaves the host
+# group of the rule and the one it was put into by hand, and its queue instances go.
+#
+# @return nothing
+proc auto_remove_hosts_leaves_all_groups {} {
+   global auto_remove_hosts_host auto_remove_hosts_hgroup auto_remove_hosts_after
+
+   ts_log_fine "testing that a removed host leaves all host groups"
+   if {![auto_remove_hosts_add_host_to_groups]} {
+      return
+   }
+   auto_remove_hosts_verify_member "@exec_hosts" 1 0 "after the host added itself"
+   auto_remove_hosts_verify_member "@autoremove_outer" 1 1 "after the host added itself"
+   auto_remove_hosts_verify_reach_queues "after the host added itself"
+
+   shutdown_system_daemon $auto_remove_hosts_host "execd"
+   if {[auto_remove_hosts_wait_for_unknown] < 0} {
+      return
+   }
+   set timeout [auto_remove_hosts_removal_timeout $auto_remove_hosts_after]
+   if {![auto_remove_hosts_wait_for_removal $auto_remove_hosts_host 1 $timeout]} {
+      ts_log_severe "host $auto_remove_hosts_host was not removed although nothing names it but the\
+                     host groups it has to be taken out of"
+      return
+   }
+
+   # this looks for left over queue instances in all queues
+   auto_remove_hosts_verify_aftermath
+   auto_remove_hosts_verify_member "@autoremove_hand" 0 0 "after the removal"
+   auto_remove_hosts_verify_member "@exec_hosts" 0 0 "after the removal"
+   auto_remove_hosts_verify_member "@autoremove_outer" 0 1 "after the removal"
+}
+
+## @brief level 11: a host which cannot be removed keeps its host groups
+#
+# A cluster queue which names the host in its host list keeps it from being removed, as it does for
+# qconf -de. The master daemon has to find out before it changes the first host group (CS-3745).
+#
+# @return nothing
+proc auto_remove_hosts_keeps_groups_if_named {} {
+   global auto_remove_hosts_host auto_remove_hosts_hgroup auto_remove_hosts_after
+   global auto_remove_hosts_extra_queues
+
+   ts_log_fine "testing that a host which a queue names keeps its host groups"
+   if {![auto_remove_hosts_add_host_to_groups]} {
+      return
+   }
+   lappend auto_remove_hosts_extra_queues "autoremove_named.q"
+   unset -nocomplain queue_conf
+   if {[add_queue "autoremove_named.q" $auto_remove_hosts_host queue_conf] < 0} {
+      return
+   }
+   set what "giving up on removing"
+   set failed_before [auto_remove_hosts_count_messages "MSG_AUTOREMOVEHOSTS_FAILED_S" $what]
+
+   shutdown_system_daemon $auto_remove_hosts_host "execd"
+   if {[auto_remove_hosts_wait_for_unknown] < 0} {
+      return
+   }
+
+   # the message closes the attempt to remove the host
+   set timeout [ts_scale_timeout [auto_remove_hosts_removal_timeout $auto_remove_hosts_after]]
+   set end_time [expr {[clock seconds] + $timeout}]
+   set failed 0
+   while {!$failed && [clock seconds] < $end_time} {
+      sleep_for_seconds 10
+      set count [auto_remove_hosts_count_messages "MSG_AUTOREMOVEHOSTS_FAILED_S" $what]
+      set failed [expr {$count > $failed_before}]
+   }
+   if {!$failed} {
+      ts_log_severe "the master daemon did not report within $timeout seconds that it cannot remove\
+                     host $auto_remove_hosts_host"
+   }
+
+   if {[get_exechost_list host_list] == 0 &&
+       ![auto_remove_hosts_host_in_list $host_list $auto_remove_hosts_host]} {
+      ts_log_severe "host $auto_remove_hosts_host was removed although queue autoremove_named.q\
+                     names it"
+   }
+   foreach group "$auto_remove_hosts_hgroup @autoremove_hand" {
+      auto_remove_hosts_verify_member $group 1 0 "after the host could not be removed"
    }
 }
 

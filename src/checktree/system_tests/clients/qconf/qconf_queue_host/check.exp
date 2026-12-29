@@ -58,6 +58,7 @@ lappend check_functions "qconf_modify_exechost"	                ;# Modify exec h
 lappend check_functions "qconf_purge_queue"
 lappend check_functions "qconf_issue_2445"              ;# TS case for IZ 2445
 lappend check_functions "qconf_de_check"
+lappend check_functions "qconf_de_referenced_check"
 lappend check_functions "qconf_shgrp_tree_check"	    ;# List tree like structure of hosts
 lappend check_functions "qconf_shgrp_resolved_check"	;# List  hosts in a group
 lappend check_functions "qconf_modify_hostgroup"
@@ -76,6 +77,7 @@ set check_test_cases(qconf_modify_exechost)                {{PRC-06 covers}}
 set check_test_cases(qconf_purge_queue)                    {{PRC-06 covers}}
 set check_test_cases(qconf_issue_2445)                     {{PRC-06 covers}}
 set check_test_cases(qconf_de_check)                       {{PRC-07 covers}}
+set check_test_cases(qconf_de_referenced_check)            {{PRC-07 covers}}
 set check_test_cases(qconf_shgrp_tree_check)               {{PRC-05 covers}}
 set check_test_cases(qconf_shgrp_resolved_check)           {{PRC-05 covers}}
 set check_test_cases(qconf_modify_hostgroup)               {{PRC-06 covers}}
@@ -1468,6 +1470,193 @@ proc qconf_de_check {} {
    }
 
    ts_log_fine "added execd $execd to cluster"
+}
+
+## @brief qconf -de: which references to an execution host keep it from being deleted
+#
+# A host which host groups and queues reach only through @exec_hosts, at any depth, or through a host
+# name pattern is not named by anybody: it can be deleted, and its queue instances go with it
+# (CS-3745). A host which a host group or a queue names is refused and stays where it is.
+#
+# The host is a non-cluster host without an execution daemon. Patterns are refused by the Open
+# Cluster Scheduler, the objects with a pattern are left out there.
+#
+# @return nothing, errors are reported with ts_log_severe
+proc qconf_de_referenced_check {} {
+   get_current_cluster_config_array ts_config
+
+   if {![is_version_in_range "9.2.0"]} {
+      ts_log_fine "the host group @exec_hosts exists from 9.2 on, nothing to test"
+      return
+   }
+   set host [host_conf_get_non_cluster_host 0]
+   if {$host == ""} {
+      ts_log_fine "no non-cluster host is configured, cannot test the references to a host"
+      return
+   }
+   set host [resolve_host $host 1]
+
+   # a host left behind would fail every following test, so the objects go also after a Tcl error
+   set failed [catch {
+      if {$ts_config(ext_source_dir) != "none"} {
+         qconf_de_referenced_pattern $host
+      }
+      qconf_de_referenced_exec_hosts $host
+      qconf_de_referenced_named $host
+   } message]
+
+   foreach queue {qde_nested.q qde_pattern_group.q qde_pattern.q qde_pattern_after.q qde_other.q} {
+      del_queue $queue "" 1 1 "" "" 0
+   }
+   foreach group {@qde_wrap @qde_named @qde_outer @qde_inner @qde_pattern} {
+      del_hostgroup $group "" "" 0
+   }
+   if {[get_exechost_list host_list] == 0 && [lsearch -exact $host_list $host] >= 0} {
+      start_sge_bin "qconf" "-de $host"
+   }
+
+   if {$failed} {
+      ts_log_severe "the test of the references to host $host was aborted: $message"
+   }
+}
+
+## @brief a queue which reaches the host by a pattern gets its queue instance and loses it again
+#
+# @param host name of the host
+# @return nothing, errors are reported with ts_log_severe
+proc qconf_de_referenced_pattern {host} {
+   set pattern "host:[lindex [split $host "."] 0]*"
+
+   # two queues exist before the host, the third one is created on the host group afterwards
+   set hgroup_conf(hostlist) $pattern
+   add_hostgroup @qde_pattern hgroup_conf
+   add_queue qde_pattern_group.q @qde_pattern queue_conf
+   unset -nocomplain queue_conf
+   add_queue qde_pattern.q $pattern queue_conf
+
+   # the pattern of this queue matches the master host only, the queue must stay as it is
+   get_current_cluster_config_array ts_config
+   set master [resolve_host $ts_config(master_host) 1]
+   unset -nocomplain queue_conf
+   add_queue qde_other.q "host:[lindex [split $master "."] 0]*" queue_conf
+   qconf_de_referenced_instance qde_other.q $master 1
+
+   qconf_de_referenced_add_host $host
+   unset -nocomplain queue_conf
+   add_queue qde_pattern_after.q @qde_pattern queue_conf
+   qconf_de_referenced_instance qde_pattern_group.q $host 1
+   qconf_de_referenced_instance qde_pattern.q $host 1
+   qconf_de_referenced_instance qde_pattern_after.q $host 1
+
+   qconf_de_referenced_instance qde_other.q $master 1
+   qconf_de_referenced_instance qde_other.q $host 0
+
+   # only a restart shows that the queue instances were spooled
+   shutdown_and_restart_qmaster
+   foreach queue {qde_pattern_group.q qde_pattern.q qde_pattern_after.q} {
+      qconf_de_referenced_instance $queue $host 1
+   }
+
+   qconf_de_referenced_run "-de $host" 1
+   qconf_de_referenced_instance qde_pattern_group.q $host 0
+   qconf_de_referenced_instance qde_pattern.q $host 0
+   qconf_de_referenced_instance qde_pattern_after.q $host 0
+   qconf_de_referenced_instance qde_other.q $master 1
+
+   del_queue qde_pattern_group.q "" 1 1
+   del_queue qde_pattern.q "" 1 1
+   del_queue qde_pattern_after.q "" 1 1
+   del_queue qde_other.q "" 1 1
+}
+
+## @brief a host reached only through nested host groups with @exec_hosts can be deleted
+#
+# @param host name of the host
+# @return nothing, errors are reported with ts_log_severe
+proc qconf_de_referenced_exec_hosts {host} {
+   foreach {group members} {@qde_inner @exec_hosts @qde_outer @qde_inner} {
+      unset -nocomplain hgroup_conf
+      set hgroup_conf(hostlist) $members
+      add_hostgroup $group hgroup_conf
+   }
+   add_queue qde_nested.q @qde_outer queue_conf
+
+   qconf_de_referenced_add_host $host
+   qconf_de_referenced_instance qde_nested.q $host 1
+   qconf_de_referenced_run "-de $host" 1
+   qconf_de_referenced_instance qde_nested.q $host 0
+   set output [start_sge_bin "qconf" "-shgrp_resolved @qde_outer"]
+   if {[string match "*$host*" $output]} {
+      ts_log_severe "host $host is still a member of @qde_outer after it was deleted:\n$output"
+   }
+}
+
+## @brief a host which a host group or a queue names cannot be deleted and stays there
+#
+# Uses the queue of qconf_de_referenced_exec_hosts.
+#
+# @param host name of the host
+# @return nothing, errors are reported with ts_log_severe
+proc qconf_de_referenced_named {host} {
+   qconf_de_referenced_add_host $host
+
+   # named by a host group which another one contains
+   foreach {group members} "@qde_named $host @qde_wrap @qde_named" {
+      unset -nocomplain hgroup_conf
+      set hgroup_conf(hostlist) $members
+      add_hostgroup $group hgroup_conf
+   }
+   qconf_de_referenced_run "-de $host" 0
+   if {[get_hostgroup @qde_named hgroup_config] == 0 &&
+       [lsearch -exact $hgroup_config(hostlist) $host] < 0} {
+      ts_log_severe "host $host left @qde_named although qconf -de was refused"
+   }
+   qconf_de_referenced_run "-dattr hostgroup hostlist $host @qde_named" 1
+
+   # named by a queue
+   qconf_de_referenced_run "-aattr queue hostlist $host qde_nested.q" 1
+   qconf_de_referenced_run "-de $host" 0
+   qconf_de_referenced_instance qde_nested.q $host 1
+   qconf_de_referenced_run "-dattr queue hostlist $host qde_nested.q" 1
+   qconf_de_referenced_run "-de $host" 1
+}
+
+## @brief add an execution host without an execution daemon
+#
+# @param host name of the host
+# @return nothing, add_exechost reports an error itself
+proc qconf_de_referenced_add_host {host} {
+   if {[get_exechost_list host_list] == 0 && [lsearch -exact $host_list $host] < 0} {
+      set host_conf(hostname) $host
+      add_exechost host_conf
+   }
+}
+
+## @brief run qconf and check whether it succeeds
+#
+# @param options the options of qconf
+# @param success 1 if qconf has to succeed, 0 if it has to be refused
+# @return nothing, a deviation is reported with ts_log_severe
+proc qconf_de_referenced_run {options success} {
+   set output [start_sge_bin "qconf" $options]
+   if {($prg_exit_state == 0) != $success} {
+      ts_log_severe "qconf $options [expr {$success ? "failed" : "succeeded, it has to be refused"}]:\
+                     \n$output"
+   }
+}
+
+## @brief check whether a cluster queue has a queue instance on a host
+#
+# @param queue the cluster queue
+# @param host name of the host
+# @param expected 1 if the queue instance has to exist, 0 if it must not
+# @return nothing, a deviation is reported with ts_log_severe
+proc qconf_de_referenced_instance {queue host expected} {
+   set output [start_sge_bin "qselect" "-q $queue"]
+   if {[string match "*$queue@$host*" $output] != $expected} {
+      ts_log_severe "queue instance $queue@$host [expr {$expected ? "does not exist" : "still exists"}],\
+                     the queue instances of $queue are:\n$output"
+   }
 }
 
 ############# qconf/qconf_issue_2445() *********************************************
