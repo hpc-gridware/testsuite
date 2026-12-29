@@ -66,6 +66,10 @@ set check_description(4)  "a host which added itself is still removed after a re
 set check_description(5)  "qconf -de drops a host from the host name cache of the master daemon"
 set check_description(6)  "AUTO_REMOVE_HOSTS_AFTER=0 removes no host"
 set check_description(7)  "an unset AUTO_REMOVE_HOSTS_AFTER removes no host"
+set check_description(8)  "a host which became a submit host through an AUTO_ADD_HOSTS rule is no\
+                           submit host any more after its automatic removal"
+set check_description(9)  "a host which became an admin host through an AUTO_ADD_HOSTS rule is no\
+                           admin host any more after its automatic removal"
 
 set check_needs           "init_core_system"
 
@@ -135,6 +139,7 @@ proc auto_remove_hosts_setup_level {} {
    global CHECK_ACT_LEVEL
    global auto_remove_hosts_config_backup auto_remove_hosts_unheard
    global auto_remove_hosts_hgroup auto_remove_hosts_queue auto_remove_hosts_max_unheard
+   global auto_remove_hosts_host auto_remove_hosts_reserved_hgroup auto_remove_hosts_members_before
 
    if {$CHECK_ACT_LEVEL == 4 && $ts_config(spooling_method) == "classic" &&
        ![is_version_in_range "9.2.0"]} {
@@ -145,6 +150,26 @@ proc auto_remove_hosts_setup_level {} {
    if {$CHECK_ACT_LEVEL == 5 && ![is_version_in_range "9.1.9"]} {
       ts_log_config "the master daemon drops a deleted host from its host name cache from 9.1.9 on"
       return 99
+   }
+
+   if {$CHECK_ACT_LEVEL == 8 || $CHECK_ACT_LEVEL == 9} {
+      if {![is_version_in_range "9.2.0"]} {
+         ts_log_config "the submit and admin hosts are host groups which a rule can name from 9.2 on"
+         return 99
+      }
+      set reserved_hgroup [expr {$CHECK_ACT_LEVEL == 8 ? "@submit_hosts" : "@admin_hosts"}]
+      if {[get_hostgroup $reserved_hgroup hgroup_config] != 0} {
+         return 99
+      }
+      # the removal would take away rights which the cluster configuration gave to the host
+      if {[auto_remove_hosts_host_in_list $hgroup_config(hostlist) $auto_remove_hosts_host]} {
+         ts_log_config "host $auto_remove_hosts_host is already a member of $reserved_hgroup, cannot\
+                        test that the automatic removal takes it out again"
+         return 99
+      }
+      # from here on the level owns the entry of the host, and the cleanup may delete it
+      set auto_remove_hosts_reserved_hgroup $reserved_hgroup
+      set auto_remove_hosts_members_before [lsort $hgroup_config(hostlist)]
    }
 
    # we modify qmaster_params and max_unheard
@@ -187,11 +212,21 @@ proc auto_remove_hosts_cleanup_level {} {
    get_current_cluster_config_array ts_config
    global auto_remove_hosts_host auto_remove_hosts_config_backup auto_remove_hosts_unheard
    global auto_remove_hosts_hgroup auto_remove_hosts_queue
+   global auto_remove_hosts_reserved_hgroup auto_remove_hosts_members_before
 
    # make sure that we do not leave an execd behind on the non-cluster host
    if {[info exists auto_remove_hosts_host] && $auto_remove_hosts_host != ""} {
       auto_remove_hosts_remove_host
+
+      # only set when the host was no member before the level; qconf -de keeps such an entry
+      if {[info exists auto_remove_hosts_reserved_hgroup] &&
+          [get_hostgroup $auto_remove_hosts_reserved_hgroup hgroup_config "" "" 0] == 0 &&
+          [auto_remove_hosts_host_in_list $hgroup_config(hostlist) $auto_remove_hosts_host]} {
+         set option [expr {$auto_remove_hosts_reserved_hgroup == "@submit_hosts" ? "-ds" : "-dh"}]
+         start_sge_bin "qconf" "$option $auto_remove_hosts_host"
+      }
    }
+   unset -nocomplain auto_remove_hosts_reserved_hgroup auto_remove_hosts_members_before
 
    del_queue $auto_remove_hosts_queue "" 1 1 "" "" 0
    del_hostgroup $auto_remove_hosts_hgroup "" "" 0
@@ -237,6 +272,10 @@ proc auto_remove_hosts_run_level {} {
       }
       7 {
          auto_remove_hosts_switched_off ""
+      }
+      8 -
+      9 {
+         auto_remove_hosts_leaves_reserved_hgroup
       }
       default {
          ts_log_severe "no test defined for run level $CHECK_ACT_LEVEL"
@@ -976,6 +1015,76 @@ proc auto_remove_hosts_switched_off {remove_after} {
    }
 
    auto_remove_hosts_remove_host
+}
+
+## @brief levels 8 and 9: a removed host loses the submit or admin rights a rule gave to it
+#
+# The rule names @submit_hosts (level 8) or @admin_hosts (level 9), which only 9.2 and later have.
+# The other members of the host group have to stay (CS-3744).
+#
+# @return nothing
+proc auto_remove_hosts_leaves_reserved_hgroup {} {
+   global auto_remove_hosts_host auto_remove_hosts_hgroup auto_remove_hosts_after
+   global auto_remove_hosts_reserved_hgroup auto_remove_hosts_members_before
+
+   set reserved_hgroup $auto_remove_hosts_reserved_hgroup
+   ts_log_fine "testing that a removed host leaves $reserved_hgroup"
+   if {![auto_remove_hosts_add_host "$auto_remove_hosts_host:$reserved_hgroup" \
+                                    $auto_remove_hosts_after]} {
+      return
+   }
+
+   # the host is added to the host group after it was added to the execution host list
+   set joined 0
+   set end_time [expr {[clock seconds] + [ts_scale_timeout 30]}]
+   while {!$joined && [clock seconds] < $end_time} {
+      if {[get_hostgroup $reserved_hgroup hgroup_config "" "" 0] == 0 &&
+          [auto_remove_hosts_host_in_list $hgroup_config(hostlist) $auto_remove_hosts_host]} {
+         set joined 1
+      } else {
+         sleep_for_seconds 2
+      }
+   }
+   if {!$joined} {
+      ts_log_severe "host $auto_remove_hosts_host was not added to $reserved_hgroup although the\
+                     matching rule names it"
+      return
+   }
+
+   # the unknown state is read from the queue instance of the test queue
+   unset -nocomplain hgroup_change
+   set hgroup_change(hostlist) $auto_remove_hosts_host
+   if {[mod_hostgroup $auto_remove_hosts_hgroup hgroup_change] < 0} {
+      return
+   }
+
+   shutdown_system_daemon $auto_remove_hosts_host "execd"
+   if {[auto_remove_hosts_wait_for_unknown] < 0} {
+      return
+   }
+
+   set timeout [auto_remove_hosts_removal_timeout $auto_remove_hosts_after]
+   if {![auto_remove_hosts_wait_for_removal $auto_remove_hosts_host 1 $timeout]} {
+      ts_log_severe "host $auto_remove_hosts_host is still an execution host although it has been\
+                     unknown for more than [ts_scale_timeout $timeout] seconds and\
+                     AUTO_REMOVE_HOSTS_AFTER is $auto_remove_hosts_after"
+      return
+   }
+   auto_remove_hosts_verify_aftermath
+
+   if {[get_hostgroup $reserved_hgroup hgroup_config] != 0} {
+      return
+   }
+   if {[auto_remove_hosts_host_in_list $hgroup_config(hostlist) $auto_remove_hosts_host]} {
+      ts_log_severe "host $auto_remove_hosts_host is still a member of $reserved_hgroup although it\
+                     was removed from the cluster"
+   } elseif {[lsort $hgroup_config(hostlist)] != $auto_remove_hosts_members_before} {
+      ts_log_severe "the members of $reserved_hgroup changed with the removal of host\
+                     $auto_remove_hosts_host:\nbefore: $auto_remove_hosts_members_before\nafter:\
+                     [lsort $hgroup_config(hostlist)]"
+   } else {
+      ts_log_fine "host $auto_remove_hosts_host left $reserved_hgroup, the other members stayed"
+   }
 }
 
 ## @brief level 0: a value which is not a time is rejected when the configuration is modified
