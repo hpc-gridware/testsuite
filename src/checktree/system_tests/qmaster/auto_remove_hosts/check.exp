@@ -261,6 +261,9 @@ proc auto_remove_hosts_cleanup_level {} {
 # - @autoremove_pattern contains a pattern which matches the non-cluster host. A pattern is refused
 #   by the Open Cluster Scheduler, the objects with a pattern are left out there
 #
+# Level 10 also puts @exec_hosts into @submit_hosts. It is prepared here, and the cleanup takes the entry
+# out again. A cluster which has the entry already, or the host as a submit host, is not supported.
+#
 # auto_remove_hosts_reach_queues receives the queues which reach every execution host, or the
 # non-cluster host by the pattern, without naming it.
 #
@@ -268,7 +271,20 @@ proc auto_remove_hosts_cleanup_level {} {
 proc auto_remove_hosts_add_group_objects {} {
    get_current_cluster_config_array ts_config
    global auto_remove_hosts_host auto_remove_hosts_extra_groups auto_remove_hosts_extra_queues
-   global auto_remove_hosts_reach_queues
+   global auto_remove_hosts_reach_queues auto_remove_hosts_submit_nested
+   global CHECK_ACT_LEVEL
+
+   if {$CHECK_ACT_LEVEL == 10} {
+      if {[get_hostgroup "@submit_hosts" hgroup_config] != 0} {
+         return 0
+      }
+      if {[lsearch -exact $hgroup_config(hostlist) "@exec_hosts"] >= 0 ||
+          [auto_remove_hosts_host_in_list $hgroup_config(hostlist) $auto_remove_hosts_host]} {
+         ts_log_config "@submit_hosts already contains @exec_hosts or host $auto_remove_hosts_host"
+         return 0
+      }
+      set auto_remove_hosts_submit_nested 1
+   }
 
    set groups {@autoremove_hand NONE @autoremove_inner @exec_hosts @autoremove_outer @autoremove_inner}
    set queues {autoremove_exec.q @exec_hosts autoremove_nested.q @autoremove_outer}
@@ -308,8 +324,16 @@ proc auto_remove_hosts_add_group_objects {} {
 # @return nothing
 proc auto_remove_hosts_del_group_objects {} {
    global auto_remove_hosts_extra_groups auto_remove_hosts_extra_queues
-   global auto_remove_hosts_reach_queues
+   global auto_remove_hosts_reach_queues auto_remove_hosts_submit_nested
 
+   # only set when the entry was not there before the level
+   if {[info exists auto_remove_hosts_submit_nested]} {
+      if {[get_hostgroup "@submit_hosts" hgroup_config "" "" 0] == 0 &&
+          [lsearch -exact $hgroup_config(hostlist) "@exec_hosts"] >= 0} {
+         start_sge_bin "qconf" "-dattr hostgroup hostlist @exec_hosts @submit_hosts"
+      }
+      unset auto_remove_hosts_submit_nested
+   }
    if {[info exists auto_remove_hosts_extra_queues]} {
       foreach queue $auto_remove_hosts_extra_queues {
          del_queue $queue "" 1 1 "" "" 0
@@ -1143,6 +1167,8 @@ proc auto_remove_hosts_leaves_reserved_hgroup {} {
       return
    }
 
+   auto_remove_hosts_verify_right $reserved_hgroup 1 "after the host added itself"
+
    # the unknown state is read from the queue instance of the test queue
    unset -nocomplain hgroup_change
    set hgroup_change(hostlist) $auto_remove_hosts_host
@@ -1163,6 +1189,7 @@ proc auto_remove_hosts_leaves_reserved_hgroup {} {
       return
    }
    auto_remove_hosts_verify_aftermath
+   auto_remove_hosts_verify_right $reserved_hgroup 0 "after the removal"
 
    if {[get_hostgroup $reserved_hgroup hgroup_config] != 0} {
       return
@@ -1260,6 +1287,11 @@ proc auto_remove_hosts_leaves_all_groups {} {
    auto_remove_hosts_verify_member "@autoremove_outer" 1 1 "after the host added itself"
    auto_remove_hosts_verify_reach_queues "after the host added itself"
 
+   # an execution host is a submit host only if @submit_hosts contains @exec_hosts
+   auto_remove_hosts_verify_right "@submit_hosts" 0 "without @exec_hosts in @submit_hosts"
+   start_sge_bin "qconf" "-aattr hostgroup hostlist @exec_hosts @submit_hosts"
+   auto_remove_hosts_verify_right "@submit_hosts" 1 "with @exec_hosts in @submit_hosts"
+
    shutdown_system_daemon $auto_remove_hosts_host "execd"
    if {[auto_remove_hosts_wait_for_unknown] < 0} {
       return
@@ -1276,6 +1308,63 @@ proc auto_remove_hosts_leaves_all_groups {} {
    auto_remove_hosts_verify_member "@autoremove_hand" 0 0 "after the removal"
    auto_remove_hosts_verify_member "@exec_hosts" 0 0 "after the removal"
    auto_remove_hosts_verify_member "@autoremove_outer" 0 1 "after the removal"
+   auto_remove_hosts_verify_member "@submit_hosts" 0 1 "after the removal"
+   auto_remove_hosts_verify_right "@submit_hosts" 0 "after the removal"
+
+   # the host comes back: it is added like a new one, the entry made by hand is not restored
+   if {![auto_remove_hosts_add_host "$auto_remove_hosts_host:$auto_remove_hosts_hgroup" \
+                                    $auto_remove_hosts_after]} {
+      return
+   }
+   # the host group of the rule follows the execution host list within the same registration
+   sleep_for_seconds 5
+   set when "after the removed host added itself again"
+   auto_remove_hosts_verify_member $auto_remove_hosts_hgroup 1 0 $when
+   auto_remove_hosts_verify_member "@autoremove_hand" 0 0 $when
+   auto_remove_hosts_verify_member "@autoremove_outer" 1 1 $when
+   auto_remove_hosts_verify_reach_queues $when
+   auto_remove_hosts_verify_right "@submit_hosts" 1 $when
+
+   # only a host with the marker is removed again; qconf shows it when MORE_INFO is set
+   set my_env(MORE_INFO) "1"
+   set output [start_sge_bin "qconf" "-se $auto_remove_hosts_host" "" "" prg_exit_state 60 "" "bin" \
+                             output_lines my_env]
+   if {![regexp {auto_added_time[ \t]+([^ \t\r\n]+)} $output match marker] || $marker == "NONE"} {
+      ts_log_severe "$when: it is not marked as a host which added itself:\n$output"
+   }
+}
+
+## @brief check whether the non-cluster host has the right of a submit or admin host
+#
+# The right is used from the host, a host list would not show whether it is granted. A refusal has to
+# name the missing right, any other failure is an error.
+#
+# @param reserved_hgroup "@submit_hosts" to submit a job, "@admin_hosts" to change the configuration
+# @param expected 1 if the host must have the right, 0 if it must be refused
+# @param when when the check is done, for the error message
+# @return nothing, a deviation is reported with ts_log_severe
+proc auto_remove_hosts_verify_right {reserved_hgroup expected when} {
+   get_current_cluster_config_array ts_config
+   global auto_remove_hosts_host
+
+   if {$reserved_hgroup == "@submit_hosts"} {
+      set output [start_sge_bin "qsub" "-h -b y -o /dev/null -j y /bin/true" $auto_remove_hosts_host]
+      set granted [regexp {Your job ([0-9]+)} $output match job_id]
+      set refusal [translate_macro MSG_SGETEXT_NOSUBMITHOST_S "*"]
+      if {$granted} {
+         start_sge_bin "qdel" $job_id
+      }
+   } else {
+      # the master host is an admin host, so nothing changes, and only an admin host is told so
+      set output [start_sge_bin "qconf" "-ah $ts_config(master_host)" $auto_remove_hosts_host]
+      set refusal [translate_macro MSG_SGETEXT_NOADMINHOST_S "*"]
+      set granted [string match "*already exists*" $output]
+   }
+
+   if {$granted != $expected || (!$expected && ![string match "*$refusal*" $output])} {
+      ts_log_severe "$when: host $auto_remove_hosts_host [expr {$expected ? "must have" : "must not have"}]\
+                     the right of $reserved_hgroup, but the answer was:\n$output"
+   }
 }
 
 ## @brief level 11: a host which cannot be removed keeps its host groups

@@ -53,6 +53,7 @@ lappend check_functions "auto_add_hosts_slots_from_num_proc"
 lappend check_functions "auto_add_hosts_first_match_wins"
 lappend check_functions "auto_add_hosts_no_match"
 lappend check_functions "auto_add_hosts_invalid_rules"
+lappend check_functions "auto_add_hosts_system_hostgroups"
 
 # -------- local test procedures: initialization------------------------------
 
@@ -345,6 +346,38 @@ proc auto_add_hosts_remove_host {} {
       if {$prg_exit_state != 0} {
          ts_log_severe "deleting the execution host $auto_add_hosts_host failed:\n$output"
       }
+   }
+}
+
+## @brief a rule which names a host group nobody may write does not keep the host from joining
+#
+# @exec_hosts is maintained by the master daemon, and the host group of a cluster queue belongs to the
+# queue. What such a rule means is not documented, so only this is asserted: the host is added, and the
+# master daemon goes on working. Both host groups exist from 9.2 on.
+#
+# @return nothing
+proc auto_add_hosts_system_hostgroups {} {
+   global auto_add_hosts_host auto_add_hosts_queue
+
+   if {![is_version_in_range "9.2.0"]} {
+      ts_log_fine "the host group @exec_hosts exists from 9.2 on, nothing to test"
+      return
+   }
+
+   foreach hgroup "@exec_hosts @@$auto_add_hosts_queue" {
+      ts_log_fine "testing a rule which names $hgroup"
+      if {[auto_add_hosts_set_rules "$auto_add_hosts_host:$hgroup" 0] < 0} {
+         ts_log_fine "the rule which names $hgroup is rejected"
+         continue
+      }
+      startup_execd $auto_add_hosts_host
+      if {![auto_add_hosts_wait_for_exechost $auto_add_hosts_host 1]} {
+         ts_log_severe "host $auto_add_hosts_host was not added by a rule which names $hgroup"
+      }
+      if {[get_hostgroup $hgroup hgroup_config "" "" 0] == 0} {
+         ts_log_fine "after a rule which names $hgroup it contains $hgroup_config(hostlist)"
+      }
+      auto_add_hosts_remove_host
    }
 }
 
