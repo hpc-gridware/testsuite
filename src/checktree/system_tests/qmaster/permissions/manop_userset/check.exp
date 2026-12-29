@@ -51,6 +51,8 @@ lappend check_functions "manop_userset_perm_test"
 # above already enforces for the whole check.
 lappend check_functions "manop_userset_reserved_nodelete"
 lappend check_functions "manop_userset_reserved_mustbeacl"
+# CS-3706: an administrator may make the lists a department in addition (type ACL,DEPT)
+lappend check_functions "manop_userset_reserved_department"
 
 # the test cases of the RBAC specification each function performs (covers)
 # or verifies a precondition of (prepares), see doc/reports/format.md
@@ -82,7 +84,15 @@ proc manop_userset_perm_setup {} {
 #
 # @return none
 proc manop_userset_perm_cleanup {} {
-   global manop_perm_operator manop_perm_victim CHECK_USER manop_reserved_orig
+   global manop_perm_operator manop_perm_victim CHECK_USER manop_reserved_orig manop_dept_job_ids
+
+   # held jobs of manop_userset_reserved_department the test did not get to deleting
+   if {[info exists manop_dept_job_ids]} {
+      foreach job_id $manop_dept_job_ids {
+         delete_job $job_id 1
+      }
+      unset manop_dept_job_ids
+   }
 
    manop_reserved_restore_all
    unset -nocomplain manop_reserved_orig
@@ -175,13 +185,13 @@ proc manop_userset_perm_test {} {
 }
 
 # ---------------------------------------------------------------------------
-# CS-3660: the reserved access lists cannot be deleted or retyped
+# CS-3660: the reserved access lists cannot be deleted and their type must contain ACL
 # ---------------------------------------------------------------------------
 
 ## @brief Describe the state of a userset array that matters for the reserved lists.
 #
 # Only the type and the set of entries decide whether a reserved list is intact;
-# the entries are compared as a sorted set because qconf may print them in any order.
+# the types and the entries are compared as sorted sets because qconf may print them in any order.
 #
 # @param us_var name of an array as filled by get_userset
 # @return "type <TYPE> entries <sorted entry list>"
@@ -194,7 +204,13 @@ proc manop_reserved_state_of {us_var} {
          lappend entries $entry
       }
    }
-   return "type [string toupper [string trim $us(type)]] entries [lsort -unique $entries]"
+   set types {}
+   foreach type [split [string toupper $us(type)] ", \t\n"] {
+      if {$type ne ""} {
+         lappend types $type
+      }
+   }
+   return "type [join [lsort -unique $types] ","] entries [lsort -unique $entries]"
 }
 
 ## @brief Read the current state of a reserved access list.
@@ -375,7 +391,136 @@ proc manop_reserved_set_type {name type option host user} {
    return [start_vi_edit "qconf" "-mu $name" $vi_commands messages $host $user]
 }
 
-## @brief The reserved access lists stay of type ACL.
+## @brief Check that a saved reserved access list has the given type and its saved entries.
+#
+# @param name name of the access list, "manager" or "operator"
+# @param type the expected type, "ACL" or "ACL,DEPT"
+# @param when when the check is done, for the error message
+# @return none (reports a deviation via ts_log_severe)
+proc manop_reserved_check {name type when} {
+   global manop_reserved_orig
+
+   array set expected $manop_reserved_orig($name)
+   set expected(type) $type
+   set want [manop_reserved_state_of expected]
+   set have [manop_reserved_state $name]
+   if {$have ne $want} {
+      ts_log_severe "$when: the reserved access list \"$name\" is \"$have\", expected \"$want\""
+   }
+}
+
+## @brief Submit a held job and check that it is assigned to the department "manager".
+#
+# The job is deleted again. Until then its id is in the global list manop_dept_job_ids, from which the cleanup
+# function deletes what is left.
+#
+# @param submit_args further arguments for qsub, e.g. "-dept manager", may be empty
+# @param submit_user the user who submits the job
+# @param delete_user the user who deletes the job
+# @param host        host to run the commands on
+# @return none (reports failures via ts_log_severe)
+proc manop_reserved_check_job {submit_args submit_user delete_user host} {
+   global manop_dept_job_ids
+
+   set job_id [submit_job "-h -b y $submit_args /bin/true" 1 60 $host $submit_user]
+   if {$job_id <= 0} {
+      return
+   }
+   lappend manop_dept_job_ids $job_id
+
+   set department ""
+   if {[get_qstat_j_info $job_id job_info] && [info exists job_info(department)]} {
+      set department [string trim $job_info(department)]
+   }
+   if {$department ne "manager"} {
+      ts_log_severe "job of \"$submit_user\" (qsub $submit_args) has department \"$department\", not \"manager\""
+   }
+
+   if {[delete_job $job_id 1 0 1 $delete_user $host] == 0} {
+      set manop_dept_job_ids [lsearch -all -inline -not -exact $manop_dept_job_ids $job_id]
+   }
+}
+
+## @brief The reserved access lists can be a department in addition (CS-3706).
+#
+# Both lists have the type ACL by default. ACL,DEPT is accepted via qconf -Mu and via qconf -mu, survives a
+# qmaster restart and can be set back to ACL; DEPT alone is refused also then. While the lists are departments
+# the members keep their manager and operator rights and can be removed again. A job can be submitted into the
+# department by a member, but not by somebody else, and a user who is in no other department gets it by default.
+#
+# @return none (reports failures via ts_log_severe)
+proc manop_userset_reserved_department {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER manop_perm_operator manop_perm_victim
+
+   set host $ts_config(master_host)
+   manop_reserved_restore_all
+
+   foreach name {operator manager} {
+      if {![manop_reserved_save $name]} {
+         manop_reserved_restore_all
+         return
+      }
+      manop_reserved_check $name "ACL" "by default"
+
+      # the last type stays set for the checks below
+      foreach {option type} {-Mu ACL,DEPT -Mu ACL -mu ACL,DEPT -mu ACL -Mu ACL,DEPT} {
+         set output [manop_reserved_set_type $name $type $option $host $CHECK_USER]
+         ts_log_fine "qconf $option \"$name\" with type $type: $output"
+         manop_reserved_check $name $type "after qconf $option with type $type"
+      }
+
+      # ACL cannot be taken away from a list that is a department either
+      set expected [translate_macro MSG_USERSET_RESERVED_MUSTBEACL_S $name]
+      set output [manop_reserved_set_type $name "DEPT" "-Mu" $host $CHECK_USER]
+      if {![string match "*$expected*" $output]} {
+         ts_log_severe "DEPT alone was not refused for \"$name\" with ACL,DEPT.\nExpected: $expected\nOutput:\n$output"
+      }
+      manop_reserved_check $name "ACL,DEPT" "after the attempt to set type DEPT"
+   }
+
+   shutdown_and_restart_qmaster
+   foreach name {operator manager} {
+      manop_reserved_check $name "ACL,DEPT" "after a qmaster restart"
+   }
+
+   # a member can submit into the department, somebody who is no member cannot; the operator
+   # deletes the job, a right operators keep for the jobs of other users
+   manop_reserved_check_job "-dept manager" $CHECK_USER $manop_perm_operator $host
+   set result [submit_job "-h -b y -dept manager /bin/true" 0 60 $host $manop_perm_operator "" 1 "qsub" 1 output]
+   set expected [translate_macro MSG_JOB_USERNOTPARTDEPT_SS $manop_perm_operator "manager"]
+   if {$result >= 0 || ![string match "*$expected*" $output]} {
+      ts_log_severe "-dept manager not refused for non-member \"$manop_perm_operator\".\nExpected: $expected\n$output"
+      if {$result > 0} {
+         delete_job $result 1
+      }
+   }
+
+   # as long as the user is in no second department, the job needs no -dept
+   manop_perm_qconf "-am $manop_perm_victim" $host $CHECK_USER
+   manop_reserved_check_job "" $manop_perm_victim $manop_perm_victim $host
+
+   # a member of the manager list is a manager: only a manager may add an operator
+   set output [manop_perm_qconf "-ao $manop_perm_victim" $host $manop_perm_victim]
+   set operators [manop_perm_qconf "-so" $host $CHECK_USER]
+   if {[lsearch -exact $operators $manop_perm_victim] < 0} {
+      ts_log_severe "manager \"$manop_perm_victim\" could not add an operator:\n$output\n-so:\n$operators"
+   }
+
+   # removing a member works too; to be checked before -Mu below writes the saved entries back
+   manop_perm_qconf "-do $manop_perm_victim" $host $CHECK_USER
+   manop_reserved_check "operator" "ACL,DEPT" "after qconf -do $manop_perm_victim"
+   manop_perm_qconf "-dm $manop_perm_victim" $host $CHECK_USER
+   manop_reserved_check "manager" "ACL,DEPT" "after qconf -dm $manop_perm_victim"
+
+   foreach name {operator manager} {
+      manop_reserved_set_type $name "ACL" "-Mu" $host $CHECK_USER
+      manop_reserved_check $name "ACL" "after the type was set back"
+   }
+   manop_reserved_restore_all
+}
+
+## @brief The type of the reserved access lists must contain ACL.
 #
 # Changing "operator" and "manager" to type DEPT via qconf -Mu and via qconf -mu
 # as a manager must be refused with MSG_USERSET_RESERVED_MUSTBEACL_S, and both
