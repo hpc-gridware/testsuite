@@ -1,0 +1,281 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3735: when several identical parallel jobs (same job category) were dispatched in the same
+# scheduling run, the first job got a correct queue, the following ones could get slots in a queue
+# instance the scheduler had already rejected for this job category. The rejected queue instance was
+# put on the skip list of the category, and for the following jobs it was skipped without clearing
+# the tag of the first queue filtering step, so slots were allocated in it.
+#
+# The check creates a queue which does not fit the jobs and puts it before a fitting queue in the
+# queue order (queue_sort_method seqno). Both queues are on a single host: with several hosts the
+# load adjustment sends the next job to another host, whose queue instances are not on the skip list
+# yet. Three identical parallel jobs are submitted on hold and released together, so that they are
+# dispatched in the same scheduling run. Every task of every job has to run in the fitting queue.
+# The unsuitable queue
+#    - has a FORCED resource the jobs do not request,
+#    - lacks the FORCED resource the jobs request (the fitting queue has it and comes second),
+#    - has an h_rt limit below the h_rt request of the jobs.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_version_range
+global check_root_access_needs
+
+set check_version_range {"9.1.10 9.2.0"}
+
+set check_root_access_needs "no"
+
+set check_name           "issue_3735"
+set check_category       "BUG SCHEDULER PARALLEL VERIFIED"
+set check_description(0) "identical parallel jobs dispatched in one run get only fitting queues"
+
+set check_needs          "init_core_system"
+
+set check_setup_function issue_3735_setup
+set check_cleanup_function issue_3735_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3735_forced_not_requested"
+lappend check_functions "issue_3735_forced_requested"
+lappend check_functions "issue_3735_h_rt_limit"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief create the complex, the parallel environment and the fitting queue, sort queues by seqno
+#
+# @return 0 on success, 99 when the check cannot run
+proc issue_3735_setup {} {
+   global issue_3735_complex_backup issue_3735_sched_backup issue_3735_slots_backup
+   global issue_3735_host
+
+   set issue_3735_host [host_conf_get_suited_hosts]
+
+   # all jobs run on this host, they need more slots than a host with few cores offers
+   setup_host_slots_for_binding $issue_3735_host issue_3735_slots_backup
+
+   get_complex issue_3735_complex_backup
+   set complex(issue_3735_special) "i3735 BOOL == FORCED NO 0 0"
+   if {[set_complex complex] < 0} {
+      return 99
+   }
+
+   set pe(slots) 999
+   set pe(allocation_rule) "\$fill_up"
+   if {[add_pe "issue_3735.pe" pe] < 0} {
+      return 99
+   }
+
+   # enough slots for all jobs
+   set q(slots) 12
+   set q(pe_list) "issue_3735.pe"
+   if {[add_queue "issue_3735_fit.q" $issue_3735_host q] < 0} {
+      return 99
+   }
+
+   get_schedd_config issue_3735_sched_backup
+   set sched(queue_sort_method) "seqno"
+   if {[set_schedd_config sched] < 0} {
+      return 99
+   }
+
+   return 0
+}
+
+## @brief remove jobs, queues, parallel environment and complex, restore the scheduler configuration
+#
+# @return none
+proc issue_3735_cleanup {} {
+   global issue_3735_complex_backup issue_3735_sched_backup issue_3735_slots_backup
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+
+   if {[get_queue_list queue_list] == 0} {
+      foreach queue {"issue_3735_fit.q" "issue_3735_other.q"} {
+         if {[lsearch -exact $queue_list $queue] >= 0} {
+            del_queue $queue "" 1 1
+         }
+      }
+   }
+   del_pe "issue_3735.pe"
+
+   if {[info exists issue_3735_sched_backup]} {
+      set_schedd_config issue_3735_sched_backup
+   }
+   if {[info exists issue_3735_complex_backup]} {
+      reset_complex issue_3735_complex_backup
+   }
+   if {[info exists issue_3735_slots_backup]} {
+      cleanup_host_slots_for_binding issue_3735_slots_backup
+   }
+
+   unset -nocomplain issue_3735_complex_backup issue_3735_sched_backup issue_3735_slots_backup
+   unset -nocomplain issue_3735_host
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief the cluster queues the tasks of the running jobs are running in
+#
+# @param queues_var name of an array which gets, per job id, the list of cluster queues
+# @return none
+proc issue_3735_running_queues {queues_var} {
+   upvar $queues_var queues
+
+   unset -nocomplain queues
+   set output [start_sge_bin "qstat" "-s r -g t"]
+   ts_log_fine $output
+   set job_id ""
+   foreach line [split $output "\n"] {
+      set first [lindex $line 0]
+      if {[string is integer -strict $first]} {
+         set job_id $first
+      }
+      if {$job_id eq ""} {
+         continue
+      }
+      foreach token $line {
+         set pos [string first "@" $token]
+         if {$pos > 0} {
+            lappend queues($job_id) [string range $token 0 [expr $pos - 1]]
+         }
+      }
+   }
+}
+
+## @brief dispatch identical parallel jobs in one scheduling run, check their queues
+#
+# The queue issue_3735_other.q is created with the given attributes, it holds the same slots and
+# parallel environment as issue_3735_fit.q. Three identical jobs are submitted on hold and released
+# together.
+#
+# @param other_conf name of an array with the attributes of issue_3735_other.q
+# @param fit_seq_no seq_no of issue_3735_fit.q
+# @param other_seq_no seq_no of issue_3735_other.q
+# @param job_args additional submit arguments of the jobs
+# @param expected the cluster queue all tasks have to run in
+# @return none
+proc issue_3735_dispatch {other_conf fit_seq_no other_seq_no job_args expected} {
+   global issue_3735_host
+   upvar $other_conf conf
+
+   set conf(slots) 12
+   set conf(pe_list) "issue_3735.pe"
+   set conf(seq_no) $other_seq_no
+   if {[add_queue "issue_3735_other.q" $issue_3735_host conf] < 0} {
+      return
+   }
+   set fit(seq_no) $fit_seq_no
+   if {[mod_queue "issue_3735_fit.q" "" fit] < 0} {
+      del_queue "issue_3735_other.q" "" 1 1
+      return
+   }
+
+   set job_ids {}
+   set args "-h -pe issue_3735.pe 4 $job_args -o /dev/null -j y -b y sleep 1000"
+   for {set i 0} {$i < 3} {incr i} {
+      set job_id [submit_job $args]
+      if {$job_id <= 0} {
+         break
+      }
+      lappend job_ids $job_id
+   }
+
+   if {[llength $job_ids] == 3} {
+      set output [start_sge_bin "qrls" [join $job_ids ","]]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "qrls [join $job_ids ","] failed:\n$output"
+      } else {
+         set started 1
+         foreach job_id $job_ids {
+            if {[wait_for_jobstart $job_id "" 60] != 0} {
+               set started 0
+               break
+            }
+         }
+         if {$started} {
+            issue_3735_running_queues queues
+            foreach job_id $job_ids {
+               if {![info exists queues($job_id)]} {
+                  ts_log_severe "found no queue of the running job $job_id"
+                  continue
+               }
+               foreach queue $queues($job_id) {
+                  if {$queue ne $expected} {
+                     set msg "job $job_id ($job_args) runs in $queue, expected $expected only:"
+                     ts_log_severe "$msg $queues($job_id)"
+                     break
+                  }
+               }
+            }
+         }
+      }
+   }
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   del_queue "issue_3735_other.q" "" 1 1
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief jobs without a request for a FORCED resource must not run in the queue which has it
+#
+# @return none
+proc issue_3735_forced_not_requested {} {
+   set other(complex_values) "issue_3735_special=TRUE"
+   issue_3735_dispatch other 10 0 "" "issue_3735_fit.q"
+}
+
+## @brief jobs requesting a FORCED resource must run only in the queue which has it
+#
+# The queue with the resource comes second in the queue order.
+#
+# @return none
+proc issue_3735_forced_requested {} {
+   set fit(complex_values) "issue_3735_special=TRUE"
+   if {[mod_queue "issue_3735_fit.q" "" fit] < 0} {
+      return
+   }
+   set other(complex_values) "NONE"
+   issue_3735_dispatch other 10 0 "-l issue_3735_special" "issue_3735_fit.q"
+
+   set fit(complex_values) "NONE"
+   mod_queue "issue_3735_fit.q" "" fit
+}
+
+## @brief jobs with an h_rt request must not run in a queue with a lower h_rt limit
+#
+# @return none
+proc issue_3735_h_rt_limit {} {
+   set other(h_rt) "0:1:0"
+   issue_3735_dispatch other 10 0 "-l h_rt=3600" "issue_3735_fit.q"
+}
