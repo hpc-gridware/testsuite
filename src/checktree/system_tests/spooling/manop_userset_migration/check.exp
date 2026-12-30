@@ -79,7 +79,7 @@ global check_cleanup_function
 set check_version_range   "9.2.0"
 set check_name            "manop_userset_migration"
 set check_category        "COMPATIBILITY SYSTEM SPOOLING RBAC VERIFIED"
-set check_description(0)  "upgrade of a pre-9.2 configuration migrates managers/operators into the reserved manager/operator access lists (CS-2394)"
+set check_description(0)  "upgrade of a pre-9.2 configuration migrates managers/operators into the reserved manager/operator access lists (CS-2394) and resets the shares of pure access lists (CS-3751)"
 
 set check_root_access_needs "yes"
 
@@ -153,7 +153,7 @@ proc manop_append_to_file {host user file name} {
 
 ## @brief Upgrade a pre-9.2 configuration into the running cluster and assert that
 #         the managers/operators of the old cluster arrive in the reserved access
-#         lists.
+#         lists, and that a pure access list with shares arrives without them.
 #
 # @return none (reports failures via ts_log_severe)
 proc manop_userset_migration_check {} {
@@ -184,11 +184,23 @@ proc manop_userset_migration_check {} {
       return
    }
 
+   # access lists with shares, as versions before the refusal of CS-3751 could store them
+   foreach {acl type} {cs3751acl "ACL" cs3751dept "DEPT" cs3751both "ACL DEPT"} {
+      unset -nocomplain content
+      set content(0) 5
+      set content(1) "name    $acl"
+      set content(2) "type    $type"
+      set content(3) "fshare  5"
+      set content(4) "oticket 7"
+      set content(5) "entries NONE"
+      write_remote_file $host $CHECK_USER "$bckp_dir/usersets/$acl" content
+   }
+
    # 2. upgrade the saved configuration and load it into the running cluster
    if {![manop_upgrade_config $bckp_dir]} {
       return
    }
-   installer_load_config $bckp_dir
+   installer_load_config $bckp_dir "cont_if_exist" load_output
 
    # 3. the old managers/operators reached the manager/operator lists.
    #    -sm/-so are unchanged interfaces and now read the reserved access lists.
@@ -217,7 +229,24 @@ proc manop_userset_migration_check {} {
       ts_log_severe "manager \"$manop_marker_manager\" is not an entry of the \"manager\" access list - the manop CLI and the userset interface disagree:\n$manager_acl"
    }
 
-   # 5. on disk, with classic spooling only - the other spooling methods keep the objects in
+   # 5. the values a pure access list must not have are reset and reported, a department keeps them (CS-3751)
+   foreach {acl fshare oticket} {cs3751acl 0 0 cs3751dept 5 7 cs3751both 5 7} {
+      unset -nocomplain us
+      if {[get_userset $acl us] != 0} {
+         ts_log_severe "access list \"$acl\" of the old configuration was not migrated"
+         continue
+      }
+      if {$us(fshare) != $fshare || $us(oticket) != $oticket} {
+         ts_log_severe "access list \"$acl\" has fshare $us(fshare) and oticket $us(oticket) after the upgrade,\
+                        expected $fshare and $oticket"
+      }
+      set reported [regexp -line "access list \"$acl\" .*fshare 5 .*set to 0" $load_output]
+      if {$reported != ($fshare == 0)} {
+         ts_log_severe "wrong report about the shares of access list \"$acl\" (reported: $reported):\n$load_output"
+      }
+   }
+
+   # 6. on disk, with classic spooling only - the other spooling methods keep the objects in
    #    their database: members live in the usersets object dir ...
    if {$ts_config(spooling_method) == "classic"} {
       foreach acl {manager operator} {

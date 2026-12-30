@@ -768,11 +768,17 @@ proc installer_adapt_backup_to_cluster {backup_dir {dry_run 0}} {
 #                                    abort for all other errors
 #        "abort"                   - exit on any error
 #        "continue"                - continue on any error
+# @param output_var name of a variable that receives the output of the load script, default is none
 # @return exit code of the load script
 #
-proc installer_load_config {{backup_dir ""} {on_error "cont_if_exist"}} {
+proc installer_load_config {{backup_dir ""} {on_error "cont_if_exist"} {output_var ""}} {
    get_current_cluster_config_array ts_config
    global CHECK_USER
+
+   if {$output_var ne ""} {
+      upvar $output_var result
+      set result ""
+   }
 
    # backup script
    if {[is_version_in_range "9.0.0" "9.0.99"]} {
