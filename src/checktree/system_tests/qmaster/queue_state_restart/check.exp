@@ -1,0 +1,701 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# The suspend and disable states which a calendar and suspend on subordinate give to a queue are derived again when
+# sge_qmaster starts: from the time of day and from the slots which the running jobs use. The check records what a
+# restart does to them and to the jobs (CS-3765).
+#
+# Not only the state letters are looked at but the processes of the jobs as well: a job whose queue is suspended has
+# to be stopped, and it has to run again when the last reason for the suspension is gone.
+#
+# Many queues share one restart. Every case is a queue of its own on the same host, so the cases do not influence
+# each other. The jobs are named after their queue, "qsr_x.q" or "qsr_x.q#2" for the second job there.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "queue_state_restart"
+set check_category        "CALENDAR SYSTEM SPOOLING AR VERIFIED"
+set check_description(0)  "calendars switch while sge_qmaster is down, also with subordinate and manual suspend"
+set check_description(1)  "queue-wise and slot-wise subordination, ambiguous queues and reservations over a restart"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# the qmaster is restarted
+set check_root_access_needs "yes"
+
+# setup and cleanup functions
+set check_setup_level_function qsr_setup_level
+set check_cleanup_level_function qsr_cleanup_level
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "qsr_run"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief choose the host and allow enough slots there
+#
+# @return 99 when no host is available
+proc qsr_setup_level {} {
+   global qsr
+
+   unset -nocomplain qsr
+   set qsr(host) [host_conf_get_suited_hosts 1 {} {} {} 0 1]
+   if {[llength $qsr(host)] != 1} {
+      return 99
+   }
+   # what the cleanup has to remove, the queues in the order of their creation
+   set qsr(queues) {}
+   set qsr(calendars) {}
+   set qsr(hostgroups) {}
+   set qsr(job_count) 0
+   set qsr(clock_offset) 0
+   setup_host_slots_for_binding $qsr(host)
+   return 0
+}
+
+## @brief remove everything a level created
+proc qsr_cleanup_level {} {
+   global qsr
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   delete_all_ars
+   # a superordinate queue is created after its subordinate queues and has to go first
+   foreach queue [lreverse $qsr(queues)] {
+      del_queue $queue "" 1 1
+   }
+   foreach calendar $qsr(calendars) {
+      del_calendar $calendar
+   }
+   foreach group $qsr(hostgroups) {
+      del_hostgroup $group
+   }
+   cleanup_host_slots_for_binding
+   unset -nocomplain qsr
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief add a queue on the test host
+#
+# @param queue            name of the queue
+# @param slots            number of slots
+# @param subordinate_list the subordinate queues
+# @return 1 on success, 0 otherwise
+proc qsr_add_queue {queue {slots 1} {subordinate_list "NONE"}} {
+   global qsr
+
+   set conf(slots) $slots
+   set conf(load_thresholds) "NONE"
+   set conf(subordinate_list) $subordinate_list
+   if {[add_queue $queue $qsr(host) conf] < 0} {
+      return 0
+   }
+   lappend qsr(queues) $queue
+   return 1
+}
+
+## @brief start a job in a queue and wait until it runs
+#
+# The job is a sleep. The time to sleep is different for every job and contains the port of the cluster, that is how
+# the process is found on the host.
+#
+# @param key     the queue, with a "#<number>" for further jobs
+# @param options further options for qsub
+# @param wait    0 to leave out the wait for the start
+# @return 1 on success, 0 otherwise
+proc qsr_start_job {key {options ""} {wait 1}} {
+   get_current_cluster_config_array ts_config
+   global qsr
+
+   set queue [lindex [split $key "#"] 0]
+   set qsr(seconds,$key) "9$ts_config(commd_port)[format "%02d" [incr qsr(job_count)]]"
+   set qsr(job,$key) [submit_job "-q $queue@$qsr(host) -o /dev/null -j y -N qsr $options\
+                                  -b y -shell n /bin/sleep $qsr(seconds,$key)"]
+   if {$qsr(job,$key) <= 0} {
+      return 0
+   }
+   return [expr {!$wait || [wait_for_jobstart $qsr(job,$key) "qsr" 60] == 0}]
+}
+
+## @brief delete the jobs of some queues
+#
+# @param keys the queues, with a "#<number>" for further jobs
+proc qsr_delete_jobs {keys} {
+   global qsr
+
+   foreach key $keys {
+      delete_job $qsr(job,$key) 1
+   }
+}
+
+## @brief create a reservation in a queue
+#
+# @param queue   the queue
+# @param options start and duration
+# @return the id of the reservation, or a value <= 0
+proc qsr_add_ar {queue options} {
+   global qsr
+
+   return [submit_ar "$options -q $queue@$qsr(host)"]
+}
+
+## @brief a time of day on the master host
+#
+# sge_qmaster evaluates calendars with the local time of its host, which need not have the time zone or the exact
+# clock of the host the testsuite runs on.
+#
+# @param time seconds since the epoch on the testsuite host
+# @return the time as HH:MM:SS
+proc qsr_time_of_day {time} {
+   global qsr
+
+   return [clock format [expr {$time + $qsr(clock_offset)}] -format "%H:%M:%S" -gmt 1]
+}
+
+## @brief measure the difference between the clock of the testsuite host and the local time of the master host
+#
+# @return 1 on success, 0 otherwise
+proc qsr_measure_clock {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER qsr
+
+   set output [string trim [start_remote_prog $ts_config(master_host) $CHECK_USER "date" "+%d.%m.%Y-%H:%M:%S"]]
+   if {$prg_exit_state != 0 ||
+       [catch {clock scan $output -format "%d.%m.%Y-%H:%M:%S" -gmt 1} local_time]} {
+      ts_log_severe "cannot read the clock of master host $ts_config(master_host):\n$output"
+      return 0
+   }
+   set qsr(clock_offset) [expr {$local_time - [clock seconds]}]
+   return 1
+}
+
+## @brief create or change a calendar which closes a queue every day in one time window
+#
+# @param calendar name of the calendar
+# @param from     start of the window, seconds since the epoch
+# @param to       end of the window
+# @param state    what the calendar does then, "off" or "suspended"
+# @return 1 on success, 0 otherwise
+proc qsr_set_calendar {calendar from to state} {
+   global qsr
+
+   set conf(week) "mon-sun=[qsr_time_of_day $from]-[qsr_time_of_day $to]=$state"
+   if {$calendar in $qsr(calendars)} {
+      return [expr {[mod_calendar $calendar conf] == 0}]
+   }
+   if {[add_calendar $calendar conf] != 0} {
+      return 0
+   }
+   lappend qsr(calendars) $calendar
+   return 1
+}
+
+## @brief the states of all queues, jobs and processes of the check
+#
+# @param result_var receives a list for every job: state of the queue ("-" for none), state of the job, state of its
+#                   process; "none" for a job or process which is not found
+# @return 1 on success, 0 otherwise
+proc qsr_get_states {result_var} {
+   global qsr
+   upvar $result_var result
+
+   unset -nocomplain result
+   # a long queue name is cut off otherwise
+   set qstat_env(SGE_LONG_QNAMES) 100
+   set output [start_sge_bin "qstat" "-f -u '*' -q 'qsr_*'" "" "" prg_exit_state 60 "" "bin" lines qstat_env]
+   if {$prg_exit_state != 0} {
+      ts_log_fine "qstat failed:\n$output"
+      return 0
+   }
+   foreach line [split $output "\n"] {
+      set name [lindex $line 0]
+      if {[string match "qsr_*@*" $name]} {
+         set state [lindex $line 5]
+         set queue_state([lindex [split $name "@"] 0]) [expr {$state eq "" ? "-" : $state}]
+      } elseif {[string is integer -strict $name]} {
+         set job_state($name) [lindex $line 4]
+      }
+   }
+
+   get_ps_info 0 $qsr(host) ps
+   for {set i 0} {$i < $ps(proc_count)} {incr i} {
+      if {[regexp {^/bin/sleep (\d+)$} [string trim $ps(command,$i)] -> seconds]} {
+         # stopped is T everywhere, a sleeping process is S or I
+         set process_state($seconds) [expr {[string match "T*" $ps(state,$i)] ? "stopped" : "running"}]
+      }
+   }
+
+   foreach index [array names qsr "job,*"] {
+      set key [string range $index 4 end]
+      set queue [lindex [split $key "#"] 0]
+      set result($key) {}
+      foreach {array element} [list queue_state $queue job_state $qsr(job,$key) process_state $qsr(seconds,$key)] {
+         lappend result($key) [expr {[info exists ${array}($element)] ? [set ${array}($element)] : "none"}]
+      }
+   }
+   return 1
+}
+
+## @brief wait until queues, jobs and processes have the expected states
+#
+# The state of the job is left open with "*" where the suspension of its queue has changed while the qmaster was
+# running: the flag of the job is changed then without an event, qstat goes on showing the old state until another event
+# for the job comes. After a restart qstat shows the right state.
+#
+# A known defect of the product is not written into the expected states. They stay as they should be, the wrong states
+# which the product has instead are given in known_defects: they are accepted as well and logged.
+#
+# @param context  when it is looked at, for the message
+# @param expected list of queue (with "#<number>" for further jobs), state of the queue ("-" for none), state of the
+#                 job ("*" for any), state of its process
+# @param timeout  timeout in seconds
+# @param known_defects wrong states which are accepted, same format as expected, each followed by the ticket of the
+#                      defect
+# @return 1 when all states are as expected, 0 otherwise
+proc qsr_expect {context expected {timeout 30} {known_defects {}}} {
+   foreach {key queue_state job_state process_state ticket} $known_defects {
+      set defect($key) [list $queue_state $job_state $process_state]
+      set defect_ticket($key) $ticket
+   }
+   set end [expr {[clock seconds] + [ts_scale_timeout $timeout]}]
+   while {1} {
+      set differences {}
+      set defects {}
+      if {![qsr_get_states states]} {
+         lappend differences "the states cannot be read"
+      } else {
+         foreach {key queue_state job_state process_state} $expected {
+            set wanted [list $queue_state $job_state $process_state]
+            set got [expr {[info exists states($key)] ? $states($key) : "nothing"}]
+            if {[lindex $got 0] ne $queue_state || ![string match $job_state [lindex $got 1]] ||
+                [lindex $got 2] ne $process_state} {
+               if {[info exists defect($key)] && [string match $defect($key) $got]} {
+                  lappend defects "$defect_ticket($key): $key: should be \"$wanted\", is \"$got\""
+                  continue
+               }
+               lappend differences "$key: expected \"$wanted\", got \"$got\""
+            }
+         }
+      }
+      if {[llength $differences] == 0} {
+         ts_log_fine "$context: all [expr {[llength $expected] / 4}] states are as expected"
+         if {[llength $defects] > 0} {
+            ts_log_fine "$context, except for a KNOWN DEFECT of the product:\n[join $defects "\n"]"
+         }
+         return 1
+      }
+      if {[clock seconds] > $end} {
+         ts_log_severe "$context, wrong states (queue, job, process):\n[join $differences "\n"]"
+         return 0
+      }
+      after 2000
+   }
+}
+
+## @brief verify that reservations are running or waiting and not in error state
+#
+# @param context  when it is looked at, for the message
+# @param expected list of reservations and their states
+proc qsr_expect_ars {context expected} {
+   foreach {ar_id state} $expected {
+      unset -nocomplain info
+      if {[parse_qrstat $ar_id info] != 0} {
+         ts_log_severe "$context: qrstat does not show the reservation $ar_id"
+      } elseif {$info(state) ne $state} {
+         ts_log_severe "$context: reservation $ar_id is in state \"$info(state)\", expected \"$state\""
+      }
+   }
+}
+
+## @brief start the qmaster and wait until every signal it wanted to send has been delivered
+#
+# At startup no execution host is known to be alive, signals are not sent then but repeated one minute later.
+proc qsr_startup_qmaster {} {
+   startup_qmaster
+   set started [clock seconds]
+   wait_for_load_from_all_queues 100
+   sleep_until [expr {$started + 70}] "waiting for the signals which are repeated after a minute"
+}
+
+## @brief run the scenario of the level
+proc qsr_run {} {
+   global CHECK_ACT_LEVEL
+
+   switch -exact $CHECK_ACT_LEVEL {
+      0 {
+         qsr_calendar
+      }
+      1 {
+         qsr_subordinate
+      }
+   }
+}
+
+# ---------------------------------------------------------------------------
+# level 0: calendars
+# ---------------------------------------------------------------------------
+
+## @brief calendars change the state of queues while the qmaster is down
+#
+#   qsr_close.q, qsr_open.q           the calendar suspends or resumes the queue
+#   qsr_dis.q, qsr_ena.q              the calendar disables or enables it
+#   qsr_man_close.q, qsr_man_open.q   the same with a queue which is suspended manually as well
+#   qsr_sub_close.q, qsr_sub_open.q   the same with a queue which qsr_sup.q suspends as well
+#   qsr_left_open.q                   suspended by qsr_sup2.q first, then by the calendar too, only the calendar is
+#                                     left before the restart
+#   qsr_ar.q                          a reservation with a job, the calendar closes the queue after its end
+proc qsr_calendar {} {
+   global qsr
+
+   # subordinate queues first
+   set queues "qsr_close.q qsr_open.q qsr_dis.q qsr_ena.q qsr_man_close.q qsr_man_open.q qsr_sub_close.q\
+               qsr_sub_open.q qsr_left_open.q qsr_ar.q"
+   foreach queue $queues {
+      # there is room for the reservations and for the job which waits until the queue is enabled
+      set slots [expr {$queue in "qsr_open.q qsr_ena.q" ? 2 : 1}]
+      if {![qsr_add_queue $queue $slots]} {
+         return
+      }
+   }
+   if {![qsr_add_queue "qsr_sup.q" 1 "qsr_sub_close.q=1 qsr_sub_open.q=1"] ||
+       ![qsr_add_queue "qsr_sup2.q" 1 "qsr_left_open.q=1"]} {
+      return
+   }
+   if {![qsr_measure_clock]} {
+      return
+   }
+
+   # the running reservation, and one which starts long after the calendar has opened the queue
+   set ar_id [qsr_add_ar "qsr_ar.q" "-d 3600"]
+   set pending_ar_id [qsr_add_ar "qsr_open.q" "-a [clock format [expr {[clock seconds] + 10800}] \
+                                                    -format "%Y%m%d%H%M.%S"] -d 600"]
+   if {$ar_id <= 0 || $pending_ar_id <= 0} {
+      return
+   }
+   foreach queue $queues {
+      set options [expr {$queue eq "qsr_ar.q" ? "-ar $ar_id" : ""}]
+      if {![qsr_start_job $queue $options]} {
+         return
+      }
+   }
+   if {![qsr_start_job "qsr_sup2.q"]} {
+      return
+   }
+   qsr_expect "suspended by qsr_sup2.q" {qsr_left_open.q S * stopped}
+
+   # qmod does not change the manual suspension of a queue which its calendar or another queue suspends
+   suspend_queue "qsr_man_close.q"
+   suspend_queue "qsr_man_open.q"
+
+   # for now all windows are long enough
+   set now [clock seconds]
+   if {![qsr_set_calendar "qsr_cal_close" [expr {$now + 7200}] [expr {$now + 9000}] "suspended"] ||
+       ![qsr_set_calendar "qsr_cal_dis" [expr {$now + 7200}] [expr {$now + 9000}] "off"] ||
+       ![qsr_set_calendar "qsr_cal_open" [expr {$now - 1800}] [expr {$now + 7200}] "suspended"] ||
+       ![qsr_set_calendar "qsr_cal_ena" [expr {$now - 1800}] [expr {$now + 7200}] "off"] ||
+       ![qsr_set_calendar "qsr_cal_ar" [expr {$now + 7200}] [expr {$now + 9000}] "suspended"]} {
+      return
+   }
+   mqattr "calendar" "qsr_cal_close" "qsr_close.q qsr_man_close.q qsr_sub_close.q"
+   mqattr "calendar" "qsr_cal_open" "qsr_open.q qsr_man_open.q qsr_sub_open.q qsr_left_open.q"
+   mqattr "calendar" "qsr_cal_dis" "qsr_dis.q"
+   mqattr "calendar" "qsr_cal_ena" "qsr_ena.q"
+   mqattr "calendar" "qsr_cal_ar" "qsr_ar.q"
+
+   # without a run time limit the waiting job would run into the next window of the calendar and not be started
+   if {![qsr_start_job "qsr_sup.q"] || ![qsr_start_job "qsr_ena.q#2" "-l h_rt=3600" 0]} {
+      return
+   }
+   qsr_delete_jobs "qsr_sup2.q"
+
+   set before {
+      qsr_close.q     -  * running
+      qsr_open.q      C  * stopped
+      qsr_dis.q       -  * running
+      qsr_ena.q       D  * running
+      qsr_ena.q#2     D  qw none
+      qsr_man_close.q s  * stopped
+      qsr_man_open.q  Cs * stopped
+      qsr_sub_close.q S  * stopped
+      qsr_sub_open.q  CS * stopped
+      qsr_left_open.q C  * stopped
+      qsr_ar.q        -  * running
+      qsr_sup.q       -  * running
+   }
+   if {![qsr_expect "before the restart" $before]} {
+      return
+   }
+   qsr_expect_ars "before the restart" "$ar_id r $pending_ar_id w"
+
+   # now all calendars switch in some seconds, the disabled queue is enabled again some minutes later
+   set switch_time [expr {[clock seconds] + [ts_scale_timeout 25]}]
+   set enable_time [expr {$switch_time + [ts_scale_timeout 200]}]
+   qsr_set_calendar "qsr_cal_close" $switch_time [expr {$switch_time + 7200}] "suspended"
+   qsr_set_calendar "qsr_cal_dis" $switch_time $enable_time "off"
+   qsr_set_calendar "qsr_cal_open" [expr {$switch_time - 3600}] $switch_time "suspended"
+   qsr_set_calendar "qsr_cal_ena" [expr {$switch_time - 3600}] $switch_time "off"
+   shutdown_qmaster
+   if {[clock seconds] >= $switch_time} {
+      ts_log_severe "the qmaster was down only after the calendars had switched, this run says nothing"
+   }
+   sleep_until [expr {$switch_time + 2}] "waiting until the calendars have switched"
+   qsr_startup_qmaster
+
+   # the process of the job which was waiting runs now
+   set after {
+      qsr_close.q     C  S stopped
+      qsr_open.q      -  r running
+      qsr_dis.q       D  r running
+      qsr_ena.q       -  r running
+      qsr_ena.q#2     -  r running
+      qsr_man_close.q Cs S stopped
+      qsr_man_open.q  s  S stopped
+      qsr_sub_close.q CS S stopped
+      qsr_sub_open.q  S  S stopped
+      qsr_left_open.q -  r running
+      qsr_ar.q        -  r running
+      qsr_sup.q       -  r running
+   }
+   # known defect CS-3792: the state "suspended by calendar" is dropped when the queue is read from the spool. The
+   # calendar is open then, nobody notices a change and no job gets a SIGCONT: the jobs are shown as running
+   # but stay stopped.
+   qsr_expect "after the restart" $after 30 {
+      qsr_open.q      -  r stopped CS-3792
+      qsr_left_open.q -  r stopped CS-3792
+   }
+   qsr_expect_ars "after the restart" "$ar_id r $pending_ar_id w"
+
+   # the calendar of the queue with the reservation is in use again: it cannot be closed during the reservation
+   set conf(week) "mon-sun=0-24=off"
+   if {[mod_calendar "qsr_cal_ar" conf 1 "" "" 0] == 0} {
+      ts_log_severe "after the restart the calendar of a reserved queue can be closed during the reservation"
+   }
+
+   # one of the two reasons for the suspension ends
+   mqattr "calendar" "NONE" "qsr_man_close.q"
+   unsuspend_queue "qsr_man_open.q"
+   qsr_delete_jobs "qsr_sup.q"
+   qsr_expect "after the end of one of two suspensions" {
+      qsr_close.q     C  * stopped
+      qsr_man_close.q s  * stopped
+      qsr_man_open.q  -  * running
+      qsr_sub_close.q C  * stopped
+      qsr_sub_open.q  -  * running
+   }
+   unsuspend_queue "qsr_man_close.q"
+   qsr_expect "after the end of the manual suspension" {qsr_man_close.q - * running}
+
+   # known defect CS-3794: the state is cleared when the queue loses its calendar, but no job gets a SIGCONT
+   mqattr "calendar" "NONE" "qsr_close.q"
+   qsr_expect "after the calendar was removed" {qsr_close.q - * running} 30 {qsr_close.q - * stopped CS-3794}
+
+   # the calendar still switches at its time
+   if {[clock seconds] < $enable_time} {
+      sleep_until $enable_time "waiting until the calendar enables qsr_dis.q"
+   }
+   qsr_expect "at the next switch of the calendar" {qsr_dis.q - r running} 60
+}
+
+# ---------------------------------------------------------------------------
+# level 1: subordination, ambiguous configuration, reservations
+# ---------------------------------------------------------------------------
+
+## @brief queues are suspended on subordinate over a restart
+#
+#   qsr_m.q        subordinate to qsr_a.q and qsr_z.q, it is suspended until both are empty
+#   qsr_thr.q      suspended when two of the two slots of qsr_thr_sup.q are used
+#   qsr_full.q     the same without a threshold: suspended when qsr_thr_sup.q is full
+#   qsr_man.q      subordinate to qsr_man_sup.q and suspended manually
+#   qsr_s2_sub.q   slot-wise subordinate to qsr_s2_top.q, one of its two jobs is suspended
+#   qsr_s3_mid.q   slot-wise subordinate to qsr_s3_top.q, with a subordinate queue qsr_s3_low.q of its own
+#   qsr_amc.q      only the calendar is ambiguous: one host group with an open one, one with a closed one
+#   qsr_ams.q      only the subordinate_list is ambiguous: qsr_ams1.q or qsr_ams2.q
+#   qsr_ar_sub.q   has a reservation with a job, subordinate to qsr_ar_sup.q, where a job runs in a reservation
+proc qsr_subordinate {} {
+   global qsr
+
+   foreach {queue slots subordinate_list} {
+      qsr_m.q       1 "NONE"
+      qsr_a.q       1 "qsr_m.q=1"
+      qsr_z.q       1 "qsr_m.q=1"
+      qsr_thr.q     1 "NONE"
+      qsr_full.q    1 "NONE"
+      qsr_thr_sup.q 2 "qsr_thr.q=2 qsr_full.q"
+      qsr_man.q     1 "NONE"
+      qsr_man_sup.q 1 "qsr_man.q=1"
+      qsr_s2_sub.q  2 "NONE"
+      qsr_s2_top.q  1 "slots=2(qsr_s2_sub.q:1:sr)"
+      qsr_s3_low.q  1 "NONE"
+      qsr_s3_mid.q  2 "slots=2(qsr_s3_low.q:1:sr)"
+      qsr_s3_top.q  1 "slots=2(qsr_s3_mid.q:1:sr)"
+      qsr_amc.q     1 "NONE"
+      qsr_ams1.q    1 "NONE"
+      qsr_ams2.q    1 "NONE"
+      qsr_ams.q     1 "NONE"
+      qsr_ar_sub.q  1 "NONE"
+      qsr_ar_sup.q  1 "qsr_ar_sub.q=1"
+   } {
+      if {![qsr_add_queue $queue $slots $subordinate_list]} {
+         return
+      }
+   }
+   foreach group "@qsr_1 @qsr_2" {
+      set conf(hostlist) $qsr(host)
+      if {[add_hostgroup $group conf] < 0} {
+         return
+      }
+      lappend qsr(hostgroups) $group
+   }
+   if {![qsr_measure_clock]} {
+      return
+   }
+   set now [clock seconds]
+   if {![qsr_set_calendar "qsr_cal_later" [expr {$now + 7200}] [expr {$now + 9000}] "suspended"] ||
+       ![qsr_set_calendar "qsr_cal_now" [expr {$now - 1800}] [expr {$now + 7200}] "suspended"]} {
+      return
+   }
+   set sub_ar_id [qsr_add_ar "qsr_ar_sub.q" "-d 3600"]
+   set sup_ar_id [qsr_add_ar "qsr_ar_sup.q" "-d 3600"]
+   if {$sub_ar_id <= 0 || $sup_ar_id <= 0} {
+      return
+   }
+
+   # the jobs in the subordinate queues first; the second job of a queue is the younger one
+   foreach {key options} [list \
+      "qsr_m.q" "" "qsr_thr.q" "" "qsr_full.q" "" "qsr_man.q" "" "qsr_s2_sub.q#1" "" "qsr_s2_sub.q#2" "" \
+      "qsr_s3_mid.q#1" "" "qsr_s3_mid.q#2" "" "qsr_amc.q" "" "qsr_ams1.q" "" "qsr_ams2.q" "" "qsr_ams.q" "" \
+      "qsr_ar_sub.q" "-ar $sub_ar_id" \
+      "qsr_a.q" "" "qsr_z.q" "" "qsr_thr_sup.q#1" "" "qsr_man_sup.q" "" "qsr_s2_top.q" "" "qsr_s3_top.q" "" \
+      "qsr_ar_sup.q" "-ar $sup_ar_id"] {
+      if {![qsr_start_job $key $options]} {
+         return
+      }
+      if {$key eq "qsr_man.q"} {
+         # qmod does not suspend it any more once qsr_man_sup.q does
+         suspend_queue "qsr_man.q"
+      }
+   }
+   mqattr "calendar" "NONE,\[@qsr_1=qsr_cal_later\],\[@qsr_2=qsr_cal_now\]" "qsr_amc.q"
+   mqattr "subordinate_list" "NONE,\[@qsr_1=qsr_ams1.q=1\],\[@qsr_2=qsr_ams2.q=1\]" "qsr_ams.q"
+
+   set expected {
+      qsr_m.q         S  S stopped
+      qsr_a.q         -  r running
+      qsr_z.q         -  r running
+      qsr_thr.q       -  r running
+      qsr_full.q      -  r running
+      qsr_man.q       Ss S stopped
+      qsr_s2_sub.q#1  -  r running
+      qsr_s2_sub.q#2  -  S stopped
+      qsr_s2_top.q    -  r running
+      qsr_s3_mid.q#1  -  r running
+      qsr_s3_mid.q#2  -  S stopped
+      qsr_s3_top.q    -  r running
+      qsr_ar_sub.q    S  S stopped
+      qsr_ar_sup.q    -  r running
+   }
+   set before {}
+   foreach {key queue_state job_state process_state} $expected {
+      # see qsr_expect() for the state of the job
+      lappend before $key $queue_state [expr {$queue_state eq "-" ? $job_state : "*"}] $process_state
+   }
+   if {![qsr_expect "before the restart" $before]} {
+      return
+   }
+   qsr_expect_ars "before the restart" "$sub_ar_id r $sup_ar_id r"
+
+   # which of the two values an ambiguous queue uses is not defined, it has to be the same after the restart
+   qsr_get_states states
+   foreach queue "qsr_amc.q qsr_ams.q qsr_ams1.q qsr_ams2.q" {
+      lassign $states($queue) queue_state job_state process_state
+      # after the restart the job is shown as suspended exactly when its process is stopped
+      lappend expected $queue $queue_state [expr {$process_state eq "stopped" ? "S" : "r"}] $process_state
+      ts_log_fine "ambiguous configuration before the restart: $queue $states($queue)"
+   }
+   foreach queue "qsr_amc.q qsr_ams.q" {
+      if {[string first "c" [lindex $states($queue) 0]] < 0} {
+         ts_log_severe "$queue is not in the state for an ambiguous configuration: $states($queue)"
+      }
+   }
+
+   shutdown_qmaster
+   qsr_startup_qmaster
+
+   # known defect CS-3793: the task in the middle queue of the three is resumed at startup, but its SIGCONT is lost,
+   # because the timed events are initialized later than the queues. The job is shown as running and stays
+   # stopped for good.
+   set lost_signal {qsr_s3_mid.q#2 - r stopped CS-3793}
+   qsr_expect "after the restart" $expected 30 $lost_signal
+   qsr_expect_ars "after the restart" "$sub_ar_id r $sup_ar_id r"
+
+   # one of two superordinate queues gets empty, one of two reasons for the suspension ends, the threshold is reached
+   qsr_delete_jobs "qsr_a.q qsr_man_sup.q"
+   qsr_start_job "qsr_thr_sup.q#2"
+   qsr_expect "after the end of one of two suspensions" {
+      qsr_m.q        S * stopped
+      qsr_man.q      s * stopped
+      qsr_thr.q      S * stopped
+      qsr_full.q     S * stopped
+      qsr_s2_sub.q#2 - S stopped
+      qsr_ar_sub.q   S * stopped
+   }
+
+   # nothing is left which suspends a queue
+   # the closed calendar goes first, the queue is never suspended then
+   foreach group "@qsr_2 @qsr_1" {
+      purge_queue "qsr_amc.q@$group" "calendar"
+      purge_queue "qsr_ams.q@$group" "subordinate_list"
+   }
+   unsuspend_queue "qsr_man.q"
+   qsr_delete_jobs "qsr_z.q qsr_thr_sup.q#2 qsr_s2_top.q qsr_s3_top.q qsr_ar_sup.q"
+   qsr_expect "after the end of all suspensions" {
+      qsr_m.q        - * running
+      qsr_man.q      - * running
+      qsr_thr.q      - * running
+      qsr_full.q     - * running
+      qsr_s2_sub.q#1 - r running
+      qsr_s2_sub.q#2 - r running
+      qsr_s3_mid.q#1 - r running
+      qsr_s3_mid.q#2 - r running
+      qsr_amc.q      - * running
+      qsr_ams.q      - * running
+      qsr_ams1.q     - * running
+      qsr_ams2.q     - * running
+      qsr_ar_sub.q   - * running
+   } 30 $lost_signal
+   qsr_expect_ars "after the end of all suspensions" "$sub_ar_id r $sup_ar_id r"
+}
