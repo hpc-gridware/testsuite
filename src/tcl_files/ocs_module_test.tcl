@@ -46,7 +46,7 @@ set module_tests_with_report {test_comm_xml_parse test_comm_loopback test_sgeobj
                               test_comm_compare_hosts test_common_procfs test_common_mail
                               test_uti_output_buffer
                               test_comm_host_list test_spool_duplicates test_spool_startup test_uti_startup_progress
-                              test_comm_string_list test_cl_parameter_list test_cl_util
+                              test_comm_string_list test_cl_parameter_list test_uti_hex
                               test_comm_thread test_comm_thread_list test_uti_lock_fifo_batch
                               test_tom_core_stats test_comm_tcp_transport
                               test_comm_connection}
