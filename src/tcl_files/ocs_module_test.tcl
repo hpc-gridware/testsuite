@@ -43,7 +43,8 @@ set module_tests_with_report {test_comm_xml_parse test_comm_loopback test_sgeobj
                               test_mir_subscribe_error
                               test_mir_initial_events
                               test_sched_ticket_orders test_evm_event_payload
-                              test_comm_compare_hosts test_common_procfs test_uti_output_buffer
+                              test_comm_compare_hosts test_common_procfs test_common_mail
+                              test_uti_output_buffer
                               test_comm_host_list test_spool_duplicates test_spool_startup test_uti_startup_progress
                               test_comm_string_list test_cl_parameter_list test_cl_util
                               test_cl_thread test_cl_thread_list test_uti_lock_fifo_batch
@@ -231,6 +232,10 @@ proc ocs_module_test_run_level {module_tests} {
          global CHECK_FIRST_FOREIGN_SYSTEM_USER
          set test_user "root"
          set test_args $CHECK_FIRST_FOREIGN_SYSTEM_USER
+      } elseif {$module_test eq "test_common_mail"} {
+         # only root can start the mailer as another user (CS-3734), the scenarios for
+         # this are unsupported otherwise
+         set test_user "root"
       }
       # the fixed arguments of the list entry, read by position like the one above
       if {$fixed_args ne ""} {
