@@ -1,0 +1,565 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3771: as soon as cores of a host were bound, by a job or by an advance reservation, a parallel
+# request without binding found no slot on this host. The scheduler asked for the slots free cores are
+# left for, although the request needs no core. It did so whenever it had to look at the resource
+# diagram: for every advance reservation, and for jobs with an advance reservation in the cluster or
+# max_reservation > 0.
+#
+# All requests go to one queue on one host which offers 10 slots; one check adds a second host to it.
+# "Bound" means with core binding. The checks look at
+#    - unbound parallel and sequential requests beside a bound advance reservation, at the same time,
+#      before and after it, and in it,
+#    - the same beside a bound job, with and without max_reservation,
+#    - the allocation rules,
+#    - array jobs, a request of its own for the master task, qsub -w v, and a queue on two hosts,
+#    - the limits which still have to hold: slots for every request, cores for a bound one,
+#    - implicit binding (binding_params implicit=true), which makes a request a bound one.
+#
+# @todo with CS-3764: restart qmaster while the bound advance reservation exists. Until then the
+#       reservation is not booked after the restart, which hides the defect.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_version_range
+global check_root_access_needs
+
+set check_version_range "9.2.0"
+
+set check_root_access_needs "no"
+
+set check_name           "issue_3771"
+set check_category       "BUG SCHEDULER AR RESERVATION PARALLEL BINDING VERIFIED"
+set check_description(0) "requests without binding are not limited by bound cores"
+
+set check_needs          "init_core_system"
+
+set check_setup_function issue_3771_setup
+set check_cleanup_function issue_3771_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3771_beside_bound_ar"
+lappend check_functions "issue_3771_beside_later_bound_ar"
+lappend check_functions "issue_3771_in_bound_ar"
+lappend check_functions "issue_3771_beside_bound_job"
+lappend check_functions "issue_3771_allocation_rules"
+lappend check_functions "issue_3771_array_and_master"
+lappend check_functions "issue_3771_two_hosts"
+lappend check_functions "issue_3771_slots_exhausted"
+lappend check_functions "issue_3771_cores_exhausted"
+lappend check_functions "issue_3771_implicit_binding"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief create the queue and one parallel environment per allocation rule
+#
+# @return 0 on success, 99 when the check cannot run
+proc issue_3771_setup {} {
+   get_current_cluster_config_array ts_config
+   global issue_3771_host issue_3771_cores issue_3771_pes
+   global issue_3771_slots_backup issue_3771_sched_backup issue_3771_config_backup
+
+   if {![ge_has_feature "binding-in-scheduler"]} {
+      ts_log_config "no binding support in the scheduler - skipping test"
+      return 99
+   }
+
+   # up to 4 cores are bound at a time
+   set issue_3771_host ""
+   foreach host $ts_config(execd_nodes) {
+      set issue_3771_cores [regexp -all {C} [host_get_topology $host]]
+      if {$issue_3771_cores >= 4} {
+         set issue_3771_host $host
+         break
+      }
+   }
+   if {$issue_3771_host eq ""} {
+      ts_log_config "need an execution host with at least 4 cores"
+      return 99
+   }
+
+   get_config issue_3771_config_backup
+   get_schedd_config issue_3771_sched_backup
+
+   # the slots of the host are what core binding is checked against
+   setup_host_slots_for_binding $issue_3771_host issue_3771_slots_backup 10
+
+   set issue_3771_pes {}
+   foreach {name rule} {fill "\$fill_up" rr "\$round_robin" slots "\$pe_slots" fixed 2} {
+      set pe(slots) 999
+      set pe(allocation_rule) $rule
+      if {[add_pe "i3771_$name.pe" pe] < 0} {
+         return 99
+      }
+      lappend issue_3771_pes "i3771_$name.pe"
+   }
+
+   set q(slots) 10
+   set q(pe_list) [join $issue_3771_pes " "]
+   if {[add_queue "issue_3771.q" $issue_3771_host q] < 0} {
+      return 99
+   }
+
+   return 0
+}
+
+## @brief remove jobs, reservations, queue and parallel environments, restore the configuration
+#
+# @return none
+proc issue_3771_cleanup {} {
+   global issue_3771_host issue_3771_cores issue_3771_pes
+   global issue_3771_slots_backup issue_3771_slots_backup2 issue_3771_sched_backup issue_3771_config_backup
+
+   issue_3771_clear
+   if {[get_queue_list queue_list] == 0 && [lsearch -exact $queue_list "issue_3771.q"] >= 0} {
+      del_queue "issue_3771.q" "" 1 1
+   }
+   if {[info exists issue_3771_pes]} {
+      foreach pe $issue_3771_pes {
+         del_pe $pe
+      }
+   }
+   if {[info exists issue_3771_slots_backup]} {
+      cleanup_host_slots_for_binding issue_3771_slots_backup
+   }
+   if {[info exists issue_3771_slots_backup2]} {
+      cleanup_host_slots_for_binding issue_3771_slots_backup2
+   }
+   if {[info exists issue_3771_sched_backup]} {
+      set_schedd_config issue_3771_sched_backup
+   }
+   if {[info exists issue_3771_config_backup]} {
+      reset_config issue_3771_config_backup
+   }
+
+   unset -nocomplain issue_3771_host issue_3771_cores issue_3771_pes
+   unset -nocomplain issue_3771_slots_backup issue_3771_slots_backup2 issue_3771_sched_backup issue_3771_config_backup
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief delete all jobs and advance reservations
+#
+# @return none
+proc issue_3771_clear {} {
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   delete_all_ars
+}
+
+## @brief the time a number of seconds from now, as qrsub -a takes it
+#
+# @param seconds the offset to the current time
+# @return the time string
+proc issue_3771_time {seconds} {
+   return [clock format [expr [clock seconds] + $seconds] -format "%Y%m%d%H%M.%S"]
+}
+
+## @brief request an advance reservation and check whether it is granted
+#
+# @param what description of the request for error messages
+# @param args_ar the qrsub arguments, without the queue
+# @param granted 1 if the reservation has to be granted, 0 if it has to be refused
+# @return the id of the reservation, a value <= 0 if there is none
+proc issue_3771_ar {what args_ar granted} {
+   set ar_id [submit_ar "-q issue_3771.q $args_ar" "" "" 0]
+   if {$granted && $ar_id <= 0} {
+      ts_log_severe "$what: reservation \"$args_ar\" was not granted (submit_ar returned $ar_id)"
+   } elseif {!$granted && $ar_id > 0} {
+      ts_log_severe "$what: reservation \"$args_ar\" was granted, it has to be refused"
+   } elseif {!$granted && $ar_id != -60} {
+      ts_log_severe "$what: reservation \"$args_ar\" failed for another reason than missing resources ($ar_id)"
+   }
+   return $ar_id
+}
+
+## @brief check whether a submitted job starts or stays pending
+#
+# @param what description of the job for error messages
+# @param job_id the job
+# @param starts 1 if the job has to start, 0 if it has to stay pending
+# @return none
+proc issue_3771_check_start {what job_id starts} {
+   set seconds [expr $starts ? 30 : 10]
+   set running [expr [wait_for_jobstart $job_id "" $seconds 0 1] == 0]
+   if {$starts && !$running} {
+      ts_log_severe "$what: job $job_id does not start:\n[start_sge_bin "qstat" "-f -u '*'"]"
+   } elseif {!$starts && $running} {
+      ts_log_severe "$what: job $job_id started, it has to stay pending:\n[start_sge_bin "qstat" "-f -u '*'"]"
+   }
+}
+
+## @brief submit a job and check whether it starts
+#
+# @param what description of the job for error messages
+# @param job_args the qsub arguments, without queue and command
+# @param starts 1 if the job has to start, 0 if it has to stay pending, -1 to only submit it
+# @return the job id, a value <= 0 if the submit failed
+proc issue_3771_job {what job_args starts} {
+   set job_id [submit_job "-q issue_3771.q $job_args -o /dev/null -j y -b y sleep 1000"]
+   if {$job_id > 0 && $starts >= 0} {
+      issue_3771_check_start $what $job_id $starts
+   }
+   return $job_id
+}
+
+## @brief check how many cores a job or an advance reservation is bound to
+#
+# @param what description of the object for error messages
+# @param type "job" or "ar"
+# @param id the id of the object
+# @param cores the expected number of bound cores
+# @return none
+proc issue_3771_check_cores {what type id cores} {
+   if {$id <= 0} {
+      return
+   }
+   # a job which does not run was reported before, it has no binding to look at
+   if {$type eq "job" && [is_job_running $id ""] != 1} {
+      return
+   }
+   # the binding helpers keep one entry per host, a parallel request has one per slot
+   set binding ""
+   if {$type eq "job"} {
+      get_qstat_j_info $id info
+      foreach name [array names info "exec_binding_list*"] {
+         append binding $info($name) ","
+      }
+   } else {
+      parse_qrstat $id info
+      if {[info exists info(exec_binding_list)]} {
+         set binding $info(exec_binding_list)
+      }
+   }
+   # e.g. host1=NSxycSXYC,host2=..., a bound core is written in lower case
+   set bound 0
+   foreach {match topology} [regexp -all -inline {=([a-zA-Z]+)} $binding] {
+      incr bound [regexp -all {c} $topology]
+   }
+   if {$bound != $cores} {
+      ts_log_severe "$what: $type $id is bound to $bound cores, expected $cores"
+   }
+}
+
+## @brief set max_reservation in the scheduler configuration
+#
+# @param value the new value
+# @return none
+proc issue_3771_max_reservation {value} {
+   set sched(max_reservation) $value
+   set_schedd_config sched
+}
+
+## @brief switch implicit binding on or off, the unit is a core
+#
+# @param value "true" or "false"
+# @return none
+proc issue_3771_implicit {value} {
+   global issue_3771_config_backup
+
+   set params [add_or_replace_param $issue_3771_config_backup(binding_params) "implicit" "implicit=$value"]
+   set config(binding_params) [add_or_replace_param $params "default_unit" "default_unit=C"]
+   set_config config
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief requests beside a bound reservation: at the same time and after its end
+#
+# @return none
+proc issue_3771_beside_bound_ar {} {
+   set what "beside a bound reservation"
+   if {[issue_3771_ar $what "-d 1800 -bamount 1 -bunit C" 1] > 0} {
+      issue_3771_ar "$what, same time" "-d 1800 -pe i3771_fill.pe 2" 1
+      issue_3771_ar "$what, same time" "-d 1800" 1
+      issue_3771_ar "$what, same time" "-d 1800 -pe i3771_fill.pe 2 -bamount 1 -bunit C" 1
+      issue_3771_ar "$what, after its end" "-a [issue_3771_time 7200] -d 1800 -pe i3771_fill.pe 2" 1
+      issue_3771_job "$what" "-pe i3771_fill.pe 2" 1
+      issue_3771_job "$what" "" 1
+   }
+   issue_3771_clear
+}
+
+## @brief jobs in front of a bound reservation which starts later
+#
+# @return none
+proc issue_3771_beside_later_bound_ar {} {
+   set what "before a bound reservation"
+   if {[issue_3771_ar $what "-a [issue_3771_time 10800] -d 1800 -bamount 1 -bunit C" 1] > 0} {
+      issue_3771_job "$what, no runtime limit" "-pe i3771_fill.pe 2" 1
+      issue_3771_job "$what, ends before" "-l h_rt=600 -pe i3771_fill.pe 2" 1
+   }
+   issue_3771_clear
+}
+
+## @brief unbound and bound jobs in a bound reservation
+#
+# @return none
+proc issue_3771_in_bound_ar {} {
+   set what "in a bound reservation"
+   set ar_id [issue_3771_ar $what "-d 1800 -pe i3771_fill.pe 4 -bamount 1 -bunit C" 1]
+   if {$ar_id > 0} {
+      issue_3771_job $what "-ar $ar_id -pe i3771_fill.pe 2" 1
+      issue_3771_job $what "-ar $ar_id -bamount 1 -bunit C" 1
+      issue_3771_job $what "-ar $ar_id" 1
+      # the 4 slots are in use now
+      issue_3771_job "$what, no slot left" "-ar $ar_id -pe i3771_fill.pe 1" 0
+   }
+   issue_3771_clear
+}
+
+## @brief requests beside a bound job, without and with max_reservation
+#
+# @return none
+proc issue_3771_beside_bound_job {} {
+   foreach max_reservation {0 10} {
+      set what "beside a bound job, max_reservation $max_reservation"
+      issue_3771_max_reservation $max_reservation
+      issue_3771_job $what "-bamount 1 -bunit C" 1
+      issue_3771_job $what "-pe i3771_fill.pe 2" 1
+      issue_3771_job $what "-R y -pe i3771_fill.pe 2" 1
+      issue_3771_job $what "" 1
+      issue_3771_ar $what "-d 1800 -pe i3771_fill.pe 2" 1
+      issue_3771_ar $what "-d 1800" 1
+      issue_3771_clear
+   }
+   issue_3771_max_reservation 0
+}
+
+## @brief unbound parallel requests with every kind of allocation rule beside a bound job
+#
+# @return none
+proc issue_3771_allocation_rules {} {
+   global issue_3771_pes
+
+   issue_3771_max_reservation 10
+   issue_3771_job "bound job" "-bamount 1 -bunit C" 1
+   foreach pe $issue_3771_pes {
+      set job_id [issue_3771_job "beside a bound job" "-pe $pe 2" 1]
+      if {$job_id > 0} {
+         delete_job $job_id 1
+      }
+      set ar_id [issue_3771_ar "beside a bound job" "-d 1800 -pe $pe 2" 1]
+      if {$ar_id > 0} {
+         delete_ar $ar_id 1
+      }
+   }
+   issue_3771_clear
+   issue_3771_max_reservation 0
+}
+
+## @brief unbound array jobs, jobs with a request for the master task and qsub -w v beside a bound reservation
+#
+# @return none
+proc issue_3771_array_and_master {} {
+   global issue_3771_host
+
+   set what "beside a bound reservation"
+   if {[issue_3771_ar $what "-d 1800 -bamount 1 -bunit C" 1] > 0} {
+      set job_id [issue_3771_job "$what, array job" "-t 1-2 -pe i3771_fill.pe 2" -1]
+      if {$job_id > 0} {
+         # qstat shows one line per running array task
+         set running 0
+         for {set i 0} {$i < 30 && $running < 2} {incr i} {
+            after 1000
+            set running [regexp -all -line "^ *$job_id .* r " [start_sge_bin "qstat" "-s r -u '*'"]]
+         }
+         if {$running != 2} {
+            set output [start_sge_bin "qstat" "-f -u '*'"]
+            ts_log_severe "$what: $running tasks of array job $job_id run, expected 2:\n$output"
+         }
+      }
+      issue_3771_job "$what, master request" "-pe i3771_fill.pe 3 -scope master -l h=$issue_3771_host" 1
+
+      foreach args {"-pe i3771_fill.pe 2" "-pe i3771_fill.pe 2 -bamount 1 -bunit C"} {
+         set output [start_sge_bin "qsub" "-w v -q issue_3771.q $args -o /dev/null -j y -b y sleep 10"]
+         if {[string first "found suitable queue" $output] < 0} {
+            ts_log_severe "$what: qsub -w v $args finds no suitable queue:\n$output"
+         }
+      }
+   }
+   issue_3771_clear
+}
+
+## @brief all cores of one host are bound, a parallel request needs slots of this and of a second host
+#
+# @return none
+proc issue_3771_two_hosts {} {
+   get_current_cluster_config_array ts_config
+   global issue_3771_host issue_3771_cores issue_3771_slots_backup2
+
+   set host2 ""
+   foreach host $ts_config(execd_nodes) {
+      if {$host ne $issue_3771_host && [regexp -all {C} [host_get_topology $host]] >= 1} {
+         set host2 $host
+         break
+      }
+   }
+   if {$host2 eq ""} {
+      ts_log_fine "skipped: need a second execution host with topology information"
+      return
+   }
+
+   # 10 slots on each host
+   setup_host_slots_for_binding $host2 issue_3771_slots_backup2 10
+   start_sge_bin "qconf" "-aattr queue hostlist $host2 issue_3771.q"
+   issue_3771_max_reservation 10
+
+   set what "all cores of one of two hosts bound"
+   if {[issue_3771_ar $what "-d 1800 -l h=$issue_3771_host -bamount $issue_3771_cores -bunit C" 1] > 0} {
+      foreach pe {i3771_fill.pe i3771_rr.pe} {
+         set job_id [issue_3771_job $what "-pe $pe 14" 1]
+         if {$job_id > 0} {
+            delete_job $job_id 1
+         }
+         set ar_id [issue_3771_ar $what "-d 1800 -pe $pe 14" 1]
+         if {$ar_id > 0} {
+            delete_ar $ar_id 1
+         }
+         # the second host has 10 slots only, the first one has no free core
+         issue_3771_ar "$what, bound request" "-d 1800 -pe $pe 14 -bamount 1 -bunit C" 0
+      }
+   }
+   issue_3771_clear
+
+   issue_3771_max_reservation 0
+   start_sge_bin "qconf" "-dattr queue hostlist $host2 issue_3771.q"
+   cleanup_host_slots_for_binding issue_3771_slots_backup2
+}
+
+## @brief bound and unbound slots fill the host, the next slot has to be refused
+#
+# @return none
+proc issue_3771_slots_exhausted {} {
+   set what "all slots reserved"
+   issue_3771_ar $what "-d 1800 -pe i3771_fill.pe 4 -bamount 1 -bunit C" 1
+   issue_3771_ar "$what, one too many" "-d 1800 -pe i3771_fill.pe 7" 0
+   issue_3771_ar $what "-d 1800 -pe i3771_fill.pe 6" 1
+   issue_3771_ar $what "-d 1800 -pe i3771_fill.pe 1" 0
+   issue_3771_ar $what "-d 1800" 0
+   issue_3771_job $what "-pe i3771_fill.pe 1" 0
+   issue_3771_job $what "" 0
+   issue_3771_clear
+
+   issue_3771_max_reservation 10
+   set what "all slots used by jobs"
+   issue_3771_job $what "-pe i3771_fill.pe 4 -bamount 1 -bunit C" 1
+   issue_3771_job $what "-pe i3771_fill.pe 6" 1
+   issue_3771_job $what "-pe i3771_fill.pe 1" 0
+   issue_3771_job $what "" 0
+   issue_3771_ar $what "-d 1800 -pe i3771_fill.pe 1" 0
+   issue_3771_clear
+   issue_3771_max_reservation 0
+}
+
+## @brief all cores are bound, slots are free: only a bound request has to be refused
+#
+# The bound requests are made after an unbound one was granted beside the bound cores: it must not hide them.
+#
+# @return none
+proc issue_3771_cores_exhausted {} {
+   global issue_3771_cores
+
+   foreach {type unbound} {ar "-pe i3771_fill.pe 2" ar "" job "-pe i3771_fill.pe 2" job ""} {
+      set what "all cores bound by a $type, unbound request \"$unbound\""
+      set bind_all "-bamount $issue_3771_cores -bunit C"
+      if {$type eq "ar"} {
+         set id [issue_3771_ar $what "-d 1800 $bind_all" 1]
+      } else {
+         issue_3771_max_reservation 10
+         set id [issue_3771_job $what $bind_all 1]
+      }
+      if {$id > 0} {
+         issue_3771_check_cores $what $type $id $issue_3771_cores
+         issue_3771_ar $what "-d 1800 $unbound" 1
+         issue_3771_ar $what "-d 1800 -pe i3771_fill.pe 2 -bamount 1 -bunit C" 0
+         issue_3771_ar $what "-d 1800 -bamount 1 -bunit C" 0
+         issue_3771_job $what $unbound 1
+         issue_3771_job $what "-pe i3771_fill.pe 2 -bamount 1 -bunit C" 0
+         issue_3771_job $what "-bamount 1 -bunit C" 0
+      }
+      issue_3771_clear
+      issue_3771_max_reservation 0
+   }
+}
+
+## @brief implicit binding makes a request without own binding a bound one
+#
+# With all cores bound such a request is refused although slots are free. Requests without binding
+# exist also then: a job submitted before the switch and requests with -bamount 0.
+#
+# @return none
+proc issue_3771_implicit_binding {} {
+   global issue_3771_cores
+
+   issue_3771_max_reservation 10
+   issue_3771_implicit "false"
+
+   set what "implicit binding, all cores bound"
+   issue_3771_job $what "-bamount $issue_3771_cores -bunit C" 1
+   set old_job [issue_3771_job "submitted before the switch" "-h -pe i3771_fill.pe 2" -1]
+
+   issue_3771_implicit "true"
+
+   # no binding: the slots alone count
+   if {$old_job > 0} {
+      start_sge_bin "qrls" $old_job
+      issue_3771_check_start "job from before the switch" $old_job 1
+      issue_3771_check_cores "job from before the switch" "job" $old_job 0
+   }
+   set job_id [issue_3771_job "$what, job with -bamount 0" "-pe i3771_fill.pe 2 -bamount 0" 1]
+   issue_3771_check_cores "job with -bamount 0" "job" $job_id 0
+   set ar_id [issue_3771_ar "$what, reservation with -bamount 0" "-d 1800 -pe i3771_fill.pe 2 -bamount 0" 1]
+   issue_3771_check_cores "reservation with -bamount 0" "ar" $ar_id 0
+
+   # implicit binding: slots are free, cores are not
+   issue_3771_job "$what, sequential" "" 0
+   issue_3771_job "$what, parallel" "-pe i3771_fill.pe 2" 0
+   issue_3771_ar "$what, sequential" "-d 1800" 0
+   issue_3771_ar "$what, parallel" "-d 1800 -pe i3771_fill.pe 2" 0
+   issue_3771_clear
+
+   # with free cores they start and get one core per slot
+   set what "implicit binding, cores are free"
+   set job_id [issue_3771_job "$what, sequential" "" 1]
+   issue_3771_check_cores "$what, sequential" "job" $job_id 1
+   set job_id [issue_3771_job "$what, parallel" "-pe i3771_fill.pe 2" 1]
+   issue_3771_check_cores "$what, parallel" "job" $job_id 2
+   issue_3771_clear
+   set ar_id [issue_3771_ar "$what, sequential" "-d 1800" 1]
+   issue_3771_check_cores "$what, sequential" "ar" $ar_id 1
+   set ar_id [issue_3771_ar "$what, parallel" "-d 1800 -pe i3771_fill.pe 2" 1]
+   issue_3771_check_cores "$what, parallel" "ar" $ar_id 2
+   issue_3771_clear
+
+   issue_3771_implicit "false"
+   issue_3771_max_reservation 0
+}
