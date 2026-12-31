@@ -917,11 +917,19 @@ proc postgres_install_get_field {field} {
 
 ## @brief perform an interactive upgrade from a backup
 #
-# @param bckp_dir directory where the backup is stored
-# @return exit code of the upgrade script
+# With refusal_var the caller expects that the upgrade refuses the backup: a critical message and an
+# exit status other than 0 are no errors then, and the caller judges the output.
 #
-proc installer_do_upgrade_from_backup {bckp_dir} {
+# @param bckp_dir directory where the backup is stored
+# @param refusal_var name of a variable in the caller's scope that gets the output of the upgrade, "" when
+#                    the upgrade is expected to succeed
+# @return 0 if the upgrade ran to its end, 1 if not
+#
+proc installer_do_upgrade_from_backup {bckp_dir {refusal_var ""}} {
    get_current_cluster_config_array ts_config
+   if {$refusal_var ne ""} {
+      upvar $refusal_var refusal_output
+   }
 
    global CHECK_DEBUG_LEVEL CHECK_ADMIN_USER_SYSTEM CHECK_USER
 
@@ -1072,9 +1080,12 @@ proc installer_do_upgrade_from_backup {bckp_dir} {
          ts_log_severe "missing binary error"
          set return_value 1
       }
-      -i $sp_id -- "CRITICAL*\n" {
+      # one line only, the end markers of the remote command may already be in the buffer
+      -i $sp_id -re "CRITICAL\[^\n\]*\n" {
          append install_output $expect_out(buffer)
-         ts_log_severe "found critical error: \"$expect_out(buffer)\""
+         if {$refusal_var eq ""} {
+            ts_log_severe "found critical error: \"$expect_out(buffer)\""
+         }
          log_user 1
          exp_continue
       }
@@ -1999,8 +2010,13 @@ proc installer_do_upgrade_from_backup {bckp_dir} {
 
 
    if {$script_exit_0_found != 1} {
-      ts_log_severe "script exit status is not 0:\noutput:\n$install_output\n"
+      if {$refusal_var eq ""} {
+         ts_log_severe "script exit status is not 0:\noutput:\n$install_output\n"
+      }
       set return_value 1
+   }
+   if {$refusal_var ne ""} {
+      set refusal_output [string map {"\r" ""} $install_output]
    }
    log_user $old_log_user
    ts_log_fine "return value of upgrade: $return_value"
