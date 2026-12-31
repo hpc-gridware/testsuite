@@ -1,0 +1,175 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3790: the check of a job in an advance reservation leaves the hosts as they were.
+#
+# sge_qmaster checks a job that requests an advance reservation on its own hosts, which show the resources of the
+# reservation meanwhile. When the check ended with an internal error they kept these values: "qconf -se" showed the
+# capacities of the reservation, jobs outside of the reservation found no resources, and the next change of the host
+# wrote the values to the spool area.
+#
+# A complex that was deleted under the reservation caused the internal error. qconf refuses this deletion now, so the
+# module test test_sched_ar_swap covers the exception. This check covers what a client can reach: accepted and
+# refused jobs, sequential and parallel, with every kind of verification.
+
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range "9.2.0"
+
+set check_name           "issue_3790"
+set check_category       "BUG AR VERIFIED"
+set check_description(0) "the check of a job in an advance reservation leaves the hosts as they were (CS-3790)"
+
+set check_needs          "init_core_system"
+set check_root_access_needs "no"
+
+set check_setup_function issue_3790_setup
+set check_cleanup_function issue_3790_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3790_check_jobs"
+
+## @brief create two consumables, a parallel environment and a queue on one host
+#
+# @return 0 on success, 99 when the configuration cannot be created
+proc issue_3790_setup {} {
+   global issue_3790
+
+   unset -nocomplain issue_3790
+   set issue_3790(host) [host_conf_get_suited_hosts 1]
+   get_complex complex_backup
+   set issue_3790(complex_backup) [array get complex_backup]
+   set complex(i90_host) "i90_host INT <= YES YES 0 0"
+   set complex(i90_glob) "i90_glob INT <= YES YES 0 0"
+   if {[set_complex complex] < 0} {
+      ts_log_config "cannot define the complexes this check needs"
+      return 99
+   }
+
+   foreach {host values} [list $issue_3790(host) "slots=16,i90_host=10" "global" "i90_glob=10"] {
+      get_exechost host_backup $host
+      set issue_3790(host_backup,$host) $host_backup(complex_values)
+      set eh(complex_values) $values
+      set_exechost eh $host
+   }
+
+   set pe(slots) 20
+   set pe(allocation_rule) "\$pe_slots"
+   add_pe "i3790.pe" pe
+
+   set q(load_thresholds) "NONE"
+   set q(slots) 10
+   set q(pe_list) "i3790.pe"
+   add_queue "i3790.q" $issue_3790(host) q
+   return 0
+}
+
+## @brief remove what the setup created
+#
+# @return none
+proc issue_3790_cleanup {} {
+   global issue_3790
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   delete_all_ars
+   del_queue "i3790.q" "" 1 1
+   del_pe "i3790.pe"
+   foreach host [list $issue_3790(host) "global"] {
+      if {[info exists issue_3790(host_backup,$host)]} {
+         set eh(complex_values) $issue_3790(host_backup,$host)
+         set_exechost eh $host
+      }
+   }
+   if {[info exists issue_3790(complex_backup)]} {
+      array set complex_backup $issue_3790(complex_backup)
+      reset_complex complex_backup
+   }
+   unset -nocomplain issue_3790
+}
+
+## @brief the configured and the free resources of the host and of the global host
+#
+# @return a list of names and values
+proc issue_3790_resources {} {
+   global issue_3790
+
+   set resources {}
+   foreach host [list $issue_3790(host) "global"] {
+      get_exechost host_config $host
+      lappend resources "complex_values of $host" $host_config(complex_values)
+   }
+   set output [start_sge_bin "qhost" "-h $issue_3790(host) -F slots,i90_host,i90_glob"]
+   foreach line [split $output "\n"] {
+      if {[regexp {([gh]c:[a-z0-9_]+)=(\S+)} $line all name value]} {
+         lappend resources "$name in qhost -F" $value
+      }
+   }
+   return $resources
+}
+
+## @brief check jobs in a sequential and in a parallel reservation and compare the hosts before and after
+#
+# @return none
+proc issue_3790_check_jobs {} {
+   get_current_cluster_config_array ts_config
+
+   set script "$ts_config(product_root)/examples/jobs/sleeper.sh"
+   foreach {kind request} [list "sequential" "" "parallel" "-pe i3790.pe 2"] {
+      set ar_id [submit_ar "-q i3790.q -d 3600 $request -l i90_host=3,i90_glob=2"]
+      if {$ar_id <= 0} {
+         # error raised in submit_ar
+         continue
+      }
+      set before [issue_3790_resources]
+      ts_log_fine "$kind reservation $ar_id, the hosts have $before"
+      # the free slots of the host, and one host and one global consumable; qhost shows the latter for both hosts
+      foreach name {hc:slots hc:i90_host gc:i90_glob} {
+         if {[lsearch -exact $before "$name in qhost -F"] < 0} {
+            ts_log_severe "qhost -F does not show $name, got $before"
+         }
+      }
+
+      # the host has 10 of i90_host, the reservation 3 for every slot
+      foreach {amount accepted} {3 1 4 0} {
+         foreach verify {e w p v} {
+            set options "-h -w $verify -ar $ar_id $request -l i90_host=$amount,i90_glob=2 $script 10"
+            set output [start_sge_bin "qsub" $options]
+            if {$verify eq "e" && ($prg_exit_state == 0) != $accepted} {
+               ts_log_severe "$kind reservation: qsub $options has to be\
+                              [expr {$accepted ? "accepted" : "refused"}]:\n$output"
+            }
+            set after [issue_3790_resources]
+            if {$after ne $before} {
+               ts_log_severe "$kind reservation: qsub $options changed the hosts from\n$before\nto\n$after"
+            }
+         }
+      }
+      delete_all_jobs
+      wait_for_end_of_all_jobs
+      delete_ar $ar_id 1
+   }
+}
