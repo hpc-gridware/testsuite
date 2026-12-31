@@ -50,6 +50,7 @@ lappend check_functions "auto_add_hosts_by_network"
 lappend check_functions "auto_add_hosts_without_hostgroup"
 lappend check_functions "auto_add_hosts_creates_hostgroup"
 lappend check_functions "auto_add_hosts_slots_from_num_proc"
+lappend check_functions "auto_add_hosts_slots_of_hostgroup"
 lappend check_functions "auto_add_hosts_first_match_wins"
 lappend check_functions "auto_add_hosts_no_match"
 lappend check_functions "auto_add_hosts_invalid_rules"
@@ -57,15 +58,23 @@ lappend check_functions "auto_add_hosts_system_hostgroups"
 
 # -------- local test procedures: initialization------------------------------
 
+## @brief create the host groups and the cluster queue which the tests use
+#
+# @return 99 if the test cannot run, otherwise nothing. An object which cannot be created is also reported
+#         as an error, and the framework calls the cleanup function then.
 proc auto_add_hosts_setup {} {
    get_current_cluster_config_array ts_config
    global auto_add_hosts_host auto_add_hosts_ip auto_add_hosts_config_backup
    global auto_add_hosts_hgroup auto_add_hosts_hgroup2 auto_add_hosts_hgroup3 auto_add_hosts_queue
+   global auto_add_hosts_queue2 auto_add_hosts_job_name
 
+   # all jobs of the test carry this name, so that the cleanup finds them. qstat shows ten characters
+   set auto_add_hosts_job_name "autoaddjob"
    set auto_add_hosts_hgroup "@autoadd"
    set auto_add_hosts_hgroup2 "@autoadd2"
    set auto_add_hosts_hgroup3 "@autoadd3"
    set auto_add_hosts_queue "autoadd.q"
+   set auto_add_hosts_queue2 "autoadd2.q"
 
    # the test needs a host which is not part of the cluster: a host which is already an execution
    # host does not go through the automatic adding of hosts
@@ -105,10 +114,20 @@ proc auto_add_hosts_setup {} {
    get_config auto_add_hosts_config_backup
 }
 
+## @brief remove everything the test created, also after a setup or a test which stopped halfway
+#
+# The jobs go first: a queue instance with a slot in use keeps the queue and the host from being removed.
+#
+# @return nothing
 proc auto_add_hosts_cleanup {} {
    get_current_cluster_config_array ts_config
    global auto_add_hosts_host auto_add_hosts_ip auto_add_hosts_config_backup
    global auto_add_hosts_hgroup auto_add_hosts_hgroup2 auto_add_hosts_hgroup3 auto_add_hosts_queue
+   global auto_add_hosts_queue2 auto_add_hosts_job_name
+
+   if {[info exists auto_add_hosts_job_name]} {
+      auto_add_hosts_delete_jobs
+   }
 
    # make sure that we do not leave an execd behind on the non-cluster host
    if {[info exists auto_add_hosts_host] && $auto_add_hosts_host != ""} {
@@ -119,6 +138,9 @@ proc auto_add_hosts_cleanup {} {
    # third host group is created by the product only when a rule names it
    if {[info exists auto_add_hosts_queue]} {
       del_queue $auto_add_hosts_queue "" 1 1 "" "" 0
+   }
+   if {[info exists auto_add_hosts_queue2]} {
+      del_queue $auto_add_hosts_queue2 "" 1 1 "" "" 0
    }
    foreach hgroup_var {auto_add_hosts_hgroup auto_add_hosts_hgroup2 auto_add_hosts_hgroup3} {
       if {[info exists $hgroup_var]} {
@@ -132,10 +154,37 @@ proc auto_add_hosts_cleanup {} {
 
    unset -nocomplain auto_add_hosts_host auto_add_hosts_ip auto_add_hosts_config_backup
    unset -nocomplain auto_add_hosts_hgroup auto_add_hosts_hgroup2 auto_add_hosts_hgroup3
-   unset -nocomplain auto_add_hosts_queue
+   unset -nocomplain auto_add_hosts_queue auto_add_hosts_queue2
+   unset -nocomplain auto_add_hosts_job_name
 }
 
 # -------- local test procedures ---------------------------------------------
+
+## @brief delete the jobs of this test and wait until they are gone
+#
+# The jobs are found by their name, other jobs are not touched. A job whose execution daemon does not
+# answer is deleted by force.
+#
+# @return 1 if no job of this test is left, 0 if one is left
+proc auto_add_hosts_delete_jobs {} {
+   global auto_add_hosts_job_name
+
+   foreach options {"" "-f "} {
+      start_sge_bin "qdel" "$options$auto_add_hosts_job_name"
+
+      set end_time [expr {[clock seconds] + [ts_scale_timeout 60]}]
+      while {[clock seconds] < $end_time} {
+         set output [start_sge_bin "qstat" "-j $auto_add_hosts_job_name"]
+         if {$prg_exit_state != 0 && [string match "*do not exist*" $output]} {
+            return 1
+         }
+         sleep_for_seconds 2
+      }
+   }
+
+   ts_log_severe "the jobs named $auto_add_hosts_job_name cannot be deleted:\n$output"
+   return 0
+}
 
 ## @brief figure out the IPv4 address of a host as the master host resolves it
 #
@@ -390,14 +439,17 @@ proc auto_add_hosts_system_hostgroups {} {
 # qrsh returns as soon as the command has finished, before the qmaster has processed the end of
 # the job. The job has to be gone before the host is removed: a queue instance with a slot in use
 # is only marked orphaned when the host leaves the host group, and then still references the host.
+#
+# @return nothing, failures are reported with ts_log_severe
 proc auto_add_hosts_run_job {} {
-   global auto_add_hosts_host auto_add_hosts_queue
+   global auto_add_hosts_host auto_add_hosts_queue auto_add_hosts_job_name
 
    if {[wait_for_queue_state "$auto_add_hosts_queue@$auto_add_hosts_host" "" 120] != ""} {
       return
    }
 
-   set output [start_sge_bin "qrsh" "-l h=$auto_add_hosts_host hostname" "" "" prg_exit_state 120]
+   set job_args "-N $auto_add_hosts_job_name -l h=$auto_add_hosts_host"
+   set output [start_sge_bin "qrsh" "$job_args hostname" "" "" prg_exit_state 120]
    if {$prg_exit_state != 0} {
       ts_log_severe "cannot run a job on the automatically added host\
                      $auto_add_hosts_host:\n$output"
@@ -535,6 +587,123 @@ proc auto_add_hosts_test_rules {rules expected_hgroup} {
    auto_add_hosts_remove_host
 }
 
+## @brief number of running tasks of an array job
+#
+# @param job_id id of the job
+# @return the number of running tasks, -1 if qstat failed
+proc auto_add_hosts_count_running {job_id} {
+   set output [start_sge_bin "qstat" "-s r -g d -u '*'"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "qstat failed:\n$output"
+      return -1
+   }
+
+   # one line per task, the job id being the first word
+   set count 0
+   foreach line [split $output "\n"] {
+      if {[lindex [split [string trim $line]] 0] == $job_id} {
+         incr count
+      }
+   }
+
+   return $count
+}
+
+## @brief number of slots which a queue instance offers
+#
+# @param queue_instance name of the queue instance
+# @return the total number of slots which qstat -f shows, -1 if it shows none
+proc auto_add_hosts_get_queue_slots {queue_instance} {
+   set output [start_sge_bin "qstat" "-f -q $queue_instance"]
+   if {$prg_exit_state == 0 && [regexp {[0-9]+/[0-9]+/([0-9]+)} $output match total]} {
+      return $total
+   }
+
+   return -1
+}
+
+## @brief let the host add itself and verify how many one-slot jobs it runs
+#
+# An array job with more tasks than the host has processors is submitted to the second queue. The host
+# is removed again before the procedure returns.
+#
+# @param queue_slots number of slots the queue instance on the new host has to offer
+# @param by_processors 1 if as many tasks as the host has processors have to run, 0 if as many tasks as
+#                      the queue instance has slots have to run
+# @return nothing
+proc auto_add_hosts_verify_running_jobs {queue_slots by_processors} {
+   get_current_cluster_config_array ts_config
+   global auto_add_hosts_host auto_add_hosts_queue2 auto_add_hosts_job_name
+
+   set queue_instance "$auto_add_hosts_queue2@$auto_add_hosts_host"
+
+   startup_execd $auto_add_hosts_host
+
+   if {![auto_add_hosts_wait_for_exechost $auto_add_hosts_host 1]} {
+      ts_log_severe "host $auto_add_hosts_host did not add itself to the cluster although the rules match it"
+      auto_add_hosts_remove_host
+      return
+   }
+
+   # the number of processors arrives with the first load report
+   if {![auto_add_hosts_wait_for_slots $auto_add_hosts_host values]} {
+      ts_log_severe "host $auto_add_hosts_host reported no slots complex value or no num_proc load value"
+      auto_add_hosts_remove_host
+      return
+   }
+   if {[wait_for_queue_state $queue_instance "" 120] != ""} {
+      auto_add_hosts_remove_host
+      return
+   }
+
+   set slots [auto_add_hosts_get_queue_slots $queue_instance]
+   if {$slots != $queue_slots} {
+      ts_log_severe "queue instance $queue_instance offers $slots slots, expected $queue_slots"
+   }
+
+   if {$by_processors} {
+      set expected $values(num_proc)
+   } else {
+      set expected $queue_slots
+   }
+
+   # more tasks than processors, so that some of them have to stay pending
+   set num_tasks [expr {$values(num_proc) + 5}]
+   set job_args "-N $auto_add_hosts_job_name -t 1-$num_tasks -q $auto_add_hosts_queue2"
+   append job_args " -l h=$auto_add_hosts_host -o /dev/null -j y"
+   set job_id [submit_job "$job_args $ts_config(product_root)/examples/jobs/sleeper.sh 600"]
+   if {$job_id > 0} {
+      set running 0
+      set end_time [expr {[clock seconds] + 120}]
+      while {[clock seconds] < $end_time} {
+         set running [auto_add_hosts_count_running $job_id]
+         if {$running >= $expected} {
+            break
+         }
+         sleep_for_seconds 2
+      }
+
+      # further tasks would be started by one of the next scheduling runs
+      if {$running == $expected} {
+         sleep_for_seconds 30
+         set running [auto_add_hosts_count_running $job_id]
+      }
+
+      if {$running != $expected} {
+         ts_log_severe "$running of $num_tasks tasks are running on host $auto_add_hosts_host, expected\
+                        $expected: the host has $values(num_proc) processors and slots=$values(slots), its\
+                        queue instance offers $slots slots"
+      } else {
+         ts_log_fine "$running of $num_tasks tasks are running, the host has $values(num_proc) processors and\
+                      its queue instance offers $slots slots"
+      }
+   }
+
+   # a queue instance with a slot in use still references the host when the host leaves
+   auto_add_hosts_delete_jobs
+   auto_add_hosts_remove_host
+}
+
 # -------- test functions ----------------------------------------------------
 
 proc auto_add_hosts_by_name {} {
@@ -656,6 +825,53 @@ proc auto_add_hosts_slots_from_num_proc {} {
    }
 
    auto_add_hosts_remove_host
+}
+
+## @brief the slots which a cluster queue defines for the host group of the rule apply to a joined host
+#
+# The configuration of the cluster queue is not changed when a host adds itself. With the default of one
+# slot the host runs one job. A value for the host group of the rule may be larger than the number of
+# processors, because the slots of the host limit the jobs, and it applies again when the host comes back.
+#
+# @return nothing
+proc auto_add_hosts_slots_of_hostgroup {} {
+   global auto_add_hosts_host auto_add_hosts_hgroup2 auto_add_hosts_queue2
+
+   if {![is_version_in_range "9.2.0"]} {
+      ts_log_fine "the slots of the host group of a rule are tested from 9.2 on"
+      return
+   }
+
+   if {[auto_add_hosts_set_rules "$auto_add_hosts_host:$auto_add_hosts_hgroup2"] < 0} {
+      return
+   }
+
+   # without load thresholds only the slots decide how many jobs run
+   set queue_conf(slots) "1"
+   set queue_conf(load_thresholds) "NONE"
+   if {[add_queue $auto_add_hosts_queue2 $auto_add_hosts_hgroup2 queue_conf] < 0} {
+      return
+   }
+
+   ts_log_fine "testing a cluster queue which defines no slots for the host group"
+   auto_add_hosts_verify_running_jobs 1 0
+
+   set slots_value "1,\[$auto_add_hosts_hgroup2=999\]"
+   ts_log_fine "testing a cluster queue with slots $slots_value"
+   set queue_change(slots) "999"
+   if {[mod_queue $auto_add_hosts_queue2 $auto_add_hosts_hgroup2 queue_change] == 0} {
+      auto_add_hosts_verify_running_jobs 999 1
+
+      ts_log_fine "testing that the value applies again after the host left and joined"
+      auto_add_hosts_verify_running_jobs 999 1
+
+      if {[get_queue $auto_add_hosts_queue2 queue_config] == 0 && $queue_config(slots) != $slots_value} {
+         ts_log_severe "the slots of cluster queue $auto_add_hosts_queue2 are \"$queue_config(slots)\",\
+                        expected the unchanged value \"$slots_value\""
+      }
+   }
+
+   del_queue $auto_add_hosts_queue2 "" 1 1
 }
 
 proc auto_add_hosts_first_match_wins {} {
