@@ -1,0 +1,590 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3789: a complex that an advance reservation needs must not be deleted.
+#
+# qconf deleted a complex that a reservation requests. The reservation still held it on its copies of the hosts and
+# queue instances, and the next job checked in the reservation ended sge_qmaster. The deletion is refused now, and the
+# refusal names every reservation that needs the complex.
+#
+# A cluster where it was deleted before lost the reservation and its waiting jobs with the next start of sge_qmaster.
+# They are kept now, the reservation is in state error.
+#
+# The same applies to a complex that is named only as a characteristic of a resource map, i89_gpu=1[i89_mem=40G]. The
+# configuration of a host that gives an id this characteristic refers to the complex as well.
+#
+# What the scheduler does with a complex that is missing nevertheless is tested by the module test
+# test_qmaster_ar_missing_complex, because qconf does not let it happen any more.
+
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range "9.2.0"
+
+set check_name           "issue_3789"
+set check_category       "BUG AR QCONF VERIFIED"
+set check_description(0) "a complex needed by an advance reservation cannot be deleted (CS-3789)"
+
+set check_needs          "init_core_system"
+
+# the qmaster is restarted
+set check_root_access_needs "yes"
+
+set check_setup_function issue_3789_setup
+set check_cleanup_function issue_3789_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3789_kinds"
+lappend check_functions "issue_3789_several"
+lappend check_functions "issue_3789_not_needed"
+lappend check_functions "issue_3789_jobs"
+lappend check_functions "issue_3789_restart"
+lappend check_functions "issue_3789_characteristic"
+
+## @brief create the complexes, a parallel environment and a queue on one host
+#
+# i89_cons and i89_fix are values of the host, i89_glob of the global host, i89_queue of the queue. i89_def is a
+# consumable of the host with a default request. i89_gpu is a resource map of the host, i89_mem a characteristic of it.
+#
+# @return 0 on success, 99 when the configuration cannot be created
+proc issue_3789_setup {} {
+   global issue_3789
+
+   unset -nocomplain issue_3789
+   set issue_3789(host) [host_conf_get_suited_hosts 1]
+   get_complex complex_backup
+   set issue_3789(complex_backup) [array get complex_backup]
+   set issue_3789(def,i89_cons)  "i89_cons INT <= YES YES 0 0"
+   set issue_3789(def,i89_fix)   "i89_fix INT <= YES NO 0 0"
+   set issue_3789(def,i89_glob)  "i89_glob INT <= YES YES 0 0"
+   set issue_3789(def,i89_queue) "i89_queue INT <= YES YES 0 0"
+   set issue_3789(def,i89_def)   "i89_def INT <= YES YES 1 0"
+   set names "i89_cons i89_fix i89_glob i89_queue i89_def"
+   # characteristics of a resource map do not exist in the Open Cluster Scheduler
+   set issue_3789(characteristics) [expr {[ge_has_feature "resource-maps"] && [ge_has_feature "gcs"]}]
+   if {$issue_3789(characteristics)} {
+      set issue_3789(def,i89_gpu) "i89_gpu RSMAP <= YES YES 0 0"
+      set issue_3789(def,i89_mem) "i89_mem MEMORY <= YES NO 0 0"
+      lappend names "i89_gpu" "i89_mem"
+   }
+   foreach name $names {
+      set complex($name) $issue_3789(def,$name)
+   }
+   if {[set_complex complex] < 0} {
+      ts_log_config "cannot define the complexes this check needs"
+      return 99
+   }
+
+   foreach host [list $issue_3789(host) "global"] {
+      get_exechost host_backup $host
+      set issue_3789(host_backup,$host) $host_backup(complex_values)
+   }
+
+   set pe(slots) 20
+   set pe(allocation_rule) "\$pe_slots"
+   add_pe "i3789.pe" pe
+
+   set q(load_thresholds) "NONE"
+   set q(slots) 10
+   set q(pe_list) "i3789.pe"
+   add_queue "i3789.q" $issue_3789(host) q
+
+   issue_3789_values ""
+   return 0
+}
+
+## @brief remove what the setup created
+#
+# @return none
+proc issue_3789_cleanup {} {
+   global issue_3789
+
+   get_current_cluster_config_array ts_config
+   if {![is_qmaster_alive $ts_config(master_host) [get_qmaster_spool_dir]]} {
+      startup_qmaster
+   }
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   delete_all_ars
+   del_queue "i3789.q" "" 1 1
+   del_pe "i3789.pe"
+   foreach host [list $issue_3789(host) "global"] {
+      if {[info exists issue_3789(host_backup,$host)]} {
+         set eh(complex_values) $issue_3789(host_backup,$host)
+         set_exechost eh $host
+      }
+   }
+   if {[info exists issue_3789(complex_backup)]} {
+      array set complex_backup $issue_3789(complex_backup)
+      reset_complex complex_backup
+   }
+   unset -nocomplain issue_3789
+}
+
+## @brief set the values of the host, the global host and the queue
+#
+# @param without the complex that gets no value, empty for all of them
+# @return none
+proc issue_3789_values {without} {
+   global issue_3789
+
+   foreach {object values} {
+      host   {slots=100 i89_cons=100 i89_fix=5 i89_def=100}
+      global {i89_glob=100}
+      queue  {i89_queue=100}
+   } {
+      set used {}
+      foreach value $values {
+         if {[lindex [split $value "="] 0] ne $without} {
+            lappend used $value
+         }
+      }
+      if {[llength $used] == 0} {
+         set used "NONE"
+      }
+      set change(complex_values) [join $used ","]
+      switch -- $object {
+         "host"   { set_exechost change $issue_3789(host) }
+         "global" { set_exechost change "global" }
+         "queue"  { mod_queue "i3789.q" "" change }
+      }
+   }
+}
+
+## @brief the two ways to delete a complex: alone, and with a complex list that does not hold it any more
+#
+# @param name the complex
+# @return a list of a description and the qconf options, for each way
+proc issue_3789_ways {name} {
+   global CHECK_USER
+
+   set host [config_get_best_suited_admin_host]
+   set output [start_sge_bin "qconf" "-sc" $host]
+   set lines(0) 0
+   foreach line [split [string trim $output] "\n"] {
+      if {[lindex [split [string trim $line]] 0] ne $name} {
+         incr lines(0)
+         set lines($lines(0)) [string trimright $line]
+      }
+   }
+   set file [get_tmp_file_name $host "complex"]
+   write_remote_file $host $CHECK_USER $file lines
+   return [list "single" "-dce $name" "list" "-y -Mc $file"]
+}
+
+## @brief whether a complex is defined
+#
+# @param name the complex
+# @return 1 when it is defined, 0 otherwise
+proc issue_3789_exists {name} {
+   get_complex complex
+   return [info exists complex($name)]
+}
+
+## @brief try to delete a complex that reservations need
+#
+# The refusal has to name exactly these reservations. A complex that is gone is defined again, so that the following
+# steps do not meet a missing one.
+#
+# @param context the situation, for the error messages
+# @param name    the complex
+# @param ar_ids  the reservations
+# @return none
+proc issue_3789_refused {context name ar_ids} {
+   global issue_3789
+
+   set message "error: denied: [translate_macro MSG_CENTRYREFINAR_SS $name [join $ar_ids ", "]]"
+   set host [config_get_best_suited_admin_host]
+   foreach {way options} [issue_3789_ways $name] {
+      set output [start_sge_bin "qconf" $options $host]
+      if {$prg_exit_state == 0} {
+         ts_log_severe "$context, $way: qconf $options exited with 0, expected a refusal:\n$output"
+      }
+      # the end of the line matters: no other reservation may follow
+      if {[lsearch -exact [split [string map {"\r" ""} $output] "\n"] $message] < 0} {
+         ts_log_severe "$context, $way: qconf $options does not report\n$message\ngot:\n$output"
+      }
+      if {![issue_3789_exists $name]} {
+         ts_log_severe "$context, $way: complex $name was deleted although reservation [join $ar_ids ", "] needs it"
+         set complex($name) $issue_3789(def,$name)
+         set_complex complex
+      }
+   }
+}
+
+## @brief delete a complex that no reservation needs, in both ways, and define it again
+#
+# @param context the situation, for the error messages
+# @param name    the complex
+# @return none
+proc issue_3789_allowed {context name} {
+   global issue_3789
+
+   set host [config_get_best_suited_admin_host]
+   foreach {way options} [issue_3789_ways $name] {
+      set output [start_sge_bin "qconf" $options $host]
+      if {$prg_exit_state != 0 || [issue_3789_exists $name]} {
+         ts_log_severe "$context, $way: complex $name cannot be deleted although nothing needs it:\n$output"
+         continue
+      }
+      set complex($name) $issue_3789(def,$name)
+      set_complex complex
+   }
+}
+
+## @brief one reservation for every kind of value: of the host, the global host and the queue, consumable and fixed
+#
+# The value is removed from its object first, otherwise the deletion is refused because of the object. The complex can
+# be deleted once the reservation is gone.
+#
+# @return none
+proc issue_3789_kinds {} {
+   foreach {kind parallel} {"sequential" "" "parallel" "-pe i3789.pe 2"} {
+      foreach {name request} {
+         i89_cons  "-l i89_cons=6"
+         i89_fix   "-l i89_fix=3"
+         i89_glob  "-l i89_glob=6"
+         i89_queue "-l i89_queue=6"
+         i89_def   ""
+      } {
+         set context "$kind reservation, $name"
+         ts_log_fine "--> $context"
+         set ar_id [submit_ar "-q i3789.q -d 3600 $parallel $request"]
+         if {$ar_id <= 0} {
+            # error raised in submit_ar
+            continue
+         }
+         issue_3789_values $name
+         issue_3789_refused $context $name $ar_id
+         delete_ar $ar_id 1
+         issue_3789_allowed "$context, reservation deleted" $name
+         issue_3789_values ""
+      }
+   }
+}
+
+## @brief several reservations need the complex: the refusal names all of them, and no other one
+#
+# @return none
+proc issue_3789_several {} {
+   set ar_ids {}
+   # the last one waits for its start
+   set start [clock format [expr {[clock seconds] + 7200}] -format "%Y%m%d%H%M.%S"]
+   foreach options [list "" "-pe i3789.pe 2" "-a $start"] {
+      set ar_id [submit_ar "-q i3789.q -d 3600 $options -l i89_cons=6"]
+      if {$ar_id > 0} {
+         lappend ar_ids $ar_id
+      }
+      # this one does not need the complex
+      submit_ar "-q i3789.q -d 3600 -l i89_fix=3"
+   }
+   issue_3789_values "i89_cons"
+
+   # with every deleted reservation the refusal names one less
+   while {[llength $ar_ids] > 0} {
+      issue_3789_refused "[llength $ar_ids] reservations" "i89_cons" $ar_ids
+      delete_ar [lindex $ar_ids 0] 1
+      set ar_ids [lrange $ar_ids 1 end]
+   }
+   issue_3789_allowed "no reservation needs the complex" "i89_cons"
+   delete_all_ars
+   issue_3789_values ""
+}
+
+## @brief a fixed value the reservation did not request does not keep the complex
+#
+# The reservation still has the value on its copy of the host, so jobs are checked in it afterwards.
+#
+# @return none
+proc issue_3789_not_needed {} {
+   foreach {kind parallel} {"sequential" "" "parallel" "-pe i3789.pe 1"} {
+      set ar_id [submit_ar "-q i3789.q -d 3600 $parallel -l i89_cons=6"]
+      if {$ar_id <= 0} {
+         continue
+      }
+      issue_3789_values "i89_fix"
+      set output [start_sge_bin "qconf" "-dce i89_fix" [config_get_best_suited_admin_host]]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "$kind reservation: i89_fix cannot be deleted although it is not requested:\n$output"
+      }
+      issue_3789_run_job "$kind reservation, i89_fix deleted" $ar_id "$parallel -w e"
+      delete_ar $ar_id 1
+
+      global issue_3789
+      set complex(i89_fix) $issue_3789(def,i89_fix)
+      set_complex complex
+      issue_3789_values ""
+   }
+}
+
+## @brief submit a job into a reservation and wait until it runs
+#
+# @param context the situation, for the error messages
+# @param ar_id   the reservation
+# @param options further qsub options
+# @return none
+proc issue_3789_run_job {context ar_id options} {
+   ts_log_fine "--> job, $context"
+   set job_id [submit_job "-ar $ar_id $options -N i3789 -o /dev/null -j y -b y sleep 600"]
+   if {$job_id > 0} {
+      trigger_scheduling
+      # raises an error when the job does not start
+      wait_for_jobstart $job_id "i3789" 60
+      delete_job $job_id 1
+   }
+}
+
+## @brief a job waiting in the reservation starts after the refused deletion
+#
+# These are the steps that ended sge_qmaster: one job runs, the next one is matched when it has ended.
+#
+# @return none
+proc issue_3789_jobs {} {
+   foreach {kind parallel} {"sequential" "" "parallel" "-pe i3789.pe 1"} {
+      set context "$kind reservation with a waiting job"
+      ts_log_fine "--> $context"
+      set ar_id [submit_ar "-q i3789.q -d 3600 $parallel -l i89_cons=6"]
+      if {$ar_id <= 0} {
+         continue
+      }
+      set options "-ar $ar_id $parallel -N i3789 -o /dev/null -j y -b y sleep 600"
+      set running [submit_job $options]
+      wait_for_jobstart $running "i3789" 60
+      set waiting [submit_job $options]
+      issue_3789_values "i89_cons"
+      issue_3789_refused $context "i89_cons" $ar_id
+      delete_job $running 1
+      trigger_scheduling
+      # raises an error when the job does not start
+      wait_for_jobstart $waiting "i3789" 60
+      delete_job $waiting 1
+      delete_ar $ar_id 1
+      issue_3789_values ""
+   }
+}
+
+## @brief sge_qmaster starts with reservations whose complex does not exist any more
+#
+# With the complex defined again the next start brings the reservations back to normal.
+#
+# @return none
+proc issue_3789_restart {} {
+   global issue_3789
+
+   set ars {}
+   foreach {kind options} {"sequential" "" "parallel" "-pe i3789.pe 2"} {
+      set ar_id [submit_ar "-q i3789.q -d 3600 $options -l i89_cons=6"]
+      if {$ar_id <= 0} {
+         continue
+      }
+      set job_id [submit_job "-h -ar $ar_id $options -N i3789 -o /dev/null -j y -b y sleep 600"]
+      lappend ars "$kind reservation" $ar_id $job_id
+   }
+   # this one does not need the complex
+   set other_ar [submit_ar "-q i3789.q -d 3600"]
+   issue_3789_values "i89_cons"
+
+   if {[issue_3789_start_without "i89_cons" $ars]} {
+      issue_3789_check_ar "reservation without the complex" $other_ar "r" ""
+      issue_3789_run_job "complex missing, reservation without the complex" $other_ar ""
+      # other changes of the host and the queue stay possible
+      issue_3789_values "i89_cons"
+      issue_3789_start_with "i89_cons" $ars
+   }
+   delete_all_ars
+   issue_3789_values ""
+}
+
+## @brief a complex that is only a characteristic: refused like a requested one, and missing at the start
+#
+# @return none
+proc issue_3789_characteristic {} {
+   global issue_3789
+
+   if {!$issue_3789(characteristics)} {
+      ts_log_fine "there are no characteristics of resource maps, the case is left out"
+      return
+   }
+   set with "slots=100,i89_gpu=4(gpu0\[i89_mem=40G\] gpu1\[i89_mem=40G\] gpu2\[i89_mem=80G\] gpu3\[i89_mem=80G\])"
+   set without "slots=100,i89_gpu=4(gpu0 gpu1 gpu2 gpu3)"
+
+   # the host refers to it
+   set eh(complex_values) $with
+   set_exechost eh $issue_3789(host)
+   set message "error: denied: [translate_macro MSG_CENTRYREFINHOST_SS "i89_mem" "*"]"
+   set host [config_get_best_suited_admin_host]
+   foreach {way options} [issue_3789_ways "i89_mem"] {
+      set output [start_sge_bin "qconf" $options $host]
+      if {$prg_exit_state == 0 || ![string match "*$message*" $output]} {
+         ts_log_severe "characteristic of a host, $way: qconf $options is not refused with\n$message\ngot:\n$output"
+      }
+      if {![issue_3789_exists "i89_mem"]} {
+         set complex(i89_mem) $issue_3789(def,i89_mem)
+         set_complex complex
+      }
+   }
+
+   # a reservation refers to it
+   set requests {
+      "sequential reservation, matched characteristic" ""              "i89_gpu=1\[i89_mem=40G\]"
+      "parallel reservation, common characteristic"    "-pe i3789.pe 2" "i89_gpu=1\[same=i89_mem\]"
+   }
+   foreach {kind options request} $requests {
+      set eh(complex_values) $with
+      set_exechost eh $issue_3789(host)
+      set ar_id [submit_ar "-q i3789.q -d 3600 $options -l '$request'"]
+      if {$ar_id <= 0} {
+         # error raised in submit_ar
+         continue
+      }
+      set eh(complex_values) $without
+      set_exechost eh $issue_3789(host)
+      issue_3789_refused $kind "i89_mem" $ar_id
+      delete_ar $ar_id 1
+      issue_3789_allowed "$kind, reservation deleted" "i89_mem"
+   }
+
+   # it is missing when sge_qmaster starts
+   set eh(complex_values) $with
+   set_exechost eh $issue_3789(host)
+   set ars {}
+   foreach {kind options request} $requests {
+      set ar_id [submit_ar "-q i3789.q -d 3600 $options -l '$request'"]
+      if {$ar_id <= 0} {
+         continue
+      }
+      set job_id [submit_job "-h -ar $ar_id $options -N i3789 -o /dev/null -j y -b y sleep 600"]
+      lappend ars $kind $ar_id $job_id
+   }
+   set eh(complex_values) $without
+   set_exechost eh $issue_3789(host)
+
+   if {[issue_3789_start_without "i89_mem" $ars]} {
+      issue_3789_start_with "i89_mem" $ars
+   }
+   delete_all_ars
+   issue_3789_values ""
+}
+
+## @brief start sge_qmaster without a complex that reservations need
+#
+# The complex is removed from the spool area while sge_qmaster is down, as if it had been deleted before the deletion
+# was refused. The reservations and their waiting jobs have to be there afterwards, the reservations in state error.
+#
+# @param name the complex, no host and no queue has a value for it
+# @param ars  a list of a description, the reservation and its waiting job, for each reservation
+# @return 1 when the start was made without the complex, 0 otherwise
+proc issue_3789_start_without {name ars} {
+   global CHECK_USER
+
+   get_current_cluster_config_array ts_config
+   if {[shutdown_qmaster] != 0} {
+      ts_log_severe "cannot stop sge_qmaster"
+      return 0
+   }
+   set master $ts_config(master_host)
+   if {$ts_config(spooling_method) eq "classic"} {
+      delete_remote_file $master $CHECK_USER "[get_qmaster_spool_dir]/centry/$name"
+   } else {
+      set output [start_sge_utilbin "spooledit" "delete COMPLEX_ENTRY:$name" $master]
+      if {$prg_exit_state != 0} {
+         ts_log_severe "spooledit delete COMPLEX_ENTRY:$name failed:\n$output"
+      }
+   }
+   startup_qmaster
+   if {[issue_3789_exists $name]} {
+      ts_log_severe "$name still exists, the start with a missing complex cannot be checked"
+      return 0
+   }
+
+   set reason [translate_macro MSG_AR_REQUESTEDCOMPLEXMISSING_S $name]
+   foreach {what ar_id job_id} $ars {
+      issue_3789_check_ar "$what, complex missing" $ar_id "E" $reason
+      if {[get_qstat_j_info $job_id] == 0} {
+         ts_log_severe "$what: its waiting job $job_id does not exist after the start of sge_qmaster"
+         continue
+      }
+      # the scheduler has to get along with the reservation
+      release_job $job_id
+   }
+   trigger_scheduling
+   return 1
+}
+
+## @brief define the complex again and start sge_qmaster: the reservations are in order and their jobs start
+#
+# @param name the complex
+# @param ars  a list of a description, the reservation and its waiting job, for each reservation
+# @return none
+proc issue_3789_start_with {name ars} {
+   global issue_3789
+
+   set complex($name) $issue_3789(def,$name)
+   set_complex complex
+   shutdown_and_restart_qmaster
+   foreach {what ar_id job_id} $ars {
+      issue_3789_check_ar "$what, complex defined again" $ar_id "r" ""
+      trigger_scheduling
+      # raises an error when the job does not start
+      wait_for_jobstart $job_id "i3789" 60
+      delete_job $job_id 1
+      delete_ar $ar_id 1
+   }
+}
+
+## @brief check the state of a reservation and its reason
+#
+# After the start of sge_qmaster the reservations are in state error until the execution daemons have reported.
+#
+# @param context the situation, for the error messages
+# @param ar_id   the reservation
+# @param state   the expected state
+# @param reason  the expected reason of the state error, empty for none
+# @return none
+proc issue_3789_check_ar {context ar_id state reason} {
+   if {[parse_qrstat $ar_id] != 0} {
+      ts_log_severe "$context: reservation $ar_id does not exist after the start of sge_qmaster"
+      return
+   }
+   set end [expr {[clock seconds] + 90}]
+   while {$qrstat_info(state) ne $state && [clock seconds] < $end} {
+      after 2000
+      unset qrstat_info
+      if {[parse_qrstat $ar_id] != 0} {
+         ts_log_severe "$context: reservation $ar_id is gone"
+         return
+      }
+   }
+   if {$qrstat_info(state) ne $state} {
+      ts_log_severe "$context: reservation $ar_id is in state $qrstat_info(state), expected $state"
+   }
+   set output [start_sge_bin "qrstat" "-u '*' -explain -ar $ar_id"]
+   if {$reason ne "" && [string first $reason $output] < 0} {
+      ts_log_severe "$context: qrstat -explain does not show\n$reason\ngot:\n$output"
+   }
+   if {$reason eq "" && [string match "*does not exist*" $output]} {
+      ts_log_severe "$context: qrstat -explain shows an unexpected reason:\n$output"
+   }
+}

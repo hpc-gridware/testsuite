@@ -195,6 +195,8 @@ lappend generic_module_tests {test_qmaster_subordinate "9.2.0" 0 ""}
 # CS-3790: the hosts get their own resources back after the matching of a job in an advance reservation, also when it
 # ends with an exception
 lappend generic_module_tests {test_sched_ar_swap "9.2.0" 0 ""}
+# CS-3789: matching, booking and spooling of an advance reservation whose requested complex does not exist any more
+lappend generic_module_tests {test_qmaster_ar_missing_complex "9.2.0" 0 ""}
 
 # the levels of binaries which the version of the cluster does not have are left out
 # when the check tree is read, see ocs_module_test_set_version_ranges
@@ -255,6 +257,7 @@ set check_description(48) "test_common_mail"
 set check_description(49) "test_sched_ar_access"
 set check_description(50) "test_qmaster_subordinate"
 set check_description(51) "test_sched_ar_swap"
+set check_description(52) "test_qmaster_ar_missing_complex"
 
 set check_functions {}
 lappend check_functions "generic_module_tests_run"
