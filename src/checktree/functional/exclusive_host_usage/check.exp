@@ -181,6 +181,30 @@ proc exclusive_host_usage_cleanup {} {
    unset -nocomplain exclusive_hosts exclusive_host_usage_complex_backup exclusive_host_usage_host_backup
 }
 
+## @brief the reason qalter -w p gives if an exclusive job keeps another exclusive job from running
+#
+# The scheduler has two texts for this case. With max_reservation > 0 it looks at the resource
+# schedule and finds the resource in use, otherwise it compares the request with what is left of the
+# resource. qalter -w p gives the text of the scheduler beginning with 9.2.0 (CS-3386), before it
+# always gave the second one.
+#
+# @param variable the name of the exclusive complex
+# @return the expected text
+proc exclusive_host_usage_blocked_text {variable} {
+   get_schedd_config sched_conf
+   if {[is_version_in_range "9.2.0"] && $sched_conf(max_reservation) > 0} {
+      return [translate_macro MSG_SCHEDD_EXCLUSIVE_IN_USE_S $variable]
+   }
+   return "[translate_macro MSG_SCHEDD_ITOFFERSONLY]hc:${variable}=false"
+}
+
+## @brief jobs which request an exclusive resource beside a running job, checks their start and the reason
+#
+# @param first_is_exclusive 1 if the running job uses the host exclusively, else 0
+# @param pe_name the parallel environment for all jobs, empty for sequential jobs
+# @param rqs_test 1 to be limited by a resource quota, 0 by the host
+# @param host_exclusive 1 to use the consumable per host, 0 to use the one per slot
+# @return none
 proc do_exclusive_usage_test { first_is_exclusive {pe_name ""} {rqs_test 0} {host_exclusive 0}} {
    global CHECK_USER CHECK_FIRST_FOREIGN_SYSTEM_USER
    global exclusive_hosts
@@ -201,8 +225,7 @@ proc do_exclusive_usage_test { first_is_exclusive {pe_name ""} {rqs_test 0} {hos
       set user $CHECK_USER
       set test_host [lindex $exclusive_hosts 0]
       set job_request "-b y -l h=$test_host"
-      set msg [translate_macro MSG_SCHEDD_ITOFFERSONLY]
-      set msg1 "${msg}hc:${variable}=false"
+      set msg1 [exclusive_host_usage_blocked_text $variable]
       set msg2 [translate_macro MSG_SCHEDD_EXCLUSIVE_IN_USE_S $variable]
    } else {
       set user $CHECK_FIRST_FOREIGN_SYSTEM_USER
