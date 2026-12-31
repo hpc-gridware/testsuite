@@ -1,0 +1,843 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# The utilization which advance reservations cause on the global host, the execution hosts, the queue
+# instances and the parallel environments is not spooled, sge_qmaster has to restore it at startup
+# (CS-3764).
+#
+# The check does not look at the bookings themselves but at what they are made for: it measures how much
+# of every resource another reservation could still get ("qrsub -w v"). What is offered has to be the same
+# before and after a restart, and it has to be the full capacity again, not more and not less, when the
+# reservations are gone. Every measurement is taken in several time windows, one of them starts in the
+# same minute as a reservation: a booking which is taken back but was never made shows up there only.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_version_range "9.1.10"
+
+# define test's name and run level descriptions
+set check_name            "ar_restart"
+set check_category        "AR PARALLEL RESERVATION RSMAP BUNIT SPOOLING VERIFIED"
+set check_description(0)  "bookings of advance reservations survive a restart of sge_qmaster"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# the qmaster is restarted
+set check_root_access_needs "yes"
+
+# setup and cleanup functions
+set check_setup_function ar_restart_setup
+set check_cleanup_function ar_restart_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "ar_restart_control"
+lappend check_functions "ar_restart_pending"
+lappend check_functions "ar_restart_slots"
+lappend check_functions "ar_restart_two_queues"
+lappend check_functions "ar_restart_ended"
+lappend check_functions "ar_restart_rsmap"
+lappend check_functions "ar_restart_missing_pe"
+lappend check_functions "ar_restart_running"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief create complexes on all layers, three parallel environments and three queues on two hosts
+#
+# @return 99 when the configuration this check needs cannot be created
+proc ar_restart_setup {} {
+   get_current_cluster_config_array ts_config
+   global ar_restart
+
+   unset -nocomplain ar_restart
+   # too few hosts are reported as a configuration problem
+   set ar_restart(hosts) [host_conf_get_suited_hosts 2 {} {} {} 0 1]
+   if {[llength $ar_restart(hosts)] < 2} {
+      return 99
+   }
+   lassign $ar_restart(hosts) host1 host2
+
+   set ar_restart(rsmap) [ge_has_feature "resource-maps"]
+   # classic spooling of 9.2 does not keep the binding and the resource map ids of a reservation (CS-3772)
+   set ar_restart(all_spooled) [expr {$ts_config(spooling_method) != "classic" ||
+                                      [is_version_in_range "9.0.0" "9.1.99"]}]
+   set ar_restart(binding) [expr {[ge_has_feature "binding-in-scheduler"] && $ar_restart(all_spooled)}]
+   if {$ar_restart(binding)} {
+      # cores per slot: the reservation binds two slots, the second host shall have room for four
+      set cores [host_topology_count_cores [host_get_topology $host2]]
+      set ar_restart(bamount) [expr {min(4, $cores / 4)}]
+      if {$ar_restart(bamount) < 1} {
+         ts_log_fine "$host2 has only $cores cores, the check runs without core binding"
+         set ar_restart(binding) 0
+      }
+   }
+
+   # the name tells the layer (global, host, queue) and the scope (YES, JOB, HOST)
+   get_complex ar_restart_complex_backup
+   set ar_restart(complex_backup) [array get ar_restart_complex_backup]
+   foreach layer "g h q" {
+      foreach {letter scope} "y YES j JOB h HOST" {
+         set name "arr_${layer}${letter}"
+         set complex($name) "$name INT <= YES $scope 0 0"
+         lappend values($layer) "$name=20"
+      }
+   }
+   # a value which is not consumed
+   set complex(arr_st) "arr_st RESTRING == YES NO NONE 0"
+   lappend values(q) "arr_st=yes"
+   if {$ar_restart(rsmap)} {
+      set complex(arr_map) "arr_map RSMAP <= YES YES 0 0"
+      lappend values(h) "arr_map=4(m1 m2 m3 m4)"
+   }
+   if {[set_complex complex] < 0} {
+      ts_log_config "cannot define the complexes this check needs"
+      return 99
+   }
+
+   get_exechost global_backup "global"
+   set ar_restart(global_backup) [array get global_backup]
+   set eh(complex_values) [join $values(g) ","]
+   set_exechost eh "global"
+   foreach host $ar_restart(hosts) {
+      unset -nocomplain host_backup
+      get_exechost host_backup $host
+      set ar_restart(host_backup,$host) [array get host_backup]
+      set eh(complex_values) "slots=20,[join $values(h) ","]"
+      set_exechost eh $host
+   }
+
+   # all slots on one host, and two slots on every host
+   set pe(slots) 15
+   set pe(allocation_rule) "\$pe_slots"
+   add_pe "arr1.pe" pe
+   set pe(slots) 100
+   add_pe "arr2.pe" pe
+   set pe(allocation_rule) 2
+   add_pe "arr3.pe" pe
+
+   # the slots of the first queue are the limit there, those of the host are the limit in the second one
+   set q(load_thresholds) "NONE"
+   set q(pe_list) "arr1.pe arr2.pe arr3.pe"
+   set q(complex_values) [join $values(q) ","]
+   set q(slots) 12
+   add_queue "arr1.q" $ar_restart(hosts) q
+   set q(complex_values) "NONE"
+   set q(slots) 40
+   add_queue "arr2.q" $ar_restart(hosts) q
+   # a second queue with the consumables on the first host, for a reservation over two queues of a host
+   set q(complex_values) [join $values(q) ","]
+   set q(slots) 2
+   add_queue "arr3.q" [lindex $ar_restart(hosts) 0] q
+
+   # what is measured: name, and the request with %d for the amount
+   set m {}
+   foreach letter "y j h" {
+      lappend m "global_$letter" "-l arr_g$letter=%d -q arr2.q@$host1"
+      foreach {nr host} "1 $host1 2 $host2" {
+         lappend m "host${nr}_$letter" "-l arr_h$letter=%d -q arr2.q@$host"
+         lappend m "queue${nr}_$letter" "-l arr_q$letter=%d -q arr1.q@$host"
+      }
+   }
+   lappend m "pe_slots" "-pe arr1.pe %d -q arr2.q@$host1"
+   foreach {nr host} "1 $host1 2 $host2" {
+      lappend m "host${nr}_slots" "-pe arr2.pe %d -q arr2.q@$host"
+      lappend m "queue${nr}_slots" "-pe arr2.pe %d -q arr1.q@$host"
+   }
+   if {$ar_restart(rsmap)} {
+      lappend m "host1_map" "-l arr_map=%d -q arr2.q@$host1"
+   }
+   if {$ar_restart(binding)} {
+      lappend m "host2_binding" "-pe arr2.pe %d -bunit C -bamount $ar_restart(bamount) -q arr2.q@$host2"
+   }
+   set ar_restart(measurements) $m
+
+   wait_for_load_from_all_queues 100
+   return 0
+}
+
+## @brief remove everything the setup created
+proc ar_restart_cleanup {} {
+   global ar_restart
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   delete_all_ars
+
+   if {[info exists ar_restart(rqs)]} {
+      del_rqs "arr_rqs"
+   }
+   foreach queue "arr1.q arr2.q arr3.q" {
+      del_queue $queue "" 1 1
+   }
+   foreach pe "arr1.pe arr2.pe arr3.pe" {
+      del_pe $pe
+   }
+   foreach host $ar_restart(hosts) {
+      if {[info exists ar_restart(host_backup,$host)]} {
+         unset -nocomplain backup
+         array set backup $ar_restart(host_backup,$host)
+         set_exechost backup $host
+      }
+   }
+   if {[info exists ar_restart(global_backup)]} {
+      unset -nocomplain backup
+      array set backup $ar_restart(global_backup)
+      set_exechost backup "global"
+   }
+   if {[info exists ar_restart(complex_backup)]} {
+      array set complex_backup $ar_restart(complex_backup)
+      reset_complex complex_backup
+   }
+
+   unset -nocomplain ar_restart
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief the time some minutes after a point in time, for qrsub -a
+#
+# @param base    seconds since the epoch
+# @param minutes the minutes to add
+# @return the time as [[CC]YY]MMDDhhmm.SS
+proc ar_restart_time {base minutes} {
+   return [clock format [expr {$base + $minutes * 60}] -format "%Y%m%d%H%M.%S"]
+}
+
+## @brief measure all resources in some time windows of two minutes
+#
+# Measured is the largest amount which another reservation would still be granted ("qrsub -w v"), 50 stands
+# for 50 or more. These are some hundred calls of qrsub, one script on the master host does all of them.
+#
+# @param result_var receives the amounts, indexed by "<minute>,<name of the measurement>"
+# @param base       seconds since the epoch, the minutes count from there
+# @param minutes    the starts of the windows
+# @return 1 when everything was measured, 0 otherwise
+proc ar_restart_snapshot {result_var base minutes} {
+   get_current_cluster_config_array ts_config
+   upvar $result_var result
+   global ar_restart CHECK_USER
+
+   # the text which tells a refused reservation from an error
+   set refused [string trim [string map {"*" ""} [translate_macro MSG_JOB_NOSUITABLEQ_S "*"]]]
+
+   set lines [split [string map [list "@refused@" $refused] {#!/bin/sh
+measure() {
+   granted=0
+   refused=50
+   while [ `expr $refused - $granted` -gt 1 ]; do
+      amount=`expr \( $granted + $refused \) / 2`
+      request=`echo "$2" | sed "s/%d/$amount/"`
+      if output=`qrsub -w v $request 2>&1`; then
+         granted=$amount
+      else
+         refused=$amount
+         case "$output" in
+            *"@refused@"*) ;;
+            *) echo "unexpected: $request: $output" ;;
+         esac
+      fi
+   done
+   echo "amount $1 $granted"
+}}] "\n"]
+
+   unset -nocomplain result
+   foreach minute $minutes {
+      set window "-a [ar_restart_time $base $minute] -d 120"
+      foreach {name request} $ar_restart(measurements) {
+         lappend lines "measure $minute,$name '$window $request'"
+         set result($minute,$name) "nothing"
+      }
+   }
+
+   set script [get_tmp_file_name]
+   set data(0) 0
+   foreach line $lines {
+      incr data(0)
+      set data($data(0)) $line
+   }
+   save_file $script data
+   wait_for_remote_file $ts_config(master_host) $CHECK_USER $script
+   set output [start_remote_prog $ts_config(master_host) $CHECK_USER "sh" $script prg_exit_state 600]
+   set ret 1
+   foreach line [split $output "\n"] {
+      if {[regexp {^amount (\S+) (\d+)} $line -> index amount]} {
+         set result($index) $amount
+      } elseif {[string match "unexpected: *" $line]} {
+         ts_log_severe "qrsub neither offers nor refuses a reservation:\n$line"
+         set ret 0
+      }
+   }
+   foreach index [array names result] {
+      if {$result($index) eq "nothing"} {
+         ts_log_severe "the available amounts were not measured:\n$output"
+         return 0
+      }
+   }
+   ts_log_fine "measured: [ar_restart_format result]"
+   return $ret
+}
+
+## @brief the measured amounts as text
+#
+# @param result_var the result of ar_restart_snapshot
+# @return the text
+proc ar_restart_format {result_var} {
+   upvar $result_var result
+
+   set text {}
+   foreach index [lsort -dictionary [array names result]] {
+      lappend text "$index=$result($index)"
+   }
+   return [join $text " "]
+}
+
+## @brief compare two measurements
+#
+# @param expected_var the expected amounts
+# @param result_var   the measured amounts
+# @param context      what was done, for the message
+# @return 1 when they are the same, 0 otherwise
+proc ar_restart_compare {expected_var result_var context} {
+   upvar $expected_var expected
+   upvar $result_var result
+
+   set differences {}
+   foreach index [lsort -dictionary [array names expected]] {
+      if {$expected($index) != $result($index)} {
+         lappend differences "$index: expected $expected($index), got $result($index)"
+      }
+   }
+   if {[llength $differences] > 0} {
+      ts_log_severe "$context: another reservation is offered a wrong amount of [llength $differences]\
+                     resources (<minute>,<resource>):\n[join $differences "\n"]"
+      return 0
+   }
+   ts_log_fine "$context: all [array size expected] amounts are as expected"
+   return 1
+}
+
+## @brief verify that the reservations take something of every resource
+#
+# Without this a comparison before and after a restart would say nothing about a resource.
+#
+# @param free_var the amounts without a reservation
+# @param used_var the amounts with the reservations
+# @param minute   the time window in which all resources are reserved
+# @param names    patterns for the names of the resources, default all
+# @return 1 when all resources are used, 0 otherwise
+proc ar_restart_all_used {free_var used_var minute {names "*"}} {
+   upvar $free_var free
+   upvar $used_var used
+
+   set unused {}
+   foreach name $names {
+      foreach index [array names free "$minute,$name"] {
+         if {$used($index) >= $free($index)} {
+            lappend unused "$index: $free($index) without, $used($index) with the reservations"
+         }
+      }
+   }
+   if {[llength $unused] > 0} {
+      ts_log_severe "the reservations are not booked on\n[join [lsort $unused] "\n"]"
+      return 0
+   }
+   return 1
+}
+
+## @brief the resource map ids a reservation holds
+#
+# @param ar_id the reservation
+# @return the ids, sorted
+proc ar_restart_map_ids {ar_id} {
+   if {[parse_qrstat $ar_id info plain] != 0 || ![info exists info(granted_resources_list)]} {
+      ts_log_severe "qrstat -ar $ar_id does not show the granted resources"
+      return {}
+   }
+   return [lsort -unique [regexp -all -inline {\mm[1-4]\M} $info(granted_resources_list)]]
+}
+
+## @brief the request for one of every consumable, on all layers and with all scopes
+#
+# @return the value for the option -l
+proc ar_restart_request {} {
+   set request {}
+   foreach layer "g h q" {
+      foreach letter "y j h" {
+         lappend request "arr_${layer}${letter}=1"
+      }
+   }
+   return [join $request ","]
+}
+
+## @brief submit the reservations which start in some hours
+#
+# They start in different minutes and all of them are active five minutes after the base time:
+#   - three slots on the first host with all consumables, on all layers
+#   - two slots on each of the two hosts with the consumables, one minute later
+#   - two slots with a core binding on the second host, two minutes later
+#
+# @param base seconds since the epoch
+# @return the ids, an empty list when one was refused
+proc ar_restart_submit_pending {base} {
+   global ar_restart
+
+   lassign $ar_restart(hosts) host1 host2
+   set request [ar_restart_request]
+   set map [expr {$ar_restart(rsmap) ? ",arr_map=1" : ""}]
+   set binding [expr {$ar_restart(binding) ? "-bunit C -bamount $ar_restart(bamount)" : ""}]
+
+   set ids {}
+   lappend ids [submit_ar "-a [ar_restart_time $base 0] -d 3600 -pe arr1.pe 3 -l $request$map -q arr1.q@$host1"]
+   lappend ids [submit_ar "-a [ar_restart_time $base 1] -d 3600 -pe arr3.pe 4 -l $request -q arr1.q"]
+   lappend ids [submit_ar "-a [ar_restart_time $base 2] -d 3600 -pe arr1.pe 2 $binding -q arr1.q@$host2"]
+   foreach id $ids {
+      if {$id <= 0} {
+         foreach granted $ids {
+            if {$granted > 0} {
+               delete_ar $granted 1
+            }
+         }
+         return {}
+      }
+   }
+   return $ids
+}
+
+## @brief verify that nothing is booked into the resource quota set
+#
+# @param context when it is looked at, for the message
+proc ar_restart_no_quota_usage {context} {
+   set output [start_sge_bin "qquota" "-u '*'"]
+   if {$prg_exit_state != 0 || [string match "*arr_rqs*" $output]} {
+      ts_log_severe "the job in the reservation must not use the resource quota set $context:\n$output"
+   }
+}
+
+## @brief run a shell command on the host of the qmaster, for the work on the spool while the qmaster is down
+#
+# @param command the command line, its failure is reported
+proc ar_restart_master_command {command} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   set output [start_remote_prog $ts_config(master_host) $CHECK_USER "sh" "-c '$command'"]
+   if {$prg_exit_state != 0} {
+      ts_log_severe "the command failed on $ts_config(master_host): $command\n$output"
+   }
+}
+
+## @brief restart the qmaster and wait until the queue instances can be used again
+proc ar_restart_qmaster {} {
+   shutdown_and_restart_qmaster
+   wait_for_load_from_all_queues 100
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief control: without a restart reservations take their resources and give all of them back
+proc ar_restart_control {} {
+   set base [expr {([clock seconds] / 60 + 240) * 60}]
+   set minutes "-1 0 1 5"
+
+   ar_restart_snapshot free $base $minutes
+   set ids [ar_restart_submit_pending $base]
+   if {[llength $ids] == 0} {
+      return
+   }
+   ar_restart_snapshot used $base $minutes
+   # the consumables with the scope JOB are booked on the host of the master task only
+   ar_restart_all_used free used 5 {global_* host1_* queue1_* pe_slots host2_y host2_h
+                                    host2_slots host2_binding queue2_y queue2_h queue2_slots}
+   foreach id $ids {
+      delete_ar $id 1
+   }
+   ar_restart_snapshot after $base $minutes
+   ar_restart_compare free after "reservations deleted without a restart"
+}
+
+## @brief the bookings of pending reservations are the same after a restart and end with the reservations
+proc ar_restart_pending {} {
+   get_current_cluster_config_array ts_config
+   global ar_restart
+
+   set base [expr {([clock seconds] / 60 + 240) * 60}]
+   set minutes "-1 0 1 5"
+
+   ar_restart_snapshot free $base $minutes
+   set ids [ar_restart_submit_pending $base]
+   if {[llength $ids] == 0} {
+      return
+   }
+   ar_restart_snapshot used $base $minutes
+   # the consumables with the scope JOB are booked on the host of the master task only
+   ar_restart_all_used free used 5 {global_* host1_* queue1_* pe_slots host2_y host2_h
+                                    host2_slots host2_binding queue2_y queue2_h queue2_slots}
+   if {$ar_restart(rsmap)} {
+      set map_ids [ar_restart_map_ids [lindex $ids 0]]
+   }
+
+   ar_restart_qmaster
+
+   ar_restart_snapshot after $base $minutes
+   ar_restart_compare used after "pending reservations after a restart"
+
+   # the instances of the resource map are the same, and another reservation cannot get them. Classic
+   # spooling of 9.2 does not keep the instances (CS-3772), they are chosen again and are the same as long as nobody
+   # else holds one.
+   if {$ar_restart(rsmap)} {
+      set new_ids [ar_restart_map_ids [lindex $ids 0]]
+      if {$new_ids ne $map_ids} {
+         ts_log_severe "the reservation held \[$map_ids\] before the restart and holds \[$new_ids\] now"
+      }
+      set other [submit_ar "-a [ar_restart_time $base 5] -d 600 -l arr_map=1 -q arr2.q@[lindex $ar_restart(hosts) 0]"]
+      if {$other > 0} {
+         set other_ids [ar_restart_map_ids $other]
+         if {[llength $other_ids] != 1 || $other_ids in $new_ids} {
+            ts_log_severe "a reservation granted after the restart holds \[$other_ids\], the one from before\
+                           holds \[$new_ids\]"
+         }
+         delete_ar $other 1
+      }
+   }
+
+   foreach id $ids {
+      delete_ar $id 1
+   }
+   ar_restart_snapshot after $base $minutes
+   ar_restart_compare free after "reservations deleted after a restart"
+}
+
+## @brief changing the slots of a reserved queue at run time keeps the bookings
+#
+# The queue instances are booked again then, exactly as they were booked when the reservations were granted.
+proc ar_restart_slots {} {
+   global ar_restart
+
+   set base [expr {([clock seconds] / 60 + 240) * 60}]
+   set minutes "-1 0 1 5"
+
+   ar_restart_snapshot free $base $minutes
+   set ids [ar_restart_submit_pending $base]
+   if {[llength $ids] == 0} {
+      return
+   }
+   ar_restart_snapshot used $base $minutes
+
+   # one slot more in every instance of the queue; what is not offered at all is limited by something else
+   array set expected [array get used]
+   foreach index [array names expected "*,queue?_slots"] {
+      if {$expected($index) > 0} {
+         incr expected($index)
+      }
+   }
+   set change(slots) 13
+   mod_queue "arr1.q" "" change
+   ar_restart_snapshot after $base $minutes
+   ar_restart_compare expected after "reservations after a change of the queue's slots"
+
+   set change(slots) 12
+   mod_queue "arr1.q" "" change
+   ar_restart_snapshot after $base $minutes
+   ar_restart_compare used after "reservations after the change was taken back"
+
+   foreach id $ids {
+      delete_ar $id 1
+   }
+   ar_restart_snapshot after $base $minutes
+   ar_restart_compare free after "reservations deleted after a change of the queue's slots"
+}
+
+## @brief a reservation over two queues of one host: what is requested per host is booked in the first queue only
+#
+# The two queues are booked again when their slots change, and at the restart.
+proc ar_restart_two_queues {} {
+   global ar_restart
+
+   set host1 [lindex $ar_restart(hosts) 0]
+   set base [expr {([clock seconds] / 60 + 240) * 60}]
+   set minutes "-1 0 1 5"
+
+   set all_measurements $ar_restart(measurements)
+   foreach letter "y j h" {
+      lappend ar_restart(measurements) "queue3_$letter" "-l arr_q$letter=%d -q arr3.q@$host1"
+   }
+   lappend ar_restart(measurements) "queue3_slots" "-pe arr2.pe %d -q arr3.q@$host1"
+
+   ar_restart_snapshot free $base $minutes
+   # more slots than one of the two queues has
+   set ar_id [submit_ar "-a [ar_restart_time $base 0] -d 3600 -pe arr1.pe 14 -l [ar_restart_request]\
+                         -q arr1.q@$host1,arr3.q@$host1"]
+   if {$ar_id > 0} {
+      ar_restart_snapshot used $base $minutes
+      ar_restart_all_used free used 5 {global_* host1_[yjh] host1_slots pe_slots queue1_y queue3_y queue1_slots
+                                       queue3_slots}
+
+      foreach {queue slots} "arr1.q 13 arr3.q 3 arr1.q 12 arr3.q 2" {
+         set change(slots) $slots
+         mod_queue $queue "" change
+      }
+      ar_restart_snapshot after $base $minutes
+      ar_restart_compare used after "reservation over two queues after changes of their slots"
+
+      ar_restart_qmaster
+      ar_restart_snapshot after $base $minutes
+      ar_restart_compare used after "reservation over two queues after a restart"
+
+      delete_ar $ar_id 1
+      ar_restart_snapshot after $base $minutes
+      ar_restart_compare free after "reservation over two queues deleted after a restart"
+   }
+   set ar_restart(measurements) $all_measurements
+}
+
+## @brief a reservation whose end passes while the qmaster is down leaves nothing behind
+proc ar_restart_ended {} {
+   global ar_restart
+
+   set host1 [lindex $ar_restart(hosts) 0]
+   set base [expr {([clock seconds] / 60 + 20) * 60}]
+
+   ar_restart_snapshot free $base "0"
+   set ar_id [submit_ar "-d 60 -pe arr1.pe 3 -l [ar_restart_request] -q arr1.q@$host1"]
+   if {$ar_id <= 0} {
+      return
+   }
+   set end_time [expr {[clock seconds] + 60}]
+   shutdown_qmaster
+   if {[clock seconds] >= $end_time} {
+      ts_log_severe "the qmaster was down only after the end of the reservation, this run says nothing"
+   }
+   sleep_until [expr {$end_time + 5}] "waiting for the end of the reservation"
+   startup_qmaster
+   wait_for_load_from_all_queues 100
+
+   set timeout [expr {[clock seconds] + [ts_scale_timeout 60]}]
+   while {1} {
+      set output [start_sge_bin "qrstat" "-ar $ar_id"]
+      if {$prg_exit_state != 0} {
+         break
+      }
+      if {[clock seconds] > $timeout} {
+         ts_log_severe "reservation $ar_id ended while the qmaster was down and is still there:\n$output"
+         delete_ar $ar_id 1
+         return
+      }
+      after 2000
+   }
+
+   # the reserved slots are the first number
+   set output [start_sge_bin "qstat" "-f -q arr1.q@$host1"]
+   if {![regexp {arr1\.q@\S+\s+\S+\s+(\d+)/(\d+)/(\d+)} $output -> reserved used total] || $reserved != 0} {
+      ts_log_severe "slots are still reserved after the end of the reservation:\n$output"
+   }
+   ar_restart_snapshot after $base "0"
+   ar_restart_compare free after "reservation which ended while the qmaster was down"
+}
+
+## @brief the resource map ids a job holds
+#
+# @param job_id the job
+# @return the ids, sorted
+proc ar_restart_job_map_ids {job_id} {
+   set output [start_sge_bin "qstat" "-j $job_id"]
+   if {$prg_exit_state != 0 || ![regexp -line {^resource_map\s+\d+:\s+(.*)$} $output -> granted]} {
+      ts_log_severe "qstat -j $job_id does not show the granted resource map ids:\n$output"
+      return {}
+   }
+   return [lsort -unique [regexp -all -inline {\mm[1-4]\M} $granted]]
+}
+
+## @brief resource map ids held by a job, a reservation and a job in the reservation are kept over a restart
+#
+# The first job holds one instance, the reservation two, and one is free. After the restart everybody has to hold
+# the same instances, and only the free one is given away.
+proc ar_restart_rsmap {} {
+   global ar_restart
+
+   if {!$ar_restart(rsmap) || !$ar_restart(all_spooled)} {
+      ts_log_fine "the resource map ids of a reservation are not kept"
+      return
+   }
+   set host1 [lindex $ar_restart(hosts) 0]
+   set job_options "-l arr_map=1 -o /dev/null -j y -b y /bin/sleep 3600"
+
+   set outside [submit_job "-q arr2.q@$host1 $job_options"]
+   if {$outside <= 0 || [wait_for_jobstart $outside "" 60] != 0} {
+      return
+   }
+   set ar_id [submit_ar "-d 7200 -l arr_map=2 -q arr1.q@$host1"]
+   if {$ar_id <= 0} {
+      return
+   }
+   set inside [submit_job "-ar $ar_id $job_options"]
+   if {$inside <= 0 || [wait_for_jobstart $inside "" 60] != 0} {
+      return
+   }
+   set before "[ar_restart_job_map_ids $outside] / [ar_restart_map_ids $ar_id] / [ar_restart_job_map_ids $inside]"
+
+   ar_restart_qmaster
+
+   set held [concat [ar_restart_job_map_ids $outside] [ar_restart_map_ids $ar_id]]
+   set after "[ar_restart_job_map_ids $outside] / [ar_restart_map_ids $ar_id] / [ar_restart_job_map_ids $inside]"
+   ts_log_fine "ids of job / reservation / job in the reservation: $before before, $after after the restart"
+   if {$after ne $before} {
+      ts_log_severe "ids of job / reservation / job in the reservation: $before before, $after after the restart"
+   }
+   if {[llength [lsort -unique $held]] != 3} {
+      ts_log_severe "job $outside and reservation $ar_id do not hold three different instances: $after"
+   }
+
+   # the last free instance goes to the next job, there is none for another reservation
+   set last [submit_job "-q arr2.q@$host1 $job_options"]
+   if {$last > 0 && [wait_for_jobstart $last "" 60] == 0} {
+      set last_ids [ar_restart_job_map_ids $last]
+      if {[llength $last_ids] != 1 || $last_ids in $held} {
+         ts_log_severe "job $last was granted \[$last_ids\], these are held already: \[$held\]"
+      }
+   }
+   set output [start_sge_bin "qrsub" "-w v -d 600 -l arr_map=1 -q arr2.q@$host1"]
+   if {$prg_exit_state == 0} {
+      ts_log_severe "a reservation is offered an instance while all of them are held:\n$output"
+   }
+
+   foreach job_id "$last $inside $outside" {
+      if {$job_id > 0} {
+         delete_job $job_id 1
+      }
+   }
+   delete_ar $ar_id 1
+}
+
+## @brief a reservation whose parallel environment is missing at the start keeps all its other bookings
+#
+# The parallel environment is taken out of the spool and put back at the next start. This needs spooledit, which does
+# not work with classic spooling.
+proc ar_restart_missing_pe {} {
+   get_current_cluster_config_array ts_config
+   global ar_restart
+
+   if {![is_version_in_range "9.2.0"] || $ts_config(spooling_method) == "classic"} {
+      ts_log_fine "the case needs 9.2 and spooling into a database, it is left out"
+      return
+   }
+   set base [expr {([clock seconds] / 60 + 240) * 60}]
+   set minutes "-1 0 1 5"
+
+   ar_restart_snapshot free $base $minutes
+   set ar_id [submit_ar "-a [ar_restart_time $base 0] -d 3600 -pe arr3.pe 4 -l [ar_restart_request] -q arr1.q"]
+   if {$ar_id <= 0} {
+      return
+   }
+   ar_restart_snapshot used $base $minutes
+
+   shutdown_qmaster
+   set dump [get_tmp_file_name]
+   set spooledit "$ts_config(product_root)/utilbin/[resolve_arch $ts_config(master_host)]/spooledit"
+   ar_restart_master_command "$spooledit dump PE:arr3.pe > $dump && $spooledit delete PE:arr3.pe"
+   startup_qmaster
+   wait_for_load_from_all_queues 100
+
+   set output [start_sge_bin "qconf" "-sp arr3.pe"]
+   if {$prg_exit_state == 0} {
+      ts_log_severe "the parallel environment is still there, this run says nothing:\n$output"
+   }
+   ar_restart_snapshot after $base $minutes
+   ar_restart_compare used after "reservation without its parallel environment after a restart"
+
+   # it cannot be deleted in this state: a qmaster built with debug checks aborts then
+   shutdown_qmaster
+   ar_restart_master_command "$spooledit load PE:arr3.pe $dump"
+   startup_qmaster
+   wait_for_load_from_all_queues 100
+
+   ar_restart_snapshot after $base $minutes
+   ar_restart_compare used after "reservation with its parallel environment again after a restart"
+   delete_ar $ar_id 1
+   ar_restart_snapshot after $base $minutes
+   ar_restart_compare free after "reservation deleted after its parallel environment was put back"
+}
+
+## @brief the same for a running reservation in which a job runs, with a resource quota set
+#
+# Reservations and the jobs in them are not booked into resource quota sets: the quota is smaller than
+# the reservation and shows no usage.
+proc ar_restart_running {} {
+   get_current_cluster_config_array ts_config
+   global ar_restart
+
+   set host1 [lindex $ar_restart(hosts) 0]
+   set base [expr {([clock seconds] / 60 + 20) * 60}]
+   set minutes "0"
+
+   set rqs(arr_rqs,description) "smaller than the reservation"
+   set rqs(arr_rqs,enabled) "TRUE"
+   set rqs(arr_rqs,limit) "{queues arr1.q to slots=2}"
+   if {[add_rqs rqs] != 0} {
+      return
+   }
+   set ar_restart(rqs) 1
+
+   ar_restart_snapshot free $base $minutes
+   set request "arr_gy=1,arr_gj=1,arr_gh=1,arr_hy=1,arr_hj=1,arr_hh=1,arr_qy=1,arr_qj=1,arr_qh=1"
+   if {$ar_restart(rsmap)} {
+      append request ",arr_map=1"
+   }
+   # one slot more than the quota allows
+   set ar_id [submit_ar "-d 7200 -pe arr1.pe 3 -l $request -q arr1.q@$host1"]
+   if {$ar_id <= 0} {
+      return
+   }
+   set job_id [submit_job "-ar $ar_id -pe arr1.pe 2 -l arr_hy=1,arr_gy=1 -o /dev/null -j y -b y /bin/sleep 3600"]
+   if {$job_id <= 0 || [wait_for_jobstart $job_id "" 60] != 0} {
+      return
+   }
+   ar_restart_snapshot used $base $minutes
+   ar_restart_all_used free used 0 "global_* host1_* queue1_* pe_slots"
+   ar_restart_no_quota_usage "before the restart"
+
+   ar_restart_qmaster
+
+   ar_restart_no_quota_usage "after the restart"
+
+   ar_restart_snapshot after $base $minutes
+   ar_restart_compare used after "running reservation with a job after a restart"
+
+   delete_job $job_id 1
+   ar_restart_snapshot after $base $minutes
+   ar_restart_compare used after "running reservation after the end of its job"
+
+   delete_ar $ar_id 1
+   ar_restart_snapshot after $base $minutes
+   ar_restart_compare free after "running reservation deleted after a restart"
+}
