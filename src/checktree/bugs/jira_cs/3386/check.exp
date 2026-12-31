@@ -1,0 +1,662 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3386: qalter -w p says whether a pending job could be started in the current state of the cluster.
+# With an advance reservation in the cluster it left out the running jobs, and it did not look at the
+# state of the reservation a job was submitted into. It reported suitable queues for jobs the scheduler
+# kept pending.
+#
+# Every case is asked twice: qalter -w p is called for the pending job, then one scheduling run is
+# triggered and it is checked whether the job starts. Both answers have an expected value. They are the
+# same with one intended exception: qalter -w p does not evaluate the load thresholds of a queue.
+#
+# The scheduler runs only when it is triggered, so a job is pending while it is verified.
+#
+# @todo with CS-3764: the same after a restart of qmaster. Until then a reservation is not booked after
+#       the restart, and both the scheduler and qalter -w p do not see it.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_version_range
+global check_root_access_needs
+
+set check_version_range "9.2.0"
+
+set check_root_access_needs "no"
+
+set check_name           "issue_3386"
+set check_category       "BUG SCHEDULER AR RESERVATION QALTER VERIFIED"
+set check_description(0) "qalter -w p gives the same answer as the scheduler"
+
+set check_needs          "init_core_system"
+
+set check_setup_function issue_3386_setup
+set check_cleanup_function issue_3386_cleanup
+
+set check_functions {}
+lappend check_functions "issue_3386_jobs_and_ar"
+lappend check_functions "issue_3386_later_ar"
+lappend check_functions "issue_3386_in_ar"
+lappend check_functions "issue_3386_ar_in_error"
+lappend check_functions "issue_3386_suspended_job"
+lappend check_functions "issue_3386_other_resources"
+lappend check_functions "issue_3386_binding"
+lappend check_functions "issue_3386_resource_map"
+lappend check_functions "issue_3386_array_job"
+lappend check_functions "issue_3386_disabled_queue"
+lappend check_functions "issue_3386_resource_quota"
+lappend check_functions "issue_3386_max_reservation"
+lappend check_functions "issue_3386_calendar"
+lappend check_functions "issue_3386_load_values"
+lappend check_functions "issue_3386_load_alarm"
+lappend check_functions "issue_3386_other_verify_modes"
+lappend check_functions "issue_3386_nothing_changed"
+
+# ---------------------------------------------------------------------------
+# setup / cleanup
+# ---------------------------------------------------------------------------
+
+## @brief create queue, parallel environments and complexes, let the scheduler run only on demand
+#
+# @return 0 on success, 99 when the check cannot run
+proc issue_3386_setup {} {
+   get_current_cluster_config_array ts_config
+   global issue_3386_hosts issue_3386_complex_backup issue_3386_sched_backup
+   global issue_3386_slots_backup issue_3386_global_backup issue_3386_host_backup
+
+   if {[llength $ts_config(execd_nodes)] < 2} {
+      ts_log_config "this check needs 2 execution hosts"
+      return 99
+   }
+   set issue_3386_hosts [lrange $ts_config(execd_nodes) 0 1]
+   set host [lindex $issue_3386_hosts 0]
+
+   setup_host_slots_for_binding $issue_3386_hosts issue_3386_slots_backup
+
+   get_complex issue_3386_complex_backup
+   set complex(i3386_host) "i3386_host INT <= YES YES 0 0"
+   set complex(i3386_global) "i3386_global INT <= YES YES 0 0"
+   set complex(i3386_map) "i3386_map RSMAP <= YES YES 0 0"
+   if {[set_complex complex] < 0} {
+      return 99
+   }
+   get_exechost issue_3386_host_backup $host
+   mod_attr "exechost" "complex_values" "i3386_host=10,i3386_map=4(a b c d)" $host
+   get_exechost issue_3386_global_backup "global"
+   mod_attr "exechost" "complex_values" "i3386_global=10" "global"
+
+   set pe(allocation_rule) "\$fill_up"
+   set pe(slots) 999
+   if {[add_pe "issue_3386.pe" pe] < 0} {
+      return 99
+   }
+   # the slots of this one are the limit
+   set pe(slots) 10
+   if {[add_pe "i3386_small.pe" pe] < 0} {
+      return 99
+   }
+
+   set q(slots) 10
+   set q(pe_list) "issue_3386.pe i3386_small.pe"
+   if {[add_queue "issue_3386.q" $host q] < 0} {
+      return 99
+   }
+
+   get_schedd_config issue_3386_sched_backup
+   set sched(schedule_interval) "1:0:0"
+   set sched(flush_submit_sec) 0
+   set sched(flush_finish_sec) 0
+   set sched(max_reservation) 0
+   if {[set_schedd_config sched] < 0} {
+      return 99
+   }
+
+   return 0
+}
+
+## @brief remove all objects of the check, restore the configuration
+#
+# @return none
+proc issue_3386_cleanup {} {
+   global issue_3386_hosts issue_3386_complex_backup issue_3386_sched_backup
+   global issue_3386_slots_backup issue_3386_global_backup issue_3386_host_backup
+
+   issue_3386_clear
+   if {[get_queue_list queue_list] == 0} {
+      foreach queue {"issue_3386.q" "issue_3386_two.q"} {
+         if {[lsearch -exact $queue_list $queue] >= 0} {
+            del_queue $queue "" 1 1
+         }
+      }
+   }
+   # these two exist only if a check function ended early
+   if {[get_calendar_list calendar_list "" "" 0] == 0 && [lsearch -exact $calendar_list "issue_3386_cal"] >= 0} {
+      del_calendar "issue_3386_cal"
+   }
+   if {[get_rqs_list rqs_list "" "" 0] == 0 && [lsearch -exact $rqs_list "issue_3386"] >= 0} {
+      del_rqs "issue_3386"
+   }
+   del_pe "issue_3386.pe"
+   del_pe "i3386_small.pe"
+   if {[info exists issue_3386_global_backup]} {
+      set_exechost issue_3386_global_backup "global"
+   }
+   if {[info exists issue_3386_host_backup]} {
+      set_exechost issue_3386_host_backup [lindex $issue_3386_hosts 0]
+   }
+   if {[info exists issue_3386_complex_backup]} {
+      reset_complex issue_3386_complex_backup
+   }
+   if {[info exists issue_3386_slots_backup]} {
+      cleanup_host_slots_for_binding issue_3386_slots_backup
+   }
+   if {[info exists issue_3386_sched_backup]} {
+      set_schedd_config issue_3386_sched_backup
+   }
+
+   unset -nocomplain issue_3386_hosts issue_3386_complex_backup issue_3386_sched_backup
+   unset -nocomplain issue_3386_slots_backup issue_3386_global_backup issue_3386_host_backup
+}
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+## @brief delete all jobs and advance reservations
+#
+# @return none
+proc issue_3386_clear {} {
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   delete_all_ars
+}
+
+## @brief the time a number of seconds from now, as qrsub -a takes it
+#
+# @param seconds the offset to the current time
+# @return the time string
+proc issue_3386_time {seconds} {
+   return [clock format [expr [clock seconds] + $seconds] -format "%Y%m%d%H%M.%S"]
+}
+
+## @brief submit a job and let the scheduler start it
+#
+# @param job_args the qsub arguments, without the command
+# @return the job id, a value <= 0 if the job was not submitted or does not run
+proc issue_3386_run {job_args} {
+   set job_id [submit_job "$job_args -o /dev/null -j y -b y sleep 1000"]
+   if {$job_id > 0 && [wait_for_jobstart $job_id "" 30 1 1] != 0} {
+      return -1
+   }
+   return $job_id
+}
+
+## @brief compare the answer of qalter -w p and the decision of the scheduler for one job
+#
+# @param what description of the situation for error messages
+# @param job_args the qsub arguments, without the command
+# @param verify 1 if qalter -w p has to find a suitable queue, else 0
+# @param reason text which has to be part of the answer, may be empty
+# @param starts 1 if the scheduler has to start the job, else 0; the same as verify if empty
+# @param keep 1 to keep the job, by default it is deleted at the end
+# @return none
+proc issue_3386_compare {what job_args verify {reason ""} {starts ""} {keep 0}} {
+   if {$starts eq ""} {
+      set starts $verify
+   }
+   set job_id [submit_job "$job_args -o /dev/null -j y -b y sleep 1000"]
+   if {$job_id <= 0} {
+      return
+   }
+
+   set output [start_sge_bin "qalter" "-w p $job_id"]
+   ts_log_fine "$what, job \"$job_args\":\n$output"
+   if {[string match "*[translate_macro MSG_JOB_NOSUITABLEQ_S "*"]*" $output]} {
+      set found 0
+   } elseif {[string match "*[translate_macro MSG_JOB_VERIFYFOUNDQ]*" $output] ||
+             [string match "*[translate_macro MSG_JOB_VERIFYFOUNDSLOTS_I "*"]*" $output]} {
+      set found 1
+   } else {
+      set found "unknown"
+   }
+   if {$found ne $verify} {
+      ts_log_severe "$what: qalter -w p for job \"$job_args\": found is $found, expected $verify:\n$output"
+   } elseif {$reason ne "" && [string first $reason $output] < 0} {
+      ts_log_severe "$what: qalter -w p for job \"$job_args\" does not name the reason \"$reason\":\n$output"
+   }
+
+   set seconds [expr $starts ? 30 : 5]
+   set running [expr [wait_for_jobstart $job_id "" $seconds 0 1] == 0]
+   if {$running != $starts} {
+      ts_log_severe "$what: scheduler for job \"$job_args\": started is $running, expected $starts"
+   }
+   if {!$keep} {
+      delete_job $job_id 1
+   }
+}
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+
+## @brief running jobs and a reservation share the slots of a queue, then the reservation is deleted
+#
+# @return none
+proc issue_3386_jobs_and_ar {} {
+   set what "6 of 10 slots used, 4 reserved"
+   if {[issue_3386_run "-q issue_3386.q -pe issue_3386.pe 6"] > 0} {
+      set ar_id [submit_ar "-q issue_3386.q -d 1800 -pe issue_3386.pe 4"]
+      if {$ar_id > 0} {
+         issue_3386_compare $what "-q issue_3386.q" 0
+         foreach slots {2 6 7} {
+            issue_3386_compare $what "-q issue_3386.q -pe issue_3386.pe $slots" 0 "0 slots"
+         }
+         delete_ar $ar_id 1
+         set what "6 of 10 slots used, reservation deleted"
+         issue_3386_compare $what "-q issue_3386.q" 1
+         issue_3386_compare $what "-q issue_3386.q -pe issue_3386.pe 4" 1
+         issue_3386_compare $what "-q issue_3386.q -pe issue_3386.pe 5" 0 "4 slots"
+      }
+   }
+   issue_3386_clear
+
+   # there is room left beside both
+   set what "4 of 10 slots used, 4 reserved"
+   if {[issue_3386_run "-q issue_3386.q -pe issue_3386.pe 4"] > 0 &&
+       [submit_ar "-q issue_3386.q -d 1800 -pe issue_3386.pe 4"] > 0} {
+      issue_3386_compare $what "-q issue_3386.q" 1
+      issue_3386_compare $what "-q issue_3386.q -pe issue_3386.pe 2" 1
+      issue_3386_compare $what "-q issue_3386.q -pe issue_3386.pe 3" 0 "2 slots"
+   }
+   issue_3386_clear
+}
+
+## @brief a reservation which starts later: the runtime of all jobs decides
+#
+# @return none
+proc issue_3386_later_ar {} {
+   set what "running jobs end before a later reservation"
+   if {[issue_3386_run "-q issue_3386.q -l h_rt=1800 -pe issue_3386.pe 6"] > 0 &&
+       [submit_ar "-q issue_3386.q -a [issue_3386_time 10800] -d 1800 -pe issue_3386.pe 4"] > 0} {
+      # 6 + 4 slots now, 4 + 4 slots when the reservation starts
+      issue_3386_compare $what "-q issue_3386.q -pe issue_3386.pe 4" 1
+      issue_3386_compare $what "-q issue_3386.q -pe issue_3386.pe 5" 0
+   }
+   issue_3386_clear
+
+   set what "all slots reserved later"
+   if {[submit_ar "-q issue_3386.q -a [issue_3386_time 10800] -d 1800 -pe issue_3386.pe 10"] > 0} {
+      issue_3386_compare "$what, no runtime limit" "-q issue_3386.q" 0
+      issue_3386_compare "$what, ends before" "-q issue_3386.q -l h_rt=600" 1
+   }
+   issue_3386_clear
+}
+
+## @brief jobs in a reservation: before its start, and when it is partly used
+#
+# @return none
+proc issue_3386_in_ar {} {
+   set ar_id [submit_ar "-q issue_3386.q -a [issue_3386_time 10800] -d 1800 -pe issue_3386.pe 4"]
+   if {$ar_id > 0} {
+      set what "in a reservation which has not started"
+      # the text of MSG_SCHEDD_INFO_ARNOTSTARTED_I
+      set reason "advance reservation $ar_id has not started yet"
+      issue_3386_compare $what "-ar $ar_id" 0 $reason
+      issue_3386_compare $what "-ar $ar_id -pe issue_3386.pe 2" 0 $reason
+   }
+   issue_3386_clear
+
+   set ar_id [submit_ar "-q issue_3386.q -d 1800 -pe issue_3386.pe 4"]
+   if {$ar_id > 0 && [issue_3386_run "-ar $ar_id -pe issue_3386.pe 3"] > 0} {
+      set what "in a reservation with 3 of 4 slots used"
+      issue_3386_compare $what "-ar $ar_id" 1
+      issue_3386_compare $what "-ar $ar_id -pe issue_3386.pe 2" 0
+      # the job runs on reserved slots, it must not be counted twice outside of the reservation
+      issue_3386_compare "beside a used reservation" "-q issue_3386.q -pe issue_3386.pe 6" 1
+      issue_3386_compare "beside a used reservation" "-q issue_3386.q -pe issue_3386.pe 7" 0 "6 slots"
+   }
+   issue_3386_clear
+}
+
+## @brief jobs in a reservation in error state, with hard and with soft error handling
+#
+# The reservation needs both hosts, the queue instance on the second one gets disabled.
+#
+# @return none
+proc issue_3386_ar_in_error {} {
+   global issue_3386_hosts
+
+   set q(slots) 10
+   set q(pe_list) "issue_3386.pe"
+   if {[add_queue "issue_3386_two.q" $issue_3386_hosts q] < 0} {
+      return
+   }
+   set instance "issue_3386_two.q@[lindex $issue_3386_hosts 1]"
+   foreach {handling found} {y 0 n 1} {
+      set what "in a reservation in error state, -he $handling"
+      set ar_id [submit_ar "-he $handling -q issue_3386_two.q -d 1800 -pe issue_3386.pe 14"]
+      if {$ar_id > 0} {
+         start_sge_bin "qmod" "-d $instance"
+         set reason [expr {$found ? "" : [translate_macro MSG_SCHEDD_INFO_ARISINERROR_I $ar_id]}]
+         issue_3386_compare $what "-ar $ar_id" $found $reason
+         issue_3386_compare $what "-ar $ar_id -pe issue_3386.pe 2" $found $reason
+
+         # the other modes ask for an empty cluster, there the state does not matter
+         foreach mode {e v} {
+            set output [start_sge_bin "qsub" "-w $mode -ar $ar_id -h -o /dev/null -j y -b y sleep 10"]
+            if {[string match "*[translate_macro MSG_JOB_NOSUITABLEQ_S "*"]*" $output]} {
+               ts_log_severe "$what: qsub -w $mode is refused:\n$output"
+            }
+         }
+         start_sge_bin "qmod" "-e $instance"
+      }
+      issue_3386_clear
+   }
+   del_queue "issue_3386_two.q" "" 1 1
+}
+
+## @brief a suspended job keeps its slots
+#
+# @return none
+proc issue_3386_suspended_job {} {
+   set what "6 of 10 slots used by a suspended job, 4 reserved"
+   set job_id [issue_3386_run "-q issue_3386.q -pe issue_3386.pe 6"]
+   if {$job_id > 0 && [submit_ar "-q issue_3386.q -d 1800 -pe issue_3386.pe 4"] > 0} {
+      suspend_job $job_id
+      issue_3386_compare $what "-q issue_3386.q" 0
+      issue_3386_compare $what "-q issue_3386.q -pe issue_3386.pe 2" 0 "0 slots"
+   }
+   issue_3386_clear
+}
+
+## @brief consumables of the host and the global host and the slots of a parallel environment
+#
+# @return none
+proc issue_3386_other_resources {} {
+   foreach resource {i3386_host i3386_global} {
+      set what "6 of 10 $resource used, 3 reserved"
+      if {[issue_3386_run "-q issue_3386.q -l $resource=6"] > 0 &&
+          [submit_ar "-q issue_3386.q -d 1800 -l $resource=3"] > 0} {
+         issue_3386_compare $what "-q issue_3386.q -l $resource=1" 1
+         issue_3386_compare $what "-q issue_3386.q -l $resource=2" 0 $resource
+         issue_3386_compare $what "-q issue_3386.q -pe issue_3386.pe 2 -l $resource=1" 0
+      }
+      issue_3386_clear
+   }
+
+   set what "6 of 10 slots of the PE used, 3 reserved"
+   set q(slots) 20
+   mod_queue "issue_3386.q" "" q
+   if {[issue_3386_run "-q issue_3386.q -pe i3386_small.pe 6"] > 0 &&
+       [submit_ar "-q issue_3386.q -d 1800 -pe i3386_small.pe 3"] > 0} {
+      issue_3386_compare $what "-q issue_3386.q -pe i3386_small.pe 1" 1
+      issue_3386_compare $what "-q issue_3386.q -pe i3386_small.pe 2" 0
+   }
+   issue_3386_clear
+   set q(slots) 10
+   mod_queue "issue_3386.q" "" q
+}
+
+## @brief cores: a job and a reservation leave one core free, slots are free in any case
+#
+# @return none
+proc issue_3386_binding {} {
+   global issue_3386_hosts
+
+   if {![ge_has_feature "binding-in-scheduler"]} {
+      ts_log_fine "skipped: no binding support in the scheduler"
+      return
+   }
+   set cores [regexp -all {C} [host_get_topology [lindex $issue_3386_hosts 0]]]
+   if {$cores < 3} {
+      ts_log_fine "skipped: need a host with at least 3 cores"
+      return
+   }
+   set what "all cores but one bound by a job and a reservation"
+   if {[issue_3386_run "-q issue_3386.q -bamount [expr $cores - 2] -bunit C"] > 0 &&
+       [submit_ar "-q issue_3386.q -d 1800 -bamount 1 -bunit C"] > 0} {
+      issue_3386_compare $what "-q issue_3386.q -bamount 1 -bunit C" 1
+      issue_3386_compare $what "-q issue_3386.q -bamount 2 -bunit C" 0
+      issue_3386_compare $what "-q issue_3386.q -pe issue_3386.pe 2 -bamount 1 -bunit C" 0
+      issue_3386_compare $what "-q issue_3386.q -pe issue_3386.pe 2" 1
+   }
+   issue_3386_clear
+}
+
+## @brief ids of a resource map: a job and a reservation leave one of four free
+#
+# @return none
+proc issue_3386_resource_map {} {
+   set what "2 of 4 ids used, 1 reserved"
+   if {[issue_3386_run "-q issue_3386.q -l i3386_map=2"] > 0 &&
+       [submit_ar "-q issue_3386.q -d 1800 -l i3386_map=1"] > 0} {
+      issue_3386_compare $what "-q issue_3386.q -l i3386_map=1" 1
+      issue_3386_compare $what "-q issue_3386.q -l i3386_map=2" 0 "i3386_map"
+   }
+   issue_3386_clear
+}
+
+## @brief array jobs: the answer is the one for the next task
+#
+# @return none
+proc issue_3386_array_job {} {
+   foreach {reserved found} {3 1 4 0} {
+      set what "6 of 10 slots used by an array job, $reserved reserved"
+      # 3 tasks with 2 slots each
+      if {[issue_3386_run "-q issue_3386.q -t 1-3 -pe issue_3386.pe 2"] > 0 &&
+          [submit_ar "-q issue_3386.q -d 1800 -pe issue_3386.pe $reserved"] > 0} {
+         issue_3386_compare $what "-q issue_3386.q -t 1-3" $found
+         issue_3386_compare $what "-q issue_3386.q -t 1-3 -pe issue_3386.pe 2" 0
+      }
+      issue_3386_clear
+   }
+}
+
+## @brief a disabled queue is not available, with and without a reservation
+#
+# @return none
+proc issue_3386_disabled_queue {} {
+   foreach with_ar {0 1} {
+      set what "disabled queue, reservation $with_ar"
+      if {$with_ar && [submit_ar "-q issue_3386.q -d 1800"] <= 0} {
+         break
+      }
+      start_sge_bin "qmod" "-d issue_3386.q"
+      issue_3386_compare $what "-q issue_3386.q" 0
+      issue_3386_compare $what "-q issue_3386.q -pe issue_3386.pe 2" 0
+      start_sge_bin "qmod" "-e issue_3386.q"
+      issue_3386_compare "queue enabled again, reservation $with_ar" "-q issue_3386.q" 1
+   }
+   issue_3386_clear
+}
+
+## @brief a resource quota is used by jobs only, a reservation does not count
+#
+# @return none
+proc issue_3386_resource_quota {} {
+   set rqs(issue_3386,limit) [list "queues issue_3386.q to slots=6"]
+   set rqs(issue_3386,enabled) "true"
+   add_rqs rqs
+   set what "4 of 6 slots of the quota used, reservation beside it"
+   if {[issue_3386_run "-q issue_3386.q -pe issue_3386.pe 4"] > 0 &&
+       [submit_ar "-q issue_3386.q -d 1800 -pe issue_3386.pe 3"] > 0} {
+      issue_3386_compare $what "-q issue_3386.q -pe issue_3386.pe 2" 1
+      issue_3386_compare $what "-q issue_3386.q -pe issue_3386.pe 3" 0
+   }
+   issue_3386_clear
+   del_rqs "issue_3386"
+}
+
+## @brief max_reservation > 0 without any advance reservation
+#
+# @return none
+proc issue_3386_max_reservation {} {
+   set sched(max_reservation) 10
+   set_schedd_config sched
+   set what "6 of 10 slots used, max_reservation 10"
+   if {[issue_3386_run "-q issue_3386.q -pe issue_3386.pe 6"] > 0} {
+      issue_3386_compare $what "-q issue_3386.q" 1
+      issue_3386_compare $what "-q issue_3386.q -pe issue_3386.pe 4" 1
+      issue_3386_compare $what "-q issue_3386.q -pe issue_3386.pe 5" 0 "4 slots"
+   }
+   issue_3386_clear
+   set sched(max_reservation) 0
+   set_schedd_config sched
+}
+
+## @brief a calendar closes the queue later, with max_reservation the scheduler looks ahead
+#
+# @return none
+proc issue_3386_calendar {} {
+   # the whole day after the one it will be in an hour, so a short job always ends before
+   set day [clock scan "1 day" -base [expr [clock seconds] + 3600]]
+   regsub -all {(^|\.)0} [clock format $day -format "%d.%m.%Y"] {\1} day
+   set cal(year) "$day=off"
+   set cal(week) "NONE"
+   if {[add_calendar "issue_3386_cal" cal] < 0} {
+      return
+   }
+   set q(calendar) "issue_3386_cal"
+   mod_queue "issue_3386.q" "" q
+   foreach {max_reservation found} {0 1 10 0} {
+      set sched(max_reservation) $max_reservation
+      set_schedd_config sched
+      set what "calendar closes the queue later, max_reservation $max_reservation"
+      issue_3386_compare "$what, no runtime limit" "-q issue_3386.q" $found
+      issue_3386_compare "$what, ends before" "-q issue_3386.q -l h_rt=600" 1
+   }
+   set sched(max_reservation) 0
+   set_schedd_config sched
+   set q(calendar) "NONE"
+   mod_queue "issue_3386.q" "" q
+   del_calendar "issue_3386_cal"
+}
+
+## @brief load values count if the job requests them, with and without a reservation
+#
+# @return none
+proc issue_3386_load_values {} {
+   foreach with_ar {0 1} {
+      set what "requested load value, reservation $with_ar"
+      if {$with_ar && [submit_ar "-q issue_3386.q -d 1800"] <= 0} {
+         break
+      }
+      issue_3386_compare $what "-q issue_3386.q -l mem_free=1M" 1
+      issue_3386_compare $what "-q issue_3386.q -l mem_free=900000G" 0 "mem_free"
+      issue_3386_compare $what "-q issue_3386.q -pe issue_3386.pe 2 -l mem_free=900000G" 0
+   }
+   issue_3386_clear
+}
+
+## @brief intended difference: a queue in load alarm is available for qalter -w p
+#
+# @return none
+proc issue_3386_load_alarm {} {
+   global issue_3386_hosts
+
+   set q(load_thresholds) "mem_free=900000G"
+   mod_queue "issue_3386.q" "" q
+   wait_for_queue_state "issue_3386.q@[lindex $issue_3386_hosts 0]" "a" 60
+   foreach with_ar {0 1} {
+      set what "queue in load alarm, reservation $with_ar"
+      if {$with_ar && [submit_ar "-q issue_3386.q -d 1800"] <= 0} {
+         break
+      }
+      issue_3386_compare $what "-q issue_3386.q" 1 "" 0
+      issue_3386_compare $what "-q issue_3386.q -pe issue_3386.pe 2" 1 "" 0
+   }
+   issue_3386_clear
+   set q(load_thresholds) "NONE"
+   mod_queue "issue_3386.q" "" q
+}
+
+## @brief the other modes ask for an empty cluster: slots in use and a later start do not matter
+#
+# @return none
+proc issue_3386_other_verify_modes {} {
+   set ar_id [submit_ar "-q issue_3386.q -a [issue_3386_time 10800] -d 1800 -pe issue_3386.pe 4"]
+   if {$ar_id > 0 && [issue_3386_run "-q issue_3386.q -l h_rt=600 -pe issue_3386.pe 10"] > 0} {
+      foreach job_args [list "-ar $ar_id" "-ar $ar_id -pe issue_3386.pe 2" "-q issue_3386.q"] {
+         foreach mode {e w v} {
+            set output [start_sge_bin "qsub" "-w $mode $job_args -h -o /dev/null -j y -b y sleep 10"]
+            if {[string match "*[translate_macro MSG_JOB_NOSUITABLEQ_S "*"]*" $output]} {
+               ts_log_severe "qsub -w $mode $job_args finds no suitable queue:\n$output"
+            }
+         }
+         # poke mode is the only one which looks at the current state
+         set output [start_sge_bin "qsub" "-w p $job_args -o /dev/null -j y -b y sleep 10"]
+         if {![string match "*[translate_macro MSG_JOB_NOSUITABLEQ_S "*"]*" $output]} {
+            ts_log_severe "qsub -w p $job_args finds a suitable queue:\n$output"
+         }
+      }
+   }
+   issue_3386_clear
+}
+
+## @brief the bookings shown by the status commands
+#
+# @param ar_id the advance reservation to show
+# @return the slots of the queues, the consumables of the hosts and the reservation as text
+proc issue_3386_bookings {ar_id} {
+   set result ""
+   foreach line [split [start_sge_bin "qstat" "-f"] "\n"] {
+      if {[string match "*@*" $line]} {
+         append result "[lindex $line 0] [lindex $line 2]\n"
+      }
+   }
+   # hc: and gc: are consumables, load values change by themselves
+   foreach line [split [start_sge_bin "qhost" "-q -F slots,i3386_host,i3386_global"] "\n"] {
+      if {[regexp {[hgq]c:} $line]} {
+         append result "[string trim $line]\n"
+      }
+   }
+   append result [start_sge_bin "qrstat" "-ar $ar_id"]
+   return $result
+}
+
+## @brief qalter -w p works on copies, the bookings of the cluster stay as they are
+#
+# @return none
+proc issue_3386_nothing_changed {} {
+   set ar_id [submit_ar "-q issue_3386.q -d 1800 -pe issue_3386.pe 4 -l i3386_host=1,i3386_global=1"]
+   if {$ar_id > 0 &&
+       [issue_3386_run "-q issue_3386.q -pe issue_3386.pe 3 -l i3386_host=1,i3386_global=1"] > 0 &&
+       [issue_3386_run "-ar $ar_id -pe issue_3386.pe 2 -l i3386_host=1,i3386_global=1"] > 0} {
+      set jobs {}
+      foreach job_args [list "-q issue_3386.q" "-ar $ar_id" "-q issue_3386.q -pe issue_3386.pe 9"] {
+         lappend jobs [submit_job "$job_args -o /dev/null -j y -b y sleep 1000"]
+      }
+      set before [issue_3386_bookings $ar_id]
+      for {set i 0} {$i < 3} {incr i} {
+         foreach job_id $jobs {
+            start_sge_bin "qalter" "-w p $job_id"
+         }
+      }
+      set after [issue_3386_bookings $ar_id]
+      if {$before ne $after} {
+         ts_log_severe "qalter -w p changed the bookings, before:\n$before\nafter:\n$after"
+      }
+   }
+   issue_3386_clear
+}
