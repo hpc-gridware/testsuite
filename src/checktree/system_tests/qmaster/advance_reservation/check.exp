@@ -874,7 +874,7 @@ proc test_ar_access_list {} {
       delete_job $job_id
    }
 
-   delete_ar $ar_id
+   delete_ar $ar_id 1
 
    # 4) test xacl access
    set args "-u \!@$userset_name1 -d 36000"
@@ -893,9 +893,9 @@ proc test_ar_access_list {} {
       delete_job $job_id
    }
 
-   delete_ar $ar_id
+   delete_ar $ar_id 1
 
-   # Test cleanup
+   # Test cleanup, the access list can be deleted once the advance reservations are gone (CS-3785)
    del_access_list $userset_name1
 }
 

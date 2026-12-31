@@ -1,0 +1,512 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3785: an access list used by an advance reservation must not be deleted.
+#
+# qconf -dul deleted an access list that a reservation names in its allowed or excluded users. The next job
+# requesting the reservation was matched against the missing list, which ended sge_qmaster. The deletion is refused
+# now, and the refusal names every reservation that uses the list.
+#
+# The scheduler knows the usersets of type ACL only. A reservation naming a userset that is only a department led to
+# the same end. qrsub refuses such a userset now, and qconf refuses to take the type ACL away while a reservation
+# uses the userset.
+#
+# What the scheduler does with a reservation whose list is missing or not of type ACL nevertheless is tested by the
+# module test test_sched_ar_access, because qconf does not let it happen any more.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "cs3785"
+set check_category        "BUG AR QCONF VERIFIED"
+set check_description(0)  "an access list used by an advance reservation cannot be deleted"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function cs3785_setup
+set check_cleanup_function cs3785_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "cs3785_kinds"
+lappend check_functions "cs3785_several"
+lappend check_functions "cs3785_queue"
+lappend check_functions "cs3785_hosts"
+lappend check_functions "cs3785_qrsub_type"
+lappend check_functions "cs3785_qconf_type"
+
+## @brief Create the access lists, a parallel environment and a queue
+#
+# cs3785_in holds the testsuite user, cs3785_out another user. The excluded users of two hosts and of the global
+# configuration are changed later, their values are kept for the cleanup.
+#
+# @return nothing
+proc cs3785_setup {} {
+   global CHECK_USER CHECK_FIRST_FOREIGN_SYSTEM_USER
+   global cs3785_config_backup cs3785_host_backup
+
+   unset -nocomplain cs3785_config_backup cs3785_host_backup
+   get_config cs3785_config_backup
+
+   # the names as sge_qmaster knows them; the global host stands in where there is only one execution host
+   get_exechost_list exechost_list
+   lappend exechost_list "global"
+   foreach host [lrange $exechost_list 0 1] {
+      get_exechost host_values $host
+      set cs3785_host_backup($host) $host_values(xuser_lists)
+   }
+
+   add_access_list $CHECK_USER "cs3785_in"
+   add_access_list $CHECK_FIRST_FOREIGN_SYSTEM_USER "cs3785_out"
+
+   set pe(slots) 20
+   set pe(allocation_rule) "\$pe_slots"
+   add_pe "cs3785.pe" pe
+
+   set q_conf(slots) 10
+   set q_conf(pe_list) "cs3785.pe"
+   set q_conf(load_thresholds) "NONE"
+   add_queue "cs3785.q" [host_conf_get_suited_hosts] q_conf
+}
+
+## @brief Remove the jobs, the reservations and what the setup created
+#
+# @return nothing
+proc cs3785_cleanup {} {
+   global cs3785_config_backup cs3785_host_backup
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+   delete_all_ars
+
+   cs3785_restore_hosts
+   del_queue "cs3785.q" "" 1 1
+   del_pe "cs3785.pe"
+   del_access_list "cs3785_in"
+   del_access_list "cs3785_out"
+   get_userset_list userset_list
+   if {[lsearch -exact $userset_list "cs3785_dept"] >= 0} {
+      del_access_list "cs3785_dept"
+   }
+
+   unset -nocomplain cs3785_config_backup cs3785_host_backup
+}
+
+## @brief Give the hosts and the global configuration their excluded users back
+#
+# @return nothing
+proc cs3785_restore_hosts {} {
+   global cs3785_config_backup cs3785_host_backup
+
+   foreach host [array names cs3785_host_backup] {
+      replace_attr "exechost" "xuser_lists" $cs3785_host_backup($host) $host
+   }
+   reset_config cs3785_config_backup
+}
+
+## @brief The message refusing to delete an access list
+#
+# @param list_name the access list
+# @param list_macro MSG_OBJ_USERLIST or MSG_OBJ_XUSERLIST, the list of the object naming it
+# @param object the type of the object
+# @param object_name the name of the object
+# @return the message
+proc cs3785_message {list_name list_macro object object_name} {
+   return [translate_macro MSG_SGETEXT_USERSETSTILLREFERENCED_SSSS $list_name [translate_macro $list_macro] \
+           $object $object_name]
+}
+
+## @brief Try to delete an access list that is in use
+#
+# The deletion has to be refused with exactly one message per use, and the access list has to be there afterwards.
+# An access list that is gone is created again, so that the following steps do not meet a missing one.
+#
+# @param context the situation, for the error messages
+# @param list_name the access list
+# @param user the user in the access list
+# @param messages the expected messages
+# @param options the qconf options deleting the access list, empty for -dul
+# @return nothing
+proc cs3785_refused {context list_name user messages {options ""}} {
+   if {$options eq ""} {
+      set options "-dul $list_name"
+   }
+   set output [start_sge_bin "qconf" $options [config_get_best_suited_admin_host]]
+   if {$prg_exit_state == 0} {
+      ts_log_severe "$context: qconf $options exited with 0, expected a refusal:\n$output"
+   }
+   foreach message $messages {
+      if {[string first $message $output] < 0} {
+         ts_log_severe "$context: qconf $options does not report\n$message\ngot:\n$output"
+      }
+   }
+
+   # no other object may be named, a line of the output is one use
+   set expected [llength $messages]
+   set found [regexp -all [cs3785_refusal_pattern $list_name] $output]
+   if {$found != $expected} {
+      ts_log_severe "$context: qconf $options reports $found uses, expected $expected:\n$output"
+   }
+
+   get_userset_list userset_list
+   if {[lsearch -exact $userset_list $list_name] < 0} {
+      ts_log_severe "$context: the access list $list_name was deleted although it is in use"
+      add_access_list $user $list_name
+   }
+}
+
+## @brief A regular expression matching the refusal for an access list, whatever object uses it
+#
+# @param list_name the access list
+# @return the regular expression
+proc cs3785_refusal_pattern {list_name} {
+   # everything up to the name of the access list is the same for every object
+   set marker "@@@"
+   set message [translate_macro MSG_SGETEXT_USERSETSTILLREFERENCED_SSSS $list_name $marker $marker $marker]
+   set start [string range $message 0 [expr {[string first $marker $message] - 1}]]
+   return [regsub -all {[][$^?+*()|\\.{}]} $start {\\&}]
+}
+
+## @brief Delete an access list that is not in use any more, and create it again
+#
+# @param context the situation, for the error messages
+# @param list_name the access list
+# @param user the user in the access list
+# @return nothing
+proc cs3785_allowed {context list_name user} {
+   if {[del_access_list $list_name "" "" 0] != 0} {
+      ts_log_severe "$context: the access list $list_name cannot be deleted although nothing uses it"
+      return
+   }
+   add_access_list $user $list_name
+}
+
+## @brief Sequential and parallel reservations, with the access list in the allowed and in the excluded users
+#
+# After the refusal a job has to run in the reservation. After the reservation is deleted the access list can be
+# deleted.
+#
+# @return nothing
+proc cs3785_kinds {} {
+   global CHECK_USER CHECK_FIRST_FOREIGN_SYSTEM_USER
+
+   foreach {kind request} [list "sequential" "" "parallel" "-pe cs3785.pe 2"] {
+      foreach {role list_name user prefix macro} [list \
+            "allowed users"  "cs3785_in"  $CHECK_USER                      "@"   MSG_OBJ_USERLIST \
+            "excluded users" "cs3785_out" $CHECK_FIRST_FOREIGN_SYSTEM_USER "\!@" MSG_OBJ_XUSERLIST] {
+         set context "$kind reservation, $role"
+         ts_log_fine "--> $context"
+
+         set ar_id [submit_ar "-q cs3785.q -d 3600 $request -u $prefix$list_name"]
+         if {$ar_id <= 0} {
+            # error raised in submit_ar
+            continue
+         }
+         cs3785_refused $context $list_name $user \
+                        [list [cs3785_message $list_name $macro "advance_reservation" $ar_id]]
+
+         set job_id [submit_job "-ar $ar_id $request -N cs3785 -o /dev/null -j y -b y sleep 600"]
+         if {$job_id > 0} {
+            trigger_scheduling
+            # raises an error when the job does not start
+            wait_for_jobstart $job_id "cs3785" 60
+            delete_job $job_id 1
+         }
+
+         delete_ar $ar_id 1
+         cs3785_allowed "$context, reservation deleted" $list_name $user
+      }
+   }
+}
+
+## @brief Several reservations use the access list: the refusal names all of them, and no other one
+#
+# @return nothing
+proc cs3785_several {} {
+   global CHECK_USER
+
+   set list_name "cs3785_in"
+   set uses {}
+   foreach {options macro} [list "-u @$list_name" MSG_OBJ_USERLIST "-u \!@$list_name" MSG_OBJ_XUSERLIST \
+                                 "-pe cs3785.pe 2 -u @$list_name" MSG_OBJ_USERLIST] {
+      set ar_id [submit_ar "-q cs3785.q -d 3600 $options"]
+      if {$ar_id <= 0} {
+         # error raised in submit_ar
+         delete_all_ars
+         return
+      }
+      lappend uses $ar_id [cs3785_message $list_name $macro "advance_reservation" $ar_id]
+   }
+   # this one waits for its start
+   set start [clock format [expr {[clock seconds] + 7200}] -format "%Y%m%d%H%M.%S"]
+   set ar_id [submit_ar "-q cs3785.q -a $start -d 3600 -u @$list_name"]
+   if {$ar_id > 0} {
+      lappend uses $ar_id [cs3785_message $list_name MSG_OBJ_USERLIST "advance_reservation" $ar_id]
+   }
+   # these two do not use the access list
+   submit_ar "-q cs3785.q -d 3600"
+   submit_ar "-q cs3785.q -d 3600 -u \!@cs3785_out"
+
+   # -Du takes the name of the access list from a file
+   get_userset $list_name userset
+   set host [config_get_best_suited_admin_host]
+   set file [dump_array_to_tmpfile userset $host]
+
+   # with every deleted reservation the refusal gets one line shorter
+   while {[llength $uses] > 0} {
+      set messages {}
+      foreach {ar_id message} $uses {
+         lappend messages $message
+      }
+      cs3785_refused "[llength $messages] reservations" $list_name $CHECK_USER $messages
+      cs3785_refused "[llength $messages] reservations" $list_name $CHECK_USER $messages "-Du $file"
+      delete_ar [lindex $uses 0] 1
+      set uses [lrange $uses 2 end]
+   }
+   cs3785_allowed "no reservation uses the access list" $list_name $CHECK_USER
+   delete_all_ars
+}
+
+## @brief A reservation and a queue use the access list: both are named, and both have to let go of it
+#
+# @return nothing
+proc cs3785_queue {} {
+   global CHECK_USER
+
+   set list_name "cs3785_in"
+   replace_attr "queue" "user_lists" $list_name "cs3785.q"
+
+   set ar_id [submit_ar "-q cs3785.q -d 3600 -u @$list_name"]
+   if {$ar_id > 0} {
+      set queue_message [cs3785_message $list_name MSG_OBJ_USERLIST [translate_macro MSG_OBJ_QUEUE] "cs3785.q"]
+      set ar_message [cs3785_message $list_name MSG_OBJ_USERLIST "advance_reservation" $ar_id]
+
+      cs3785_refused "queue and reservation" $list_name $CHECK_USER [list $queue_message $ar_message]
+      delete_ar $ar_id 1
+      cs3785_refused "queue only" $list_name $CHECK_USER [list $queue_message]
+   }
+
+   replace_attr "queue" "user_lists" "NONE" "cs3785.q"
+   cs3785_allowed "neither queue nor reservation" $list_name $CHECK_USER
+}
+
+## @brief Two hosts, a reservation and the global configuration use the access list: all of them are named
+#
+# The check of the hosts ended at the first one, so another host and what is checked after the hosts, such as the
+# global configuration, were not reported.
+#
+# @return nothing
+proc cs3785_hosts {} {
+   global CHECK_FIRST_FOREIGN_SYSTEM_USER
+   global cs3785_host_backup
+
+   set list_name "cs3785_out"
+   set user $CHECK_FIRST_FOREIGN_SYSTEM_USER
+
+   set host_messages {}
+   foreach host [array names cs3785_host_backup] {
+      replace_attr "exechost" "xuser_lists" $list_name $host
+      lappend host_messages [cs3785_message $list_name MSG_OBJ_XUSERLIST [translate_macro MSG_OBJ_EH] $host]
+   }
+   set conf(xuser_lists) $list_name
+   set_config conf
+   set conf_message [cs3785_message $list_name MSG_OBJ_XUSERLIST [translate_macro MSG_OBJ_CONF] \
+                     [translate_macro MSG_OBJ_GLOBAL]]
+
+   set ar_id [submit_ar "-q cs3785.q -d 3600 -u \!@$list_name"]
+   if {$ar_id > 0} {
+      set ar_message [cs3785_message $list_name MSG_OBJ_XUSERLIST "advance_reservation" $ar_id]
+      cs3785_refused "two hosts, configuration and reservation" $list_name $user \
+                     [concat $host_messages [list $conf_message $ar_message]]
+      delete_ar $ar_id 1
+   }
+   cs3785_refused "two hosts and configuration" $list_name $user [concat $host_messages [list $conf_message]]
+
+   cs3785_restore_hosts
+   cs3785_allowed "neither host nor configuration nor reservation" $list_name $user
+}
+
+## @brief Create the userset cs3785_dept with the testsuite user in it
+#
+# @param type the type of the userset, "ACL", "DEPT" or "ACL DEPT"
+# @return nothing
+proc cs3785_add_userset {type} {
+   global CHECK_USER
+
+   set userset(type) $type
+   set userset(entries) $CHECK_USER
+   add_userset "cs3785_dept" userset
+}
+
+## @brief qrsub refuses a userset that is only a department, and accepts one that is an access list as well
+#
+# @return nothing
+proc cs3785_qrsub_type {} {
+   set message [translate_macro MSG_AR_USERSETNOACL_S "cs3785_dept"]
+   set submit_host [host_conf_get_suited_hosts]
+
+   foreach {kind request} [list "sequential" "" "parallel" "-pe cs3785.pe 2"] {
+      foreach {role prefix} [list "allowed users" "@" "excluded users" "\!@"] {
+         set options "-q cs3785.q -d 3600 $request -u ${prefix}cs3785_dept"
+
+         set context "$kind reservation, $role, type DEPT"
+         ts_log_fine "--> $context"
+         cs3785_add_userset "DEPT"
+         set output [start_sge_bin "qrsub" $options $submit_host]
+         if {$prg_exit_state == 0} {
+            ts_log_severe "$context: qrsub exited with 0, expected a refusal:\n$output"
+         }
+         if {[string first $message $output] < 0} {
+            ts_log_severe "$context: qrsub does not report\n$message\ngot:\n$output"
+         }
+         delete_all_ars
+         del_access_list "cs3785_dept"
+
+         ts_log_fine "--> $kind reservation, $role, type ACL DEPT"
+         cs3785_add_userset "ACL DEPT"
+         # raises an error when the reservation is refused
+         set ar_id [submit_ar $options]
+         if {$ar_id > 0} {
+            delete_ar $ar_id 1
+         }
+         del_access_list "cs3785_dept"
+      }
+   }
+}
+
+## @brief Try to take the type ACL away from cs3785_dept, on every way qconf has
+#
+# @param context the situation, for the error messages
+# @param messages the messages expected with every refusal; if empty, the change has to be accepted
+# @return nothing
+proc cs3785_change_type {context messages} {
+   global CHECK_USER
+
+   set host [config_get_best_suited_admin_host]
+   set refusal [translate_macro MSG_USERSET_ACLUSEDBYAR_S "cs3785_dept"]
+   set expected [llength $messages]
+
+   # the userset file, and an editor that changes the type in the template; qconf compares the modification time of
+   # the template in seconds
+   get_userset "cs3785_dept" userset
+   set userset(type) "DEPT"
+   set userset_file [dump_array_to_tmpfile userset $host]
+   set editor [get_tmp_file_name $host "editor" "sh"]
+   set script(0) 2
+   set script(1) "#!/bin/sh"
+   set script(2) "sleep 2; sed -e 's/^type .*/type DEPT/' \$1 > \$1.new && cat \$1.new > \$1; rm -f \$1.new"
+   write_remote_file $host $CHECK_USER $editor script 755
+   set env_list(EDITOR) $editor
+
+   foreach options [list "-Mu $userset_file" "-Au $userset_file" "-mu cs3785_dept"] {
+      set output [start_sge_bin "qconf" $options $host "" prg_exit_state 60 "" "bin" output_lines env_list]
+      get_userset "cs3785_dept" current
+
+      if {$expected == 0} {
+         if {$prg_exit_state != 0 || $current(type) ne "DEPT"} {
+            ts_log_severe "$context: qconf $options failed, the type is $current(type), expected DEPT:\n$output"
+         }
+      } else {
+         if {$prg_exit_state == 0} {
+            ts_log_severe "$context: qconf $options exited with 0, expected a refusal:\n$output"
+         }
+         foreach message [concat $messages [list $refusal]] {
+            if {[string first $message $output] < 0} {
+               ts_log_severe "$context: qconf $options does not report\n$message\ngot:\n$output"
+            }
+         }
+         set found [regexp -all [cs3785_refusal_pattern "cs3785_dept"] $output]
+         if {$found != $expected} {
+            ts_log_severe "$context: qconf $options reports $found uses, expected $expected:\n$output"
+         }
+         if {[lsearch -exact $current(type) "ACL"] < 0} {
+            ts_log_severe "$context: qconf $options changed the type to $current(type) although it is in use"
+         }
+      }
+
+      # the next way starts from the same type
+      if {[lsearch -exact $current(type) "ACL"] < 0} {
+         set back(type) "ACL DEPT"
+         mod_userset "cs3785_dept" back
+      }
+      unset -nocomplain current
+   }
+}
+
+## @brief qconf refuses to take the type ACL away from a userset while reservations use it
+#
+# All reservations are named. Other changes stay possible, and without a reservation the type can be changed.
+#
+# @return nothing
+proc cs3785_qconf_type {} {
+   global CHECK_USER CHECK_FIRST_FOREIGN_SYSTEM_USER
+
+   cs3785_add_userset "ACL DEPT"
+
+   set uses {}
+   foreach {options macro} [list "-u @cs3785_dept" MSG_OBJ_USERLIST "-u \!@cs3785_dept" MSG_OBJ_XUSERLIST \
+                                 "-pe cs3785.pe 2 -u @cs3785_dept" MSG_OBJ_USERLIST] {
+      set ar_id [submit_ar "-q cs3785.q -d 3600 $options"]
+      if {$ar_id > 0} {
+         lappend uses $ar_id [cs3785_message "cs3785_dept" $macro "advance_reservation" $ar_id]
+      }
+   }
+   # this one does not use the userset
+   submit_ar "-q cs3785.q -d 3600"
+
+   # the type loses DEPT and gets it back, the users and the functional share change
+   foreach {type fshare entries} [list "ACL" 0 $CHECK_USER \
+                                       "ACL DEPT" 100 "$CHECK_USER,$CHECK_FIRST_FOREIGN_SYSTEM_USER" \
+                                       "ACL DEPT" 0 $CHECK_USER] {
+      unset -nocomplain change
+      set change(type) $type
+      set change(fshare) $fshare
+      set change(entries) $entries
+      # raises an error when the change is refused
+      mod_userset "cs3785_dept" change
+   }
+
+   # with every deleted reservation the refusal gets one line shorter
+   while {[llength $uses] > 0} {
+      set messages {}
+      foreach {ar_id message} $uses {
+         lappend messages $message
+      }
+      cs3785_change_type "[llength $messages] reservations" $messages
+      delete_ar [lindex $uses 0] 1
+      set uses [lrange $uses 2 end]
+   }
+   cs3785_change_type "no reservation uses the userset" {}
+
+   delete_all_ars
+   del_access_list "cs3785_dept"
+}
