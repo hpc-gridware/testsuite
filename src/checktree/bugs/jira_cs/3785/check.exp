@@ -41,7 +41,7 @@ global check_root_access_needs
 global check_version_range
 
 set check_root_access_needs "no"
-set check_version_range "9.2.0"
+set check_version_range "9.1.10"
 
 # define test's name and run level descriptions
 set check_name            "cs3785"
@@ -276,7 +276,8 @@ proc cs3785_several {} {
    submit_ar "-q cs3785.q -d 3600"
    submit_ar "-q cs3785.q -d 3600 -u \!@cs3785_out"
 
-   # -Du takes the name of the access list from a file
+   # -Du takes the name of the access list from a file, it exists since 9.2.0
+   set has_du [is_version_in_range "9.2.0"]
    get_userset $list_name userset
    set host [config_get_best_suited_admin_host]
    set file [dump_array_to_tmpfile userset $host]
@@ -288,7 +289,9 @@ proc cs3785_several {} {
          lappend messages $message
       }
       cs3785_refused "[llength $messages] reservations" $list_name $CHECK_USER $messages
-      cs3785_refused "[llength $messages] reservations" $list_name $CHECK_USER $messages "-Du $file"
+      if {$has_du} {
+         cs3785_refused "[llength $messages] reservations" $list_name $CHECK_USER $messages "-Du $file"
+      }
       delete_ar [lindex $uses 0] 1
       set uses [lrange $uses 2 end]
    }
@@ -427,7 +430,14 @@ proc cs3785_change_type {context messages} {
    write_remote_file $host $CHECK_USER $editor script 755
    set env_list(EDITOR) $editor
 
-   foreach options [list "-Mu $userset_file" "-Au $userset_file" "-mu cs3785_dept"] {
+   # before 9.2.0 -Au does not modify an existing userset, and -mu exits with 0 even if sge_qmaster refuses the change
+   set is_92 [is_version_in_range "9.2.0"]
+   set options_list [list "-Mu $userset_file" "-mu cs3785_dept"]
+   if {$is_92} {
+      lappend options_list "-Au $userset_file"
+   }
+
+   foreach options $options_list {
       set output [start_sge_bin "qconf" $options $host "" prg_exit_state 60 "" "bin" output_lines env_list]
       get_userset "cs3785_dept" current
 
@@ -436,7 +446,7 @@ proc cs3785_change_type {context messages} {
             ts_log_severe "$context: qconf $options failed, the type is $current(type), expected DEPT:\n$output"
          }
       } else {
-         if {$prg_exit_state == 0} {
+         if {$prg_exit_state == 0 && ($is_92 || ![string match "-mu *" $options])} {
             ts_log_severe "$context: qconf $options exited with 0, expected a refusal:\n$output"
          }
          foreach message [concat $messages [list $refusal]] {
