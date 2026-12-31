@@ -27,7 +27,7 @@
 #
 #  All Rights Reserved.
 #
-#  Portions of this software are Copyright (c) 2023-2024 HPC-Gridware GmbH
+#  Portions of this software are Copyright (c) 2023-2024,2026 HPC-Gridware GmbH
 #
 ##########################################################################
 #___INFO__MARK_END__
@@ -239,6 +239,11 @@ proc issue_126_check {} {
          }
          append error_output "[clock format [clock seconds]] deleting jobs $job1_id and $job2_id\n"
          set output [start_sge_bin "qdel" "$job1_id $job2_id"]
+         # the suspended job 1 needs a moment to end; while it still holds q1 the next loop's
+         # job 2 can be dispatched alone and suspend q1, so job 1 of the next loop never starts
+         wait_for_jobend $job1_id $job_name1 60 0 1
+         wait_for_jobend $job2_id $job_name2 60 0 1
+         append error_output "[clock format [clock seconds]] jobs $job1_id and $job2_id are gone\n"
       }
 
       while {[get_qping_dump_output dump_handle] == 0} {
