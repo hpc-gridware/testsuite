@@ -1,7 +1,7 @@
 #___INFO__MARK_BEGIN_NEW__
 ###########################################################################
 #
-#  Copyright 2026 HPC-Gridware GmbH
+#  Copyright 2026-2027 HPC-Gridware GmbH
 #
 #  Licensed under the Apache License, Version 2.0 (the "License");
 #  you may not use this file except in compliance with the License.
@@ -106,6 +106,10 @@ proc cs3596_setup {} {
 ## @brief Make the spool file mutable again, delete the jobs, the queue, the parallel environment
 #         and the files of the check
 #
+# sge_execd stops the systemd slice of the job only after sge_qmaster has acknowledged the pe task
+# which failed to start, some seconds after the end of the job. The cleanup waits for it, the
+# framework would report the slice as left over otherwise.
+#
 # @return nothing
 proc cs3596_cleanup {} {
    global CHECK_USER
@@ -115,6 +119,9 @@ proc cs3596_cleanup {} {
 
    delete_all_jobs
    wait_for_end_of_all_jobs 60
+
+   # the job slice is stopped once sge_qmaster has acknowledged the failed pe task
+   systemd_wait_for_end_of_all_job_slices [list $cs3596_host]
 
    del_queue "cs3596.q" "" 1 1
    del_pe "cs3596.pe"
