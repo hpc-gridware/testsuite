@@ -27,7 +27,7 @@
 #
 #  All Rights Reserved.
 #
-#  Portions of this software are Copyright (c) 2023-2025 HPC-Gridware GmbH
+#  Portions of this software are Copyright (c) 2023-2027 HPC-Gridware GmbH
 #
 ##########################################################################
 #___INFO__MARK_END__
@@ -152,10 +152,11 @@ proc jsv_ge_mod_setup_level {} {
    get_config jsv_org_global_conf
    set global_conf(load_report_time) "00:00:04"
    set global_conf(max_unheard) "00:00:15"
-   # This check submits with -V, which carries the environment of the submitting shell. Up to
-   # 9.1.8 a loader variable in it would be removed at submission time, so there the parameter
-   # which allows it is set; from 9.1.8 on nothing is removed (CS-2764).
-   if {![is_version_in_range "9.1.8"]} {
+   # This check submits with -V, which carries the environment of the submitting shell.
+   # Before 9.0.16 and 9.1.8 a loader variable in it would be removed at submission time, so
+   # there the parameter which allows it is set; from these releases on nothing is removed
+   # (CS-2764).
+   if {![is_version_in_range "9.0.16 9.1.8"]} {
       add_or_replace_array_param global_conf global_conf "qmaster_params" \
                                  "ENABLE_SUBMIT_LIB_PATH" "TRUE"
    }
