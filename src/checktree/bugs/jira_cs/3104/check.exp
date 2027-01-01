@@ -1,0 +1,293 @@
+#___INFO__MARK_BEGIN_NEW__
+###########################################################################
+#
+#  Copyright 2026 HPC-Gridware GmbH
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+###########################################################################
+#___INFO__MARK_END_NEW__
+
+# CS-3104: the scheduler looks at the wrong rule when it rules out queues and hosts after a resource quota
+# limit without queue and host filter was exceeded.
+#
+# When a job exceeds such a limit, the scheduler skips every queue instance in which no earlier rule of the
+# same set applies to the job. It decided whether an earlier rule applies by testing the exceeded rule instead
+# of the earlier one, and it tested the parallel environment filter without the parallel environment of the job.
+#
+# - Sequential job: earlier rules for other users kept queues and hosts that could be skipped. Nothing was
+#   excluded, and sge_qmaster logged "not a single queue/host excluded" as CRITICAL in every scheduling run.
+# - Parallel job, exceeded rule with a pes filter: the earlier rules for the same parallel environment were
+#   ignored, and the job was kept from the host one of them gives slots on; it stayed pending.
+# - Parallel job, exceeded rule without a pes filter: works before and after the fix. It guards against a fix
+#   that tests the earlier rule but still leaves out the parallel environment of the job.
+#
+# The hosts are sorted by the load formula "-slots", with the fewest host slots on the host the earlier rule
+# gives slots on, so the scheduler sees all other hosts first.
+
+# define global variable in this namespace
+global check_name
+global check_category
+global check_description
+global check_needs
+global check_functions
+global check_root_access_needs
+global check_version_range
+
+set check_root_access_needs "no"
+set check_version_range "9.2.0"
+
+# define test's name and run level descriptions
+set check_name            "issue_3104"
+set check_category        "BUG RQS SCHEDULER VERIFIED"
+set check_description(0)  "a resource quota rule that does not apply to the job keeps no queue or host after a\
+                           global limit was exceeded (CS-3104)"
+
+# define test's dependencies
+set check_needs           "init_core_system"
+
+# setup and cleanup functions
+set check_setup_function issue_3104_setup
+set check_cleanup_function issue_3104_cleanup
+
+# define test's procedure order
+set check_functions {}
+lappend check_functions "issue_3104_sequential_other_user"
+lappend check_functions "issue_3104_parallel_pe_rule"
+lappend check_functions "issue_3104_parallel_global_rule"
+
+## @brief Creates the parallel environment and sorts the hosts so that the first execution host comes last
+#
+# Every execution host gets host slots, the first one 10, all others 20, and the load formula "-slots" puts the
+# host with the fewest free host slots last.
+#
+# @return 0 on success, 99 if the configuration cannot be made
+proc issue_3104_setup {} {
+   get_current_cluster_config_array ts_config
+   global issue_3104_pe issue_3104_host
+
+   if {[llength $ts_config(execd_nodes)] < 2} {
+      ts_log_config "the check needs at least 2 execution hosts"
+      return 99
+   }
+
+   set issue_3104_pe "issue_3104_pe"
+   set issue_3104_host [lindex $ts_config(execd_nodes) 0]
+
+   set pe(slots) 999
+   set pe(allocation_rule) "\$pe_slots"
+   if {[add_pe $issue_3104_pe pe] < 0} {
+      ts_log_config "cannot add parallel environment $issue_3104_pe"
+      return 99
+   }
+   assign_queues_with_pe_object "all.q" "" $issue_3104_pe
+
+   foreach host $ts_config(execd_nodes) {
+      set slots 20
+      if {$host eq $issue_3104_host} {
+         set slots 10
+      }
+      if {[mod_attr exechost complex_values "slots=$slots" $host] != 0} {
+         ts_log_config "cannot set the host slots of $host"
+         return 99
+      }
+   }
+
+   set schedd_conf(load_formula) "-slots"
+   if {[set_schedd_config schedd_conf] < 0} {
+      ts_log_config "cannot set the load formula"
+      return 99
+   }
+
+   return 0
+}
+
+## @brief Removes the jobs and the objects of the check and restores the scheduler and host configuration
+#
+# @return nothing
+proc issue_3104_cleanup {} {
+   get_current_cluster_config_array ts_config
+   global issue_3104_pe issue_3104_host
+
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+
+   del_rqs "issue_3104_rqs" "" "" 0
+   reset_schedd_config
+   foreach host $ts_config(execd_nodes) {
+      del_attr exechost complex_values "slots" $host 1 "" "" 0
+   }
+   if {[info exists issue_3104_pe]} {
+      del_pe $issue_3104_pe "" "" 0
+   }
+
+   unset -nocomplain issue_3104_pe issue_3104_host
+}
+
+## @brief Replaces the resource quota set of the check
+#
+# @param rules the rules of the set, in their order
+# @return 1 on success, 0 after an error was raised
+proc issue_3104_set_rqs {rules} {
+   del_rqs "issue_3104_rqs" "" "" 0
+   set rqs(issue_3104_rqs,limit) $rules
+   set rqs(issue_3104_rqs,enabled) "true"
+   set rqs(issue_3104_rqs,description) "CS-3104"
+   if {[add_rqs rqs] < 0} {
+      ts_log_severe "cannot add the resource quota set with the rules\n[join $rules "\n"]"
+      return 0
+   }
+   return 1
+}
+
+## @brief The number of lines of the qmaster messages file
+#
+# @return the number of lines, -1 if the file cannot be read
+proc issue_3104_messages_lines {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   get_file_content $ts_config(master_host) $CHECK_USER [get_qmaster_messages_file] messages
+   if {![info exists messages(0)]} {
+      return -1
+   }
+   return $messages(0)
+}
+
+## @brief The lines of the qmaster messages file after a given line that contain a text
+#
+# @param first_line the number of lines the file had before, as issue_3104_messages_lines returned it
+# @param text the text searched for
+# @return the matching lines, joined by newlines, an empty string if none matches
+proc issue_3104_messages_since {first_line text} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER
+
+   get_file_content $ts_config(master_host) $CHECK_USER [get_qmaster_messages_file] messages
+   set found ""
+   if {[info exists messages(0)]} {
+      for {set i [expr {$first_line + 1}]} {$i <= $messages(0)} {incr i} {
+         if {[string first $text $messages($i)] >= 0} {
+            append found "$messages($i)\n"
+         }
+      }
+   }
+   return $found
+}
+
+## @brief A sequential job hits a global limit after two rules for another user
+#
+# The earlier rules apply to another user only, so the job of the check user meets the exceeded rule in every
+# queue instance, and the scheduler rules out all of them at once. With the bug the earlier rules kept every
+# queue and every host, and sge_qmaster logged that it could exclude none. A job of the other user, submitted
+# after the pending one, shows that the scheduler has looked at the pending job.
+#
+# @return nothing
+proc issue_3104_sequential_other_user {} {
+   get_current_cluster_config_array ts_config
+   global CHECK_USER CHECK_FIRST_FOREIGN_SYSTEM_USER
+
+   set other $CHECK_FIRST_FOREIGN_SYSTEM_USER
+   # "?*" matches every name but is no global filter, unlike "*"
+   set rules [list "users $other hosts ?* to slots=10" \
+                   "users $other queues ?* to slots=10" \
+                   "users $CHECK_USER to slots=0"]
+   if {![issue_3104_set_rqs $rules]} {
+      return
+   }
+
+   set first_line [issue_3104_messages_lines]
+   if {$first_line < 0} {
+      ts_log_severe "cannot read the qmaster messages file"
+      return
+   }
+
+   set job_args "-o /dev/null -j y -b y sleep 600"
+   set pending_id [submit_job $job_args]
+   if {$pending_id <= 0} {
+      return
+   }
+   set running_id [submit_job $job_args 1 60 "" $other]
+   if {$running_id <= 0} {
+      return
+   }
+   trigger_scheduling
+   if {[wait_for_jobstart $running_id "" 60] != 0} {
+      return
+   }
+   if {[wait_for_job_state $pending_id "qw" 10 0] == -1} {
+      ts_log_severe "job $pending_id of $CHECK_USER should be pending, the limit for $CHECK_USER is 0 slots"
+   }
+
+   set critical [issue_3104_messages_since $first_line "not a single"]
+   if {$critical ne ""} {
+      ts_log_severe "the rules for user $other kept queues and hosts from being ruled out for a job of\
+                     $CHECK_USER (CS-3104):\n$critical"
+   }
+   # the pending job would start under the next rule set and change the order of the hosts
+   delete_all_jobs
+   wait_for_end_of_all_jobs
+}
+
+## @brief Runs a parallel job that only fits on the host the first rule gives slots on
+#
+# @param rules the rules of the resource quota set
+# @param what the situation, for the error message
+# @return nothing
+proc issue_3104_parallel {rules what} {
+   global issue_3104_pe issue_3104_host
+
+   if {![issue_3104_set_rqs $rules]} {
+      return
+   }
+
+   set job_id [submit_job "-o /dev/null -j y -b y -pe $issue_3104_pe 2 sleep 600"]
+   if {$job_id <= 0} {
+      return
+   }
+   trigger_scheduling
+   if {[wait_for_jobstart $job_id "" 60 0] != 0} {
+      ts_log_severe "the parallel job $job_id did not start, but $issue_3104_host gives it 10 slots, $what\
+                     (CS-3104):\n[join $rules "\n"]"
+   }
+   delete_job $job_id 1
+}
+
+## @brief The exceeded rule and the earlier rule both have a pes filter
+#
+# The earlier rule gives the job 10 slots on one host, the later one none on all other hosts. With the bug the
+# pes filter of the exceeded rule did not match, the earlier rule was ignored, and the job was kept from the
+# host the earlier rule gives slots on.
+#
+# @return nothing
+proc issue_3104_parallel_pe_rule {} {
+   global issue_3104_pe issue_3104_host
+
+   issue_3104_parallel [list "pes $issue_3104_pe hosts $issue_3104_host to slots=10" \
+                             "pes $issue_3104_pe to slots=0"] \
+                       "the exceeded rule has a pes filter"
+}
+
+## @brief Only the earlier rule has a pes filter
+#
+# Works with and without the bug fix; it fails if the earlier rule is tested without the parallel environment
+# of the job.
+#
+# @return nothing
+proc issue_3104_parallel_global_rule {} {
+   global issue_3104_pe issue_3104_host
+
+   issue_3104_parallel [list "pes $issue_3104_pe hosts $issue_3104_host to slots=10" \
+                             "to slots=0"] \
+                       "the exceeded rule has no pes filter"
+}
